@@ -516,6 +516,11 @@ static int nvram_md_type(void) {
         return -1;
     }
     logp(ANDROID_LOG_INFO, "get md%d type in nvram(%d)", g_md + 1, type);
+    /* A fresh NVRAM holds 0; reloading it leaves the kernel without a modem image. */
+    if (type < 1 || type > 16) {
+        logp(ANDROID_LOG_ERROR, "md type %d in nvram is not a modem type, keeping the kernel's", type);
+        return -1;
+    }
     return type;
 }
 
