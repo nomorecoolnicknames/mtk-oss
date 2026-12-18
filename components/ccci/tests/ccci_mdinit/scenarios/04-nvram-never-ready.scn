@@ -1,0 +1,18 @@
+# service.nvram_init never becomes "Ready": the daemon must keep polling and
+# release the modem only after its own timeout, so the monitor device is never
+# opened. Used for the boot handshake case, which runs only the replacement.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+prop service.nvram_init=Pre_Ready
+propat 60000 service.nvram_init=Ready
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop ro.crypto.state=unencrypted
+exit 0

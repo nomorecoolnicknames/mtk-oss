@@ -1,0 +1,48 @@
+# The whole monitor dispatcher on one boot, differential.
+#
+# The world is the phone's: the devinfo node MediaTek's DRVB checker reads (the
+# stock blob calls sec_drv_base_check after CCCI_IOC_SET_MD_IMG_EXIST and gives
+# up without it), the wake-lock node libhardware_legacy opens, and the init.svc
+# properties of the four services the daemon starts and stops.
+#
+# The monitor delivers what the kernel delivers during a real modem boot and
+# the requests rild makes afterwards:
+#   BOOT_UP, BOOT_READY, EXCEPTION, STOP_MD_REQUEST, READY_TO_RESET (the stop is
+#   complete), START_MD_REQUEST, ENTER_FLIGHT_MODE, LEAVE_FLIGHT_MODE.
+# CCCI_MD_MSG_RESET is not part of it: the stock blob takes SIGSEGV in its
+# ready-state reset handler under emulation (see NOTES, finding 3), so that
+# message is covered by 10-reset-crash.scn instead.
+#
+# Packets are raw bytes: data[0]=0xffffffff, data[1]=CCCI_MD_MSG_*,
+# word2=0xf0000000 (CCCI_MONITOR_CH_ID), reserved=0.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+ior 0x80044308 01000000
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0300f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0800f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0600f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0900f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0a00f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0b00f5fa 000000f0 00000000
+exit 0

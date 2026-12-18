@@ -1,0 +1,23 @@
+# Cold boot, no modem image in /etc/firmware.
+#
+# This is the world the daemon is started in by init.modem.rc on a phone whose
+# modem firmware has not been installed: every image probe fails and the
+# daemon reports an empty image bitmap to the kernel.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+exit 0

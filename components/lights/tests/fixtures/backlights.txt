@@ -1,0 +1,3 @@
+rw	/sys/class/leds/lcd-backlight/brightness	0
+rw	/sys/class/leds/keyboard-backlight/brightness	0
+rw	/sys/class/leds/button-backlight/brightness	0

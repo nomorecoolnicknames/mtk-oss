@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Ctyon CT07 kernel surfaces for the fuel-gauge daemon.  Kernel paths come
+# from platform/mt6735-k3.18/fgauge_kernel.h; the writable state of /dev/kmsg
+# comes from fgauge.conf (kmsg_writable, documented in components/fgauge/CONFIG.md;
+# on CT07 it is true because init.mt6735.rc:27,45 chmods /dev/kmsg 0666).
+# FG_daemon_log_level and FG_daemon_disable are absent by default: only the
+# unbuilt battery_meter_fg_20.c creates them (battery_meter_fg_20.c:3205-3206).
+@FGAUGE_KMSG_FIXTURE_STATE@	@FGAUGE_KMSG_DEVICE@	-
+@FGAUGE_FIXTURE_DAEMON_ATTRS@

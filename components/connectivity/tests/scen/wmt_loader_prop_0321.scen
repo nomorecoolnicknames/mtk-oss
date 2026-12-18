@@ -1,0 +1,7 @@
+# wmt_loader with the chip id the reference device actually reports.
+# CONFIG_ARCH_MT6735=y in vz6737t_66_a_m0_defconfig (line 18) selects
+# PLATFORM_SOC_CHIP 0x0321 (conn_soc/mt6735/include/mtk_wcn_consys_hw.h:43),
+# which is what wmt_plat_get_soc_chipid() hands to COMBO_IOCTL_GET_SOC_CHIP_ID.
+prop persist.mtk.wcn.combo.chipid 0x0321
+ioctl /dev/wmtdetect 0x80047704 0
+ioctl /dev/wmtdetect 0x80047705 0

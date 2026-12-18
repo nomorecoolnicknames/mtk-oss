@@ -1,0 +1,38 @@
+# the md type NVRAM record exists (lid 19, four bytes, peer re-nvram table)
+# CCCI_MD_MSG_RESET in the ready state, on a phone that has just booted.
+#
+# Round 3 recorded this as a crash of the stock daemon. The crash was ours: the
+# shim dereferenced the third ioctl argument, and every output-less request
+# (CCCI_IOC_DO_STOP_MD here) passes NULL, so the daemon died on its first such
+# call. With the shim fixed the stock blob runs the whole reset path and this
+# case is a differential one.
+#
+# The world is the phone's: /sys/mtk_ssw/mode is there with "0x1" (see
+# SPEC.md, ccci_mdinit section 7), /data/ccci_cfg/settings does not exist
+# yet (the daemon creates it).
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+file /sys/mtk_ssw/mode "0x1\n"
+dir /data/ccci_cfg
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0400f5fa 000000f0 00000000
+hexfile nvram:19 05000000
+exit 0

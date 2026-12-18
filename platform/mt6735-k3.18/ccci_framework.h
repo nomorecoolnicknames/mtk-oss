@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// MediaTek Android framework names shared by every MT6735-family phone.
+// These are userspace contract values (properties, init services, status
+// strings and framework paths) rather than kernel ABI; see SPEC.md for the
+// stock-binary evidence of each group.
+#ifndef MTKOSS_PLATFORM_MT6735_K318_CCCI_FRAMEWORK_H
+#define MTKOSS_PLATFORM_MT6735_K318_CCCI_FRAMEWORK_H
+
+/* muxreport properties (SPEC.md, muxreport section 2). */
+#define CCCI_PROP_MD1_ENABLE "ro.mtk_enable_md1"
+#define CCCI_PROP_MD2_ENABLE "ro.mtk_enable_md2"
+#define CCCI_PROP_MD5_ENABLE "ro.mtk_enable_md5"
+#define CCCI_PROP_MUX_REPORT_CASE "ril.mux.report.case"
+#define CCCI_MUX_REPORT_CASE_RESET "2"
+#define CCCI_MUX_REPORT_CASE_SWITCH "6"
+
+/* md_ctrl properties and vold values (SPEC.md, md_ctrl section 4). */
+#define CCCI_PROP_RO_CRYPTO_STATE "ro.crypto.state"
+#define CCCI_PROP_VOLD_DECRYPT "vold.decrypt"
+#define CCCI_PROP_VOLD_ENCRYPTION_TYPE "vold.encryption.type"
+#define CCCI_CRYPTO_STATE_ENCRYPTED "encrypted"
+#define CCCI_VOLD_DECRYPT_MIN_FRAMEWORK "trigger_restart_min_framework"
+#define CCCI_VOLD_DECRYPT_FRAMEWORK "trigger_restart_framework"
+#define CCCI_ENCRYPTION_TYPE_DEFAULT "default"
+#define CCCI_ENCRYPTION_TYPE_NOT_DEFAULT "not_default"
+#define CCCI_MUXREPORT_PATH "/system/bin/muxreport"
+
+/* libccci_util project-config names and properties (SPEC.md, libccci_util). */
+#define CCCI_PROP_MTK_IMS_SUPPORT "ro.mtk_ims_support"
+#define CCCI_PROP_MTK_VOLTE_SUPPORT "ro.mtk_volte_support"
+#define CCCI_PRJ_CFG_SLOT1 "BOOTUP_MODE_SLOT1"
+#define CCCI_PRJ_CFG_SLOT2 "BOOTUP_MODE_SLOT2"
+#define CCCI_PRJ_CFG_IMS "MTK_IMS_SUPPORT"
+#define CCCI_PRJ_CFG_VOLTE "MTK_VOLTE_SUPPORT"
+#define CCCI_PRJ_CFG_SLOT1_VALUE "0"
+#define CCCI_PRJ_CFG_SLOT2_VALUE "1"
+#define CCCI_PRJ_CFG_ENABLED_VALUE "1"
+
+/* ccci_mdinit properties, services and files (SPEC.md, ccci_mdinit). */
+#define CCCI_PROP_SERVICE_NVRAM_INIT "service.nvram_init"
+#define CCCI_SERVICE_NVRAM_READY "Ready"
+#define CCCI_PROP_RIL_EE_DELAY "persist.ril.ee.delay"
+#define CCCI_RIL_EE_DELAY_DEFAULT "none"
+#define CCCI_PROP_RIL_PID_FMT "ril.pid.%d"
+#define CCCI_PROP_MD_STATUS_FMT "mtk.md%d.status"
+#define CCCI_PROP_MD_STARTTIME_FMT "mtk.md%d.starttime"
+#define CCCI_PROP_NET_CDMA_MDMSTAT "net.cdma.mdmstat"
+#define CCCI_PROP_RIL_ACTIVE_MD "ril.active.md"
+#define CCCI_PROP_RIL_GETCCCI_RESPONSE "ril.getccci.response"
+#define CCCI_PROP_MEDITEK_DEBUG_MD_RESET_WAIT "mediatek.debug.md.reset.wait"
+#define CCCI_PROP_DEBUG_MD_RESET "debug.md.reset"
+#define CCCI_PROP_INIT_SVC_FMT "init.svc.%s"
+#define CCCI_PROP_CTL_START "ctl.start"
+#define CCCI_PROP_CTL_STOP "ctl.stop"
+#define CCCI_PROP_TELEPHONY_MODE_SLOT1 "mtk_telephony_mode_slot1"
+#define CCCI_PROP_TELEPHONY_MODE_SLOT2 "mtk_telephony_mode_slot2"
+#define CCCI_SERVICE_RIL_DAEMON_MTK "ril-daemon-mtk"
+#define CCCI_SERVICE_CCCI_FSD "ccci_fsd"
+#define CCCI_SERVICE_GSM0710MUXD "gsm0710muxd"
+#define CCCI_SERVICE_EMDLOGGER1 "emdlogger1"
+#define CCCI_SETTINGS_DIR "/data/ccci_cfg"
+#define CCCI_SETTINGS_FILE "/data/ccci_cfg/settings"
+#define CCCI_TIMEZONE_FILE "/data/ccci_cfg/timezone"
+
+/* ccci_mdinit status property values (SPEC.md, ccci_mdinit section 7). */
+#define CCCI_STATUS_UNDEFINED "undefined"
+#define CCCI_STATUS_INIT "init"
+#define CCCI_STATUS_INIT_DONE "init_done"
+#define CCCI_STATUS_READY "ready"
+#define CCCI_STATUS_BOOTUP "bootup"
+#define CCCI_STATUS_RESET "reset"
+#define CCCI_STATUS_WAIT_RESET "wait to reset"
+#define CCCI_STATUS_WAIT_STOP "wait to stop"
+#define CCCI_STATUS_STOP "stop"
+#define CCCI_STATUS_FLIGHT "flightmode"
+#define CCCI_STATUS_EXCEPTION "exception"
+
+/* gsm0710muxd properties, services and pty names (SPEC.md, gsm0710muxd). */
+#define CCCI_PROP_RIL_MUX_EE_MD1 "ril.mux.ee.md1"
+#define CCCI_PROP_RIL_TELEPHONY_MODE "ril.telephony.mode"
+#define CCCI_PROP_RO_MTK_DT_SUPPORT "ro.mtk_dt_support"
+#define CCCI_PROP_RIL_MUX_DEBUGLOG_ENABLE "ril.mux.debuglog.enable"
+#define CCCI_PROP_RIL_MUX_REPORT "ril.muxreport"
+#define CCCI_SERVICE_RIL_DAEMON "ril-daemon"
+/* AID_RADIO, fixed by the Android userspace on every phone. */
+#define CCCI_MUXD_PTY_UID 1001
+#define CCCI_MUXD_PTY_GID 1001
+#define CCCI_MUXD_LOG_FILE "/tmp/gsm0710muxd.log"
+
+/* ccci_fsd status property and wake lock (SPEC.md, ccci_fsd). */
+#define CCCI_FSD_STATUS_PROP_FMT "mtk.md%d.status"
+#define CCCI_FSD_STATUS_READY "ready"
+#define CCCI_FSD_WAKE_LOCK "ccci_fsd"
+
+#endif

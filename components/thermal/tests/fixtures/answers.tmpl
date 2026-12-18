@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fixture for the emulator answer probe (tests/answers.c).
+# One writable pid file and one read-only mdm attribute, with paths from
+# platform/mt6735-k3.18/thermal_kernel.h and the value from thermal.conf
+# (or the platform default).
+rw	@THERMAL_PROC_CLWMT_PID@	
+ro	@THERMAL_PROC_MDM_MDINFOEX_THRE@	@THERMAL_CONFIG_MDINFOEX_THRE@

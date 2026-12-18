@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Ctyon CT07 kernel surfaces touched by the daemons in REMOVED.md.
+# BatteryNotify is created by the mt-battery driver (CONFIG_MTK_SMART_BATTERY=y,
+# ct07_go_defconfig:330; battery_common.c:4495,4702); /dev/spm is created by
+# the MT6735 SPM driver (base/power/Makefile:14; mt_spm.c:671-705).  Neither
+# batterywarning nor spm_loader writes to the kernel.
+rw	@STUBS_BATTERY_NOTIFY_ATTR@	0
+chr	@STUBS_SPM_DEV@	-

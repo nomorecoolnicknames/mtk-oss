@@ -1,0 +1,391 @@
+# sensors.<platform>.so — specification
+
+Blob under study: the stock `sensors.mt6737t.so` from the Ctyon CT07 (MT6737T)
+firmware. Line references to `device-ct07` and `ct07_*defconfig` are that
+phone's device tree and kernel configuration; they are evidence, not
+requirements. `arch/arm64` is the kernel the phone runs; `arch/arm` carries the
+same device-tree and sensor blocks.
+
+Stock binary: ARM EABI5, mixed ARM/Thumb-2, `.note.android.ident` API 23,
+DT_NEEDED `liblog libcutils libutils libc++ libdl libc libm`. Sections:
+`.plt` 0x7cbc..0x8de0, `.text` 0x8de0..0x17e1c, `.rodata` 0x187b8..0x1cd78,
+`.data` 0x1f000..0x1f0d4, `.bss` 0x1f0d8..0x1f0f1. Addresses below are the
+even/Thumb labels printed by disassembly (the `.dynsym` value has the Thumb
+bit set).
+
+This is MediaTek's generic multi-sensor HAL. It contains classes for
+accelerometer, magnetometer, ambient light, proximity, gyroscope, pressure,
+temperature, humidity, step counter, pedometer, heart rate, tilt, wake/glance
+gesture, pickup, face-down, shake, in-pocket, PDR, activity and several fused
+rotation/gravity vectors. **On this board exactly one sensor is advertised and
+reachable: the mir3da accelerometer** (see §2).
+
+## 1. Exported interface
+
+| symbol | address | note |
+|---|---|---|
+| `HMI` (`HAL_MODULE_INFO_SYM`) | `.data` 0x1f004 | `struct sensors_module_t`, 136 bytes |
+| `open_sensors` | 0x15fd4 | `HMI.common.methods->open` |
+| `get_sensors_list` | 0x15f88 | `HMI.get_sensors_list` |
+| `sSensorList` | `.data` 0x1f090 | one `sensor_t`, 68 bytes |
+
+`HMI` fields:
+
+| off | field | value | evidence |
+|---|---|---|---|
+| 0x00 | `tag` | `0x48574d54` = `HARDWARE_MODULE_TAG` | `.data` 0x1f004 |
+| 0x04 | `module_api_version` | 1 | `.data` 0x1f008 |
+| 0x06 | `hal_api_version` | 0 | `.data` 0x1f008 |
+| 0x08 | `id` | `"sensors"` | `.data` 0x1f00c |
+| 0x0c | `name` | `"MTK SENSORS Module"` | `.data` 0x1f010 |
+| 0x10 | `author` | `"Mediatek"` | `.data` 0x1f014 |
+| 0x14 | `methods` | `{ open = open_sensors }` | `.data` 0x1f018, 0x1f08c |
+| 0x18 | `dso` | 0 | `.data` 0x1f01c |
+| 0x80 | `get_sensors_list` | `get_sensors_list` | `.data` 0x1f084 |
+
+`get_sensors_list` returns **1** and sets `*list` to `sSensorList`
+(`blob 0x15f88`). The replacement returns the same list extracted from the
+stock binary at build/test time (see §2 and §10); module metadata is the same.
+
+## 2. Sensor list — one accelerometer
+
+`sensor_t` at `.data` 0x1f090 is 68 bytes (the Android 11 layout, also the
+layout the blob was built against):
+
+| off | field | stock value |
+|---|---|---|
+| 0x00 | `name` | `"ACCELEROMETER"` |
+| 0x04 | `vendor` | `"MTK"` |
+| 0x08 | `version` | 3 |
+| 0x0c | `handle` | 1 |
+| 0x10 | `type` | 1 (`SENSOR_TYPE_ACCELEROMETER`) |
+| 0x14 | `maxRange` | 32.0f (`0x42000000`) |
+| 0x18 | `resolution` | 0.00390625f (`0x3b800000`) |
+| 0x1c | `power` | 0.13f (`0x3e051eb8`) |
+| 0x20 | `minDelay` | 10000 µs |
+| 0x24 | `fifoReservedEventCount` | 0 |
+| 0x28 | `fifoMaxEventCount` | 0 |
+| 0x2c | `stringType` | NULL |
+| 0x30 | `requiredPermission` | NULL |
+| 0x34 | `maxDelay` | 1000000 |
+| 0x38 | `flags` | 0 |
+| 0x3c | `reserved[0..1]` | 0, 0 |
+
+The table is data that exists only inside the stock binary. It is not stored
+in this repository: `tools/sensors-extract.py` reads the ELF symbol
+`sSensorList` (and the strings its fields point to) from
+`$MTKOSS_SYSROOT/system/lib/hw/sensors.<platform>.so` and emits
+`sensors_list.h` at build/test time. The component starts from that generated
+list; the replacement source has no copy of the vendor fields.
+
+The kernel confirms that only an accelerometer driver is built:
+`arch/arm64/configs/ct07_go_defconfig:225-232` sets
+`CONFIG_CUSTOM_KERNEL_ACCELEROMETER=y` and `CONFIG_MTK_MIR3DA=y`, and disables
+ALSPS, gyroscope and magnetometer (`CONFIG_CUSTOM_KERNEL_ALSPS is not set`,
+`CONFIG_CUSTOM_KERNEL_GYROSCOPE is not set`,
+`CONFIG_CUSTOM_KERNEL_MAGNETOMETER is not set`).
+
+## 3. Device structure
+
+`open_sensors` (0x15fd4) logs and returns the device structure. Measured with
+the probe in `tests/harness.c` (and recorded in the test output):
+
+| off | field | value |
+|---|---|---|
+| 0x00 | `common.tag` | `0x48574454` = `HARDWARE_DEVICE_TAG` |
+| 0x04 | `common.version` | **`0x01000001`** = `SENSORS_DEVICE_API_VERSION_1_0` |
+| 0x08 | `common.module` | the `sensors_module_t *` argument |
+| 0x3c | `common.close` | 0x93cc |
+| 0x40 | `activate` | 0x951c, `Sensors::activate` dispatcher |
+| 0x44 | `setDelay` | 0x95d0, `Sensors::setDelay` |
+| 0x48 | `poll` | 0x9950, `Sensors::poll` |
+| 0x4c | `batch` | 0x96c8 |
+| 0x50 | `flush` | 0x977c |
+
+The version is `HARDWARE_MAKE_API_VERSION_2(1, 0, 1)`
+(`hardware/libhardware/include/hardware/sensors.h:35-40`,
+`hardware.h:40-41`, `SENSORS_HEADER_VERSION = 1`), i.e. API **1.0**, not 0.1.
+The device table has six pointers: `activate`, `setDelay`, `poll`, `batch` and
+`flush` (the last two are implemented by the stock blob even though API 1.0
+never calls them).
+
+What API 1.0 means in practice: the framework asks for `batch`/`flush` only
+from API 1.1 on, and `fifoMax = 0` in the advertised `sensor_t`, so neither is
+called on this phone. The replacement therefore does not implement them (see
+§9). Measured stock return values for the record: `batch(handle 1, flags 0,
+period 20 ms, latency 0)` writes `accdelay [20000000]`, `accbatch [0]`,
+`accbatch [1]` and returns 0; `batch` with latency 100 ms returns -1 with no
+write; `batch(handle 99)` returns 0 with no write; `flush(1)` and `flush(99)`
+return 0 with no write.
+
+Consequence for the Android 11 image: the wrapper that loads a legacy sensors
+module is `sensors@1.0-impl`, and it aborts unless the HAL advertises at least
+API 1.3 (`hardware/interfaces/sensors/1.0/default/Sensors.cpp:98`). The image
+ships no sensors HAL service because the stock module is API 1.0
+(`device-ct07/device.mk:104-105`). Both the blob and this replacement are
+therefore not loaded by the current image. Raising `common.version` to
+`SENSORS_DEVICE_API_VERSION_1_3` and adding a sensors service would expose the
+accelerometer, but would change what the framework calls and cannot be tested
+without a phone; the version is deliberately left at the stock 1.0.
+
+## 4. Kernel interface
+
+Two independent kernel interfaces exist in this kernel:
+
+**(a) Legacy hwmsen.** `/sys/class/misc/hwmsensor/hwmsensordevnum` then
+`/dev/hwmsensor` (`drivers/misc/mediatek/hwmon/hwmsen/hwmsen_dev.c`: attributes
+`:982-987`, misc registration `:1293-1296`, attribute creation `:1303`;
+device name in `hwmsensor.h:124-125`). It is built because
+`CONFIG_MTK_SENSOR_SUPPORT=y` (`ct07_go_defconfig:184`). The stock module
+probes it before using interface (b).
+
+**(b) "Sensor standard" accelerometer.** `drivers/misc/mediatek/accelerometer/accel.c`:
+
+| object | kernel source |
+|---|---|
+| misc device `m_acc_misc`, no control ioctl; sysfs only | `accel.c:550-552`, `hwmsensor.h:130`, `drivers/char/misc.c:208-209` |
+| `/sys/class/misc/m_acc_misc/accactive` (rw, prints `acc_data.vender_div`) | `accel.c:596`, show `:337-346`, store `:320-327` |
+| `.../accdelay`, `.../accbatch`, `.../accflush`, `.../accenablenodata`, `.../accdevnum` | `accel.c:595-600`, group `:602-610`, `:656-658` |
+| `/dev/input/event<N>`, N from `accdevnum`; input device `m_acc_input` | `accel.c:560-592`, `accel.c:390-402`, evdev name `drivers/input/evdev.c:1188` |
+| sample stream: `ABS_X/Y/Z`, `ABS_WHEEL` (status), `REL_X` (ready), `REL_HWHEEL`/`REL_DIAL` (timestamp halves), `SYN_REPORT` | `accel.c:666-680`, `accelerometer/inc/accel.h:40-46`, `include/uapi/linux/input.h:182-185,805-830` |
+
+The ABI values (paths, event codes, the 16-byte `input_event` layout, the
+mir3da divisor 1000 and status 2) are in
+`platform/mt6735-k3.18/sensors_kernel.h`, with the kernel file and line for
+each. The accelerometer driver registers `vender_div = 1000`
+(`mir3da_cust.c:1602`) and reports `SENSOR_STATUS_ACCURACY_MEDIUM` = 2
+(`mir3da_cust.c:1435`, `hwmsen_dev.h:25`).
+
+How the stock module probes: it tries (a) first, then reads `m_acc_misc/accdevnum`
+and opens `/dev/input/event<N>`, then probes the whole `m_*_misc` family
+(`m_batch_misc`, `m_la_misc`, `m_rv_misc`, `m_grv_misc`, `m_grav_misc`,
+`m_gmrv_misc`, ...). Those other drivers are not built on this kernel, so
+their opens fail with `ENOENT`; `m_batch_misc` in particular never appears
+because `batch_probe()` gives up when no driver has called
+`batch_driver_add()` (`hwmon/batchsen/batch.c:1037-1041,1117-1119`). The
+replacement uses only interface (b) and does not probe the absent drivers
+(§9).
+
+The input core drops an `EV_ABS` event whose value equals the last value for
+that code (`drivers/input/input.c:241-248`) and an `EV_REL` event with value
+zero (`:314-316`). The test event stream (`tests/mkevents.py`) models those
+drops, so a still phone queues no axis after the first sample.
+
+## 5. Control operations
+
+`enable`/`AccelerationSensor::enable(int en)` (0xa910):
+
+```
+ALOGD("Accel ACC enable: handle:%d, en:%d", handle, en)
+strcpy(buf_path, "<misc>/accactive")
+fd = open(path, O_RDWR)
+if (fd < 0) { ALOGD("Accel no ACC enable control attr"); return -1; }
+mEnabled = en
+buf = en ? "1" : "0"
+if (en) mTimeStamp = getTimestamp() + 350000000      /* 0x14dc9380 = 350 ms */
+write(fd, buf, 2)                                    /* digit + NUL */
+close(fd)
+```
+
+Evidence: blob 0xa911-0xa9d0; the 350 ms constant is the literal pair
+`0x14dc9380` loaded at 0xa990/0xa994. The kernel `acc_store_active` uses
+`strncmp(buf, "1", 1)` / `"0"` (`accel.c:320-327`), so the embedded NUL is
+harmless. The 350 ms window drops every sample whose `SYN_REPORT` is processed
+within that time after `enable()` (`blob 0xaf1e-0xaf24`).
+
+`setDelay`/`AccelerationSensor::setDelay(int handle, int64_t ns)` (0xa76c):
+formats the value as decimal (no newline, no NUL; `snprintf` + `strlen`) and
+writes it to `<misc>/accdelay` opened `O_RDWR` (`accel.c:597`). The kernel
+accepts decimal text (`accel.c:364-379`); its show handler returns 0 bytes
+(`accel.c:382-388`).
+
+`batch` (0xa830) and `flush` (0xa9f8) exist in the stock blob and are measured
+in §3; the framework never calls them for API 1.0.
+
+Unknown handle: `activate` returns 0 and changes nothing; `setDelay` returns
+`-EINVAL`. The replacement keeps those returns.
+
+## 6. Data path
+
+`readEvents(sensors_event_t *data, int count)` (0xaea4):
+
+1. `count <= 0` returns `-EINVAL`.
+2. Locks the sensor mutex.
+3. Calls `mInputReader.fill(mDataFd)`: one `read(fd, mHead, mFreeSpace * 16)`
+   on the blocking evdev fd. A negative result returns `-errno`; a short
+   record returns `-EINVAL` (`0x9a0a`, `0x9a60`).
+4. For each buffered `input_event`, `readEvent` calls `processEvent(type, code,
+   value)` for `EV_ABS`/`EV_REL`. For `EV_SYN`, if enabled and
+   `elapsedRealtimeNano() >= mTimeStamp`, it fills the pending event, copies
+   `0x68` bytes (`sizeof(sensors_event_t)`) into the caller's array, clears
+   only the timestamp field (`this+0x1060`) for the next sample, and stops if
+   `count` events have been produced.
+5. Returns the number of events. `fill()` is called once per `readEvents` (with
+   further reads only after the first batch has been drained), so one poll
+   returns what one read delivered, not necessarily `count` samples.
+
+`processEvent` (0xada0):
+
+| code | action |
+|---|---|
+| `ABS_X` (0) | `x = (float)value / (float)mDiv` |
+| `ABS_Y` (1) | same for `y` |
+| `ABS_Z` (2) | same for `z` |
+| `ABS_WHEEL` (8) | `status = (uint8_t)value` - one `strb` at `this+0x1074`, the `int8_t acceleration.status` |
+| other `EV_ABS` | `ALOGE` unhandled |
+| `REL_X` (0) | ignored (data-ready marker); other `REL_X` values are only the ready marker |
+| `REL_HWHEEL` (6) | `timestamp = (timestamp & 0xffffffff) \| (value << 32)` |
+| `REL_DIAL` (7) | `timestamp = (timestamp & ~0xffffffff) \| (uint32_t)value` |
+| other `EV_REL` | `ALOGE` |
+
+The emitted event carries `version = sizeof(sensors_event_t) = 104`, `sensor =
+handle (1)`, `type = accelerometer (1)`, the axes kept from the last values,
+the driver timestamp from `REL_HWHEEL`/`REL_DIAL` (`acc_data_report`'s `nt`,
+`accel.c:666-680`), or `elapsedRealtimeNano()` only when the sample carried no
+stamp. The pending event template is initialised at constructor time
+(`0xaafc`) with the data union zeroed; the driver timestamp is in the sample
+event, not the SYN clock.
+
+The divisor: at open time the stock constructor opens
+`/sys/class/misc/m_acc_misc/accactive` `O_RDWR`, reads up to 63 bytes and
+`sscanf`s `"%d"` into `mDiv` (`0xac72`, result ignored), logging `"Accel read
+div buf(%s), mdiv %d"`. `mDiv` defaults to 1. On this kernel the attribute
+prints `vender_div = 1000` (`accel.c:337-346`, `mir3da_cust.c:1602`), so
+milli-g values from mir3da are published as `raw / 1000` = g. The field is
+documented as m/s², but changing the scale would change the stock phone's
+behaviour; this tree reproduces the stock scale.
+
+`poll` (the v0 `Sensors::poll` around 0x9950) loops on the sensor's
+`readEvents`; the observable rule tested here is that a call returns the
+complete queued stream up to `count`, does not wait for `count` events when
+the device has less ready, and waits (blocking read) when the queue is empty.
+The replacement implements that with one blocking read per batch and a
+zero-timeout `poll()` between reads.
+
+## 7. `msensord` (not part of this component)
+
+`system/bin/msensord` is a dead launcher for the legacy `msensor` platform
+driver: it watches `/sys/bus/platform/drivers/msensor/daemon` and `daemon2`
+and starts an init service named by their contents through `init.svc.%s`.
+That platform driver is only registered with the ALSPS driver, which is
+disabled on this board (`ct07_defconfig:227-231`), so the attributes never
+appear and the program exits. It is not replaced by this component.
+
+## 8. Device values and test world
+
+Value that can differ between phones is run-time configuration in
+`devices/ctyon-ct07/sensors/sensors.conf`; every key, type, default and how to
+find it on a phone is documented in `CONFIG.md`. All reference CT07 values
+(accelerometer event 2, hwmsen device/event 3, mir3da divisor 1000, status 2)
+equal the platform defaults in `platform/mt6735-k3.18/sensors_kernel.h`, so
+the file only carries comments. The HAL reads `accel_event_num` and
+`enable_ignore_ms` from `/vendor/etc/mtkoss/sensors.conf`; the other keys seed
+the test-world fixtures.
+
+The test-world files in `devices/ctyon-ct07/sensors/` are:
+
+* `fixtures/accelerometer.tmpl`: the `m_acc_misc` attributes, `accdevnum`, the
+  character device and the accelerometer evdev stream. `accactive` contains
+  `accel_divisor` (the mir3da value 1000).
+* `fixtures/phonetree.tmpl`: the same plus the legacy hwmsen device and its
+  input event (`CONFIG_MTK_SENSOR_SUPPORT=y`); the batch misc nodes are absent.
+* `README.md`: how another phone finds its own values.
+
+Kernel paths, event codes and layouts are not stored there; they are in
+`platform/mt6735-k3.18/sensors_kernel.h`. Templates are rendered at build/test
+time by `tests/mkfixtures.py` from the platform header and the device's
+`sensors.conf`, so the ABI paths and device values appear in exactly one
+place.
+
+## 9. Deliberate differences
+
+The replacement matches the stock binary on the tested events, return values,
+sysfs writes and input bytes. These differences are intentional:
+
+* **Positive divisor guard.** The stock `sscanf`s `accactive` straight into
+  `mDiv` without checking it. A literal `0` in that attribute would divide by
+  zero and publish `inf`/`nan`; the replacement applies the parsed divisor only
+  when `div > 0`, keeping the constructor default 1 otherwise. On the phone
+  the kernel reports 1000, so the output is unchanged. Reason: finite sensor
+  data / data integrity.
+* **No probing of unbuilt sensor drivers.** The stock HAL probes the legacy
+  hwmsen stack and the whole `m_*_misc` family at open and on every fallback.
+  On this kernel only the accelerometer and hwmsen devices exist; the
+  replacement talks only to the accelerometer's `m_acc_misc` and evdev nodes.
+  The control path, events, returns and writes on the accelerometer are
+  identical. Reason: do not open/issue ioctls to absent or unused drivers.
+* **No `batch`/`flush` implementation.** The stock blob implements both; the
+  device advertises API 1.0 and `fifoMax = 0`, so the framework never calls
+  them. The replacement leaves them out rather than shipping unreachable code.
+  Measured stock values are recorded in §3.
+* **No leak on repeated open.** The stock module keeps a poll-context pointer
+  in `.bss 0x1f0d8` without clearing it, leaking it on a second open. The
+  replacement frees its device in `close()` and does not retain the pointer.
+  Reason: memory safety; no caller-visible behaviour changes on a normal HAL
+  lifecycle.
+* **Event-number fallback from configuration.** If the kernel's `accdevnum`
+  attribute cannot be read the replacement uses `accel_event_num` (platform
+  default 2) instead of failing open; an explicit `sensors.conf` key also
+  overrides the attribute. When the attribute exists and no key is set, the
+  replacement reads it exactly like the stock module.
+* **Tunable enable window.** `enable_ignore_ms` in `sensors.conf` defaults to
+  the stock 350 ms; without an override the window and return values are
+  identical to the stock module.
+* **Log text is not identical.** The replacement logs the control operations
+  and errors it performs but does not reproduce every stock debug line or the
+  probe messages of absent drivers. Log text is not part of the HAL ABI and is
+  not compared by the differential test.
+
+## 10. Build-time generated data and tests
+
+`tools/sensors-extract.py` reads `sSensorList` from the user's stock
+`sensors.<platform>.so` - named by `MTKOSS_sensors_STOCK_MODULE` in the
+device's `BoardConfig.mk`, or found under `$MTKOSS_SYSROOT` in the tests - and
+emits the sensor list used by the component; no vendor table or blob bytes are
+committed. The test build uses the same extractor and generates the event
+streams and fixtures under its output directory from the device's
+`sensors.conf` and the platform defaults. No stock-run logs or traces are
+committed.
+
+`tests/run.sh <outdir>` builds the replacement with `MTKOSS_CONFIG_DIR`
+pointing at a test directory containing `devices/<device>/sensors/*.conf`,
+plus a second module compiled with an empty configuration directory, the
+emulator, harness, answer probe, event streams and fixtures, then:
+
+* checks the emulator's own answers (`tests/answers.c` against the kernel ABI:
+  `ENOENT` for missing device paths, `EACCES` for read-only attributes, `fd`
+  for writable ones, `write()` count, `access()` modes, `-ENOTTY` for an
+  unmodelled ioctl, `POLLIN|POLLOUT|...` on text attributes, a real evdev
+  pipe returning all queued bytes in one read and polling empty afterwards);
+* runs the stock module and the replacement in seven cases: `still`, `oneaxis`,
+  `moving`, `burst` (`count=8`, six queued samples), `gate` (poll inside the
+  350 ms enable window), `phonetree` (accelerometer plus legacy hwmsen nodes),
+  and `reenable` (off/on between still samples);
+* compares every `sensors_event_t` field (including the int8 `status` and
+  timestamp), return values, sysfs writes and the bytes consumed from the
+  accelerometer evdev stream;
+* runs the no-configuration module on the `still` world and checks that the
+  platform defaults reproduce the stock module's events, return values, sysfs
+  writes and consumed input bytes;
+* verifies that the stock and replacement both produce no event inside the
+  enable window and that the replacement writes the control attributes.
+
+It exits non-zero on any difference. Log text and the stock's probes of
+drivers this kernel does not build are excluded for the reasons in §9.
+
+## 11. Unknowns
+
+* The hwmsen data path (`HWM_IO_GET_SENSORS_DATA` on `/dev/hwmsensor` and its
+  input event) is present on the phone but its return structure is not
+  modelled; only the accelerometer control path is compared in `phonetree`.
+* `read()` on a fixture `chr` entry answers `EAGAIN`; a real misc device
+  opened blocking would block. No test relies on that answer.
+* A signal arriving during a blocking `readEvents` (the `-errno` path) is not
+  exercised; tests end by an alarm after the queued samples are drained.
+* `batch`/`flush` are measured by reading the stock blob but not differential-
+  tested because API 1.0 calls them from no framework path.
+* How `sensors_poll_context_t` gates `readEvents` on the halfword at
+  descriptor+0x7a (`0x985a`, `0x97c4`) was not measured; the observable
+  `count=8`/`count=16` polling behaviour matches the stock module in the tests.
+* Whether the phone's framework will load this HAL depends on adding an API
+  1.3 declaration and a sensors service outside this component (§3).

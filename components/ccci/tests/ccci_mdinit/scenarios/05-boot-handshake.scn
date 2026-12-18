@@ -1,0 +1,27 @@
+# Boot handshake, replacement only. The monitor delivers the two messages the
+# kernel sends while MD1 boots (port_kernel.c:499 CCCI_MD_MSG_BOOT_UP,
+# port_kernel.c:506 CCCI_MD_MSG_BOOT_READY) plus one battery-info request, and
+# the daemon has to publish mtk.md1.status=bootup then ready, set
+# ril.mux.report.case and answer boot-up with CCCI_IOC_SEND_RUN_TIME_DATA.
+#
+# Packets are raw bytes. The kernel fills the header as native little-endian
+# u32 (mt_ccci_common.h:75, port_char.c:192), so the words below are
+#   data[0]=0xffffffff  data[1]=CCCI_MD_MSG_*  word2=0xf0000000  reserved=0.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+ior 0x80044308 01000000
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0e00f5fa 000000f0 00000000
+exit 0

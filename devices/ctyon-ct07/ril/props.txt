@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+# Android properties the test shim serves to both RIL libraries.  They are the
+# phone's build properties plus the state the modem daemons and framework
+# publish before rild starts.  See README.md for where another phone reads
+# its own values.
+ro.mtk_enable_md1=1
+ro.mtk_enable_md2=0
+ro.mtk_enable_md5=0
+ro.mtk_volte_support=0
+ro.mtk_ims_support=0
+ro.mtk_epdg_support=0
+ro.mtk_c2k_support=0
+ro.mtk_dt_support=0
+ro.mtk_svlte_support=0
+ril.emulation.userload=0
+ril.muxreport=0
+persist.radio.simswitch=1
+persist.radio.multisim.config=dsds
+persist.gemini.sim_num=2
+ril.current.share_modem=2
+ro.telephony.sim.count=2
+ro.telephony.default_network=9,1
+ro.build.type=userdebug
+
+# --- published by the modem daemons -----------------------------------------
+mtk.md1.status=ready
+mtk.md1.starttime=0
+ril.mux.report.case=0
+mount.md1.ready=1
+# --- written by the framework/rild before rild starts ----------------------
+ril.active.md=0
+ril.ready.sim=false
+gsm.sim.state=READY
+gsm.operator.numeric=26201
+gsm.operator.alpha=Telekom
+gsm.network.type=UMTS
+gsm.sim.operator.numeric=26201
+ril.iccid.sim1=89860012345678901234
+
+# --- the rest of the normal boot state ---------------------------------------
+# The modem is up and READY (md_state 3); rild starts after gsm0710muxd.
+ro.crypto.state=unencrypted
+vold.decrypt=trigger_restart_framework
+service.nvram_init=Ready
+mtk.md1.mode=0
+ril.muxreport=0

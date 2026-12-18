@@ -1,0 +1,24 @@
+# MD EE with a positive persist.ril.ee.delay. The daemon boots MD1, gets the
+# exception message and must notify rild through CCCI_IOC_SEND_SIGNAL_TO_USER
+# (0x4004432b) with (SIGUSR2 << 16) | pid, the layout FUN_000078b0 builds at
+# 0x7a1e. It must not touch mtk.md1.status here: the stock blob only publishes
+# net.cdma.mdmstat="exception", and only for the CDMA slot (0x78c0).
+#
+# Byte order as in 05-boot-handshake.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+dev /dev/ccci_monitor
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop ril.pid.1=1234
+prop persist.ril.ee.delay=3
+ior 0x80044308 01000000
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0300f5fa 000000f0 00000000
+exit 0

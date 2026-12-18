@@ -1,0 +1,40 @@
+# Full exception-then-reset recovery sequence, with EE notification.
+#
+# Packets, in order:
+#   BOOT_UP, BOOT_READY, EXCEPTION, RESET, READY_TO_RESET, BOOT_UP, BOOT_READY.
+# EXCEPTION in the ready state sets the blob's EE flag and notifies rild
+# (persist.ril.ee.delay=2, ril.pid.1); RESET takes the upper layers down and
+# leaves the modem gated; READY_TO_RESET (sent by dev_char_close when the last
+# critical user closes, port_char.c:126) queries the active md type, starts
+# ccci_fsd, sends the mdlog boot data and DO_START_MD; the following BOOT_UP and
+# BOOT_READY bring the modem back and write ril.mux.report.case=2 once.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+file /sys/mtk_ssw/mode "0x1\n"
+dir /data/ccci_cfg
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=2
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0300f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0400f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0600f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+exit 0
+prop ril.pid.1=1234

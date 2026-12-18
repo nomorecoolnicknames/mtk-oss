@@ -1,0 +1,8 @@
+# wmt_loader: no usable property.  On this kernel the power-on request is a
+# stub that fails (-1), so the loader takes its "power on failed" branch and
+# asks for the SOC id, which is 0x0321 on CONFIG_ARCH_MT6735.
+ioctl /dev/wmtdetect 0x80047706 -1
+ioctl /dev/wmtdetect 0x80047703 0x0321
+ioctl /dev/wmtdetect 0x80047707 0
+ioctl /dev/wmtdetect 0x80047704 0
+ioctl /dev/wmtdetect 0x80047705 0

@@ -1,0 +1,36 @@
+# A monitor port that answers nothing but errors, differential in what it can be.
+#
+# read() on /dev/ccci_monitor returns -1/EIO for the first 400 attempts. The
+# stock blob retries such a read forever with no pause, so its journal can only
+# be bounded by the scenario: after 400 failed reads the harness ends the run and
+# says so ("read ... -> scenario-end"). The replacement pauses 100 ms between
+# attempts and gives up after 50, which is the round-2 change; the two journals
+# therefore differ on purpose, and run.sh checks each side for its own shape
+# instead of comparing them event by event.
+#
+# This case is NON-DIFFERENTIAL and says so: the stock blob cannot be run to a
+# natural end here (it never stops retrying).
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+readfail /dev/ccci_monitor 400
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+ior 0x80044308 01000000
+exit 0

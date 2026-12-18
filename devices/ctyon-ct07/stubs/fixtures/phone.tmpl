@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Ctyon CT07 kernel surfaces for the stub-library differential test.
+# Kernel paths come from platform/mt6735-k3.18/stubs_kernel.h.  The CT07
+# defconfig sets CONFIG_MTK_AEE_FEATURE=y (ct07_go_defconfig:277), so the AED
+# misc devices and /proc/aed exist; CONFIG_MTK_AEE_MRDUMP stays at its default
+# n (Kconfig:40-42), so /sys/module/mrdump/version is absent.
+# /dev/binder is present on the phone (ct07_go_defconfig:421-422) but binder
+# IPC is not modelled by the emulator; stock libperfservicenative is therefore
+# only checked for its symbol set (SPEC.md section 4).
+chr	@STUBS_AED_DEV_EE@	-
+chr	@STUBS_AED_DEV_KE@	-
+ro	@STUBS_AED_PROC_EE_COREDUMP@	
+ro	@STUBS_AED_PROC_REBOOT_REASON@	mtk_ram_console not enabled.
+rw	@STUBS_BOOT_MODE_ATTR@	@STUBS_DEFAULT_BOOT_MODE_TEXT@

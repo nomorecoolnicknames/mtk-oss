@@ -1,0 +1,32 @@
+# The time-sync port exists on the phone and /data/ccci_cfg/timezone has a value
+# (a phone that has booted once). The daemon answers the modem with an ioctl on
+# the port; what it sends is masked in the comparison, because the stock blob
+# calls gettimeofday with a NULL tv and then passes an uninitialised stack word
+# (0x9f9c, 0xa064) instead of a time. The shape - one TIMEZONE at start-up, then
+# WAIT_TIME_UPDATE/UPDATE_TIME pairs - is compared.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+file /sys/mtk_ssw/mode "0x1\n"
+dir /data/ccci_cfg
+hexfile /data/ccci_cfg/timezone 00105e5f
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+dev /dev/ccci_ipc_5
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+exit 0

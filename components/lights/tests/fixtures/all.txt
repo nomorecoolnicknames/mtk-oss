@@ -1,0 +1,16 @@
+rw	/sys/class/leds/lcd-backlight/brightness	0
+rw	/sys/class/leds/keyboard-backlight/brightness	0
+rw	/sys/class/leds/button-backlight/brightness	0
+rw	/sys/class/leds/jogball-backlight/brightness	0
+rw	/sys/class/leds/red/brightness	0
+rw	/sys/class/leds/red/trigger	none
+rw	/sys/class/leds/red/delay_on	0
+rw	/sys/class/leds/red/delay_off	0
+rw	/sys/class/leds/green/brightness	0
+rw	/sys/class/leds/green/trigger	none
+rw	/sys/class/leds/green/delay_on	0
+rw	/sys/class/leds/green/delay_off	0
+rw	/sys/class/leds/blue/brightness	0
+rw	/sys/class/leds/blue/trigger	none
+rw	/sys/class/leds/blue/delay_on	0
+rw	/sys/class/leds/blue/delay_off	0

@@ -1,0 +1,9 @@
+# The controller on /dev/stpbt, an NVRAM record with a usable BD address
+# (11:22:33:44:55:66), the chip id the loader writes on the reference device, and a
+# NVRAM that is ready.  The same file drives the stock libbluetooth_mtk.so and
+# the replacement; only what they put on the wire is compared.
+prop service.nvram_init Ready
+prop persist.mtk.wcn.combo.chipid 0x0321
+prop persist.bt.syslog.enable 1
+hci /dev/stpbt
+nvram 1 64 1 112233445566a1a2b1b2b3b4c1c2c3c4c5c6d1d2d3d4d5d6d7e1e2f1f2f30102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fixture for the emulator answer probe (tests/answers.c).
+# One rw text attribute, one ro text attribute, one chr device and one evdev
+# input queue; paths come from platform/mt6735-k3.18/sensors_kernel.h and the
+# input event number from the device's sensors.conf (platform defaults if unset).
+rw	@SENSORS_DELAY_ATTR@	0
+ro	@SENSORS_DEVNUM_ATTR@	@SENSORS_DEFAULT_ACCEL_EVENT_NUM@
+chr	@SENSORS_MISC_DEV@	-
+ev	@SENSORS_INPUT_EVENT_DIR@/event@SENSORS_DEFAULT_ACCEL_EVENT_NUM@	@EVENTS@

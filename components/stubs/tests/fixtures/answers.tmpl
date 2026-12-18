@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fixture for the emulator answer probe (tests/answers.c).
+# The boot-mode attribute is 0644 and writable; the reboot-reason entry is
+# 0444; aed0 is a misc character device; the MRDUMP version attribute is
+# absent because the reference kernel does not build CONFIG_MTK_AEE_MRDUMP.
+rw	@STUBS_BOOT_MODE_ATTR@	@STUBS_DEFAULT_BOOT_MODE_TEXT@
+ro	@STUBS_AED_PROC_REBOOT_REASON@	mtk_ram_console not enabled.
+chr	@STUBS_AED_DEV_EE@	-

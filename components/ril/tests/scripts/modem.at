@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+# AT script for the RIL differential test.
+#
+#   RULE <channel|*> <command prefix> :: <reply line>[|<reply line>...][;; <urc>|...]
+#   BOOT <channel> <line>       sent once when the RIL comes up (not used here;
+#                               the 60 cases drive the RIL instead)
+#
+# Replies are matched in file order, first match wins, so the longer forms come
+# before the shorter ones they share a prefix with (AT+ECSQ=1 before AT+ECSQ).
+# The reply "PROMPT" (rild6 still supports it) sends the bare "> " of a
+# prompt-style AT+CMGS; the stock RIL uses the inline form instead, see the
+# AT+CMGS= rule.  SPEC.md §16-§17 and §19 record the evidence for each
+# fixture.
+
+# STK, TTY, cell broadcast activation and band mode replies; synthetic
+# parser-compatible fixtures (SPEC.md §19).
+RULE * AT+STKENV= :: OK
+RULE * AT+STKTR= :: OK
+RULE * AT+STKCALL= :: OK
+RULE * AT+CUSATE= :: +CUSATE: "0102"|+CUSATE2: 144,0|OK
+RULE * AT+CTMCALL= :: OK
+RULE * AT+CSCB? :: +CSCB: 0,"",""|OK
+RULE * AT+CSCB=1 :: OK
+RULE * AT+CSCB=0 :: OK
+RULE * AT+ECSQ=1 :: OK
+RULE * AT+ENBR :: +ENBR: 1,20,1234,5678|+ENBR: 2,20,128|OK
+RULE * pttycmd1 AT+EPSB? :: +EPSB: 2|OK
+RULE * AT+ECSQ=0 :: OK
+RULE * AT+ECSQ :: +ECSQ: 20,0,0,0|OK
+RULE * AT+CMEE=1 :: OK
+RULE * AT+CREG=2 :: OK
+RULE * AT+CREG? :: +CREG: 3,1,"0001","1234",7|OK
+RULE * AT+CGREG=1 :: OK
+RULE * AT+CGREG=2 :: OK
+RULE * AT+CGREG? :: +CGREG: 3,1,"0001","1234",7|OK
+RULE * AT+CEREG=1 :: OK
+RULE * AT+CMGF=0 :: OK
+RULE * AT+CPMS= :: +CPMS: 3,30,3,30,3,30|OK
+RULE * AT+CLIP=1 :: OK
+RULE * AT+CMER= :: OK
+# +ES3G: <3G SIM slot>,<...>. The stock RIL compares the first field with the
+# modem's main protocol (queryMainProtocol(), from persist.radio.simswitch) and
+# when they differ it writes ril.mux.report.case=2 / ril.muxreport=1 - the signal
+# that makes muxreport recycle the modem - and restarts its own init. On this
+# phone both say SIM1, so the reply is 1,1 (SPEC.md §4).
+RULE * AT+ES3G? :: +ES3G: 1,1|OK
+RULE * AT+EFUN=1 :: OK ;; +CREG: 2,1,"26201","0001ABCD",7
+RULE * AT+EFUN=0 :: OK
+RULE * AT+CPIN? :: +CPIN: READY|OK
+RULE * AT+CIMI :: 262011234567890|OK
+RULE * AT+CGSN :: 123456789012345|OK
+RULE * AT+EGMR=0,9 :: +EGMR: 1234567890123456|OK
+RULE * AT+CGMR :: +CGMR: MOLY.LR12.A11.TEST|OK
+RULE * AT+COPS? :: +COPS: 0,2,"26201",7|OK
+RULE * AT+COPS=0 :: OK
+RULE * AT+COPS=1,2 :: OK
+RULE * AT+COPS=? :: +COPS: (2,"Vodafone DE","Vodafone","26202",0,0),(1,"Telekom","TMD","26201",0,0)|OK
+RULE * AT+EPBSE=? :: +EPBSE: 10,17,16,0|OK
+RULE * AT+EPBSE= :: OK
+RULE * AT+ERAT? :: +ERAT: 0,0,6,0|OK
+RULE * AT+ERAT= :: OK
+RULE * AT+CLCC :: +CLCC: 1,0,0,0,0,"0601234567",129|OK
+RULE * ATD :: OK
+RULE * ATA :: OK
+RULE * AT+CHLD :: OK
+RULE * AT+CRSM= :: +CRSM: 144,0,"98680111777456612345"|OK
+# SIM lock state: getCardStatus/QUERY_FACILITY_LOCK query +CLCK with mode 2;
+# value 1 = enabled, 0 = disabled (3GPP TS 27.007 7.4).
+RULE * AT+CLCK="SC",2 :: +CLCK: 1|OK
+RULE * AT+CLCK="FD",2 :: +CLCK: 0|OK
+# SIM refresh comes from a proactive command URC; the REFRESH command-details
+# TLV (type 0x01, qualifier 0x00) is the one onSimRefresh parses.
+RULE * AT+CLCK="PN",2 :: +CLCK: 1|OK ;; +STKPCI: 0,"D00E8103010100820281829200"
+RULE * AT+CGDCONT= :: OK
+RULE * AT+CGACT=1 :: +CGEV: ME PDN ACT 1|OK
+RULE * AT+CGACT=0 :: OK
+RULE * AT+CGACT? :: +CGACT: 1,1|OK
+RULE * AT+CGDATA= :: OK
+# the address the modem assigns; the RIL reads it back after AT+CGDATA and
+# configures ccmni<cid> with it (SPEC.md §9)
+RULE * AT+CGPADDR= :: +CGPADDR: 1,"10.44.7.3"|OK
+RULE * AT+CMGS= :: +CMGS: 42|OK
+RULE * AT+CEER :: +CEER: 16,"Normal call clearing"|OK
+RULE * AT+CMUT? :: +CMUT: 0|OK
+
+# SIM APDU / logical channel / authentication replies.  +CGLA: <length>,<hex>
+# carries the response TLV (or data) bytes followed by SW1/SW2 in the last
+# four hex digits (3GPP TS 27.007 7.2.1).  Open channel returns a channel
+# byte before the SW; AT+CCHO answers with the bare session number.
+# Cell info: AT+ECELL (<num>,<act>,<cid>,<lac>,<mcc>,<mnc>,<pci>,<arfcn>,
+# <sig1>,<sig2>,<sig3>,<sig4>,<ext1>,<ext2>) and the +ECELLINFO URC use the
+# same 13-field form; act 7 is LTE.
+RULE * AT+ECELL= :: OK ;; +CIEV: 7,1|+CIEV: 7,2|+CIEV: 7,3|+CIEV: 7,0|+CIEV: 9,"05/17/03,12:34:56","+22"|+CIEV: 9,"05/17/03,12:34:56",+22|+CSSI: 1,2|+CSSU: 3,4,"5551234",5|+CBM: 4|00112233
+RULE * AT+ECELL :: +ECELL: 1,7,101,102,103,104,105,106,107,108,109,110,111,112|OK ;; +ECELL: 1,7,101,102,103,104,105,106,107,108,109,110,111,112
+RULE * AT+CGLA=0,10,"0070000001" :: +CGLA: 6,"019000"|OK
+RULE * AT+CGLA=0,18 :: +CGLA: 12,"AABBCCDD9000"|OK
+RULE * AT+CGLA=1,18 :: +CGLA: 12,"AABBCCDD9000"|OK
+RULE * AT+CGLA= :: +CGLA: 4,"9000"|OK
+RULE * AT+CCHO= :: 1|OK
+# Supplementary services: USSD send/cancel (27.007 7.15 / 7.16), CLIR
+# query (7.7 +CLIR: <n>,<m>), call waiting query (+CCWA: <status>,<class>)
+# and call forwarding query (+CCFC: <status>,<class>,"<number>",<type>,
+# "<subaddr>",<satype>,<time>, 27.007 7.11/7.12).  The +CUSD URC carries a
+# UCS2 DCS (72) "Hello" payload.
+RULE * AT+ECUSD=2,1 :: OK ;; +CUSD: 0,"00480065006C006C006F",72
+RULE * AT+ECUSD=2,2 :: OK
+RULE * AT+CLIR= :: OK
+RULE * AT+ECUSD=1,1,"*#31#" :: +CLIR: 1,2|OK
+RULE * AT+ECUSD=1,1,"#67**11#" :: +CCFC: 1,1,"+491710760000",129,"",129,20|OK
+RULE * AT+ECUSD=1,1,"*#43#" :: +CCWA: 1,1|OK
+RULE * AT+CSCA? :: +CSCA: "+491710760000",145|OK ;; +CMT: 13,13|00000B916282110365F700003220622154360008C872B47DA7D3E9
+RULE * AT+CSCA= :: OK
+RULE * AT+CSAS :: OK
+RULE * AT+CMGW= :: +CMGW: 1|OK
+RULE * AT+CMGD= :: OK
+RULE * AT+CMMS=1 :: OK
+RULE * AT+CMMS=0 :: OK
+RULE * AT+EMEMS= :: OK
+
+RULE * AT+VTS= :: OK
+RULE * AT+ECUSD=1,1,"*#30#" :: +CLIP: 1,2|OK
+# (the catch-all is last: rules are first-match-wins in file order)
+
+# --- the stock RIL's start-up sequence, on the URC channel -----------------
+RULE * ATE0Q0V1 :: OK
+RULE * ATS0=0 :: OK
+RULE * AT+ESSP=1 :: OK
+RULE * AT+PSBEARER=1 :: OK
+RULE * AT+ECPI= :: OK
+RULE * AT+CSSN= :: OK
+RULE * AT+COLP=1 :: OK
+RULE * AT+CSCS= :: OK
+RULE * AT+CUSD=1 :: OK
+RULE * AT+EIUSD= :: OK
+RULE * AT+CGEREP= :: OK
+RULE * AT+CTZR=1 :: OK
+RULE * AT+EGMR= :: OK
+RULE * AT+CEPPI? :: +CEPPI: 0|OK
+RULE * AT+EINFO= :: OK
+RULE * AT+EFD=? :: +EFD: (0-2)|OK
+RULE * AT+ECCP=1 :: OK
+RULE * AT+ECSRA? :: +ECSRA: 0|OK
+RULE * AT+CGDATA=? :: +CGDATA: "PPP"|OK
+RULE * AT+CGDCONT=? :: +CGDCONT: (1-10),"IP",,,(0-3),(0-4)|OK
+RULE * AT+EGPCAP=? :: +EGPCAP: (0-4)|OK
+RULE * AT+EPINC :: +EPINC: 0,3|OK
+RULE * AT+ESIMAPP= :: +ESIMAPP: 0|OK
+
+# catch-all for anything the script does not name
+RULE * * :: OK

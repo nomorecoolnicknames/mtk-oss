@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# Hypothetical board that creates every pid file any of the stock binaries
+# writes: the mutt pid files need FEATURE_MUTT_V2/FEATURE_THERMAL_DIAG and the
+# 3G/amddulthro coolers are built on other MTK platforms (SPEC.md section 2).
+rw	@THERMAL_PROC_CLSD_PID@	
+rw	@THERMAL_PROC_CLWMT_PID@	
+rw	@THERMAL_PROC_CLMUTT_TM_PID@	
+rw	@THERMAL_PROC_CLMUTT_TMD_PID@	
+rw	@THERMAL_PROC_TM_3GPID@	
+rw	@THERMAL_PROC_AMDDULTHRO_TM_PID@	
+ro	@THERMAL_PROC_MDM_MDINFOEX_THRE@	@THERMAL_CONFIG_MDINFOEX_THRE@
+ro	@THERMAL_NET_SYSFS_DIR@/@THERMAL_CONFIG_WLAN_IFACE@/@THERMAL_NET_OPERSTATE_ATTR@	up
+ro	@THERMAL_NET_SYSFS_DIR@/@THERMAL_CONFIG_CCEMNI_IFACE@/@THERMAL_NET_OPERSTATE_ATTR@	up

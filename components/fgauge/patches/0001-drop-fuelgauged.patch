@@ -1,0 +1,41 @@
+Drop the fuel-gauge daemon: its kernel interface does not exist
+
+fuelgauged loads lib/libfgauge.so, which opens a netlink socket for
+protocol 26 (NETLINK_FGD).  Only battery_meter_fg_20.c creates that socket,
+and drivers/power/mediatek/Makefile compiles that file only for
+CONFIG_MTK_HAFG_20, which the phone's defconfig does not set.  The socket
+fails with EPROTONOSUPPORT and the daemon blocks for ever in charger mode,
+while the kernel's own software gauge already publishes UI_SOC as
+POWER_SUPPLY_PROP_CAPACITY.  FG_daemon_log_level and FG_daemon_disable are
+likewise defined only in battery_meter_fg_20.c, so init's writes to them
+fail with ENOENT.
+
+--- a/rootdir/init.mt6735.rc
++++ b/rootdir/init.mt6735.rc
+@@
+-on property:persist.mediatek.fg.disable=1
+-    write /sys/devices/platform/battery_meter/FG_daemon_disable 1
+-
+-
+ on property:persist.mediatek.fg.log.enable=1
+ 		chmod 0666 /dev/kmsg
+-    write /sys/devices/platform/battery_meter/FG_daemon_log_level 7
+     write /proc/sys/kernel/printk 8
+ 
+ on charger
+ 		chmod 0666 /dev/kmsg
+-		write /sys/devices/platform/battery_meter/FG_daemon_log_level 7
+-    start fuelgauged
+     start servicemanager
+@@
+-service fuelgauged /system/bin/fuelgauged
+-    class main
+-    user system
+-    group system
+-
+--- a/proprietary-files.txt
++++ b/proprietary-files.txt
+@@
+-bin/fuelgauged
+@@
+-lib/libfgauge.so

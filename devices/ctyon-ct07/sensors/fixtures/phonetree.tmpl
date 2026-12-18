@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Whole sensor stack built on this board: the accelerometer interface plus the
+# legacy hwmsen device and its input event (CONFIG_MTK_SENSOR_SUPPORT=y,
+# ct07_go_defconfig:184; hwmsen_dev.c:1293-1303). Batch misc does not exist:
+# batch_probe() fails when no driver has called batch_driver_add()
+# (batch.c:1037-1041,1117-1119), so neither appears here.
+rw	@SENSORS_ACTIVE_ATTR@	@SENSORS_ACC_DIVISOR@
+rw	@SENSORS_DELAY_ATTR@	0
+rw	@SENSORS_BATCH_ATTR@	0
+rw	@SENSORS_FLUSH_ATTR@	0
+rw	@SENSORS_ENABLENODATA_ATTR@	0
+ro	@SENSORS_DEVNUM_ATTR@	@SENSORS_DEFAULT_ACCEL_EVENT_NUM@
+chr	@SENSORS_MISC_DEV@	-
+ro	@SENSORS_HWMSEN_DEVNUM_ATTR@	@SENSORS_DEFAULT_HWMSEN_DEVNUM@
+ro	@SENSORS_HWMSEN_HWMDEV_ATTR@	-
+rw	@SENSORS_HWMSEN_ACTIVE_ATTR@	0
+rw	@SENSORS_HWMSEN_DELAY_ATTR@	0
+rw	@SENSORS_HWMSEN_WAKE_ATTR@	0
+rw	@SENSORS_HWMSEN_TRACE_ATTR@	0
+chr	@SENSORS_HWMSEN_DEV@	-
+ev	@SENSORS_INPUT_EVENT_DIR@/event@SENSORS_DEFAULT_ACCEL_EVENT_NUM@	@EVENTS@
+ev	@SENSORS_INPUT_EVENT_DIR@/event@SENSORS_DEFAULT_HWMSEN_EVENT_NUM@	@EVENTS@

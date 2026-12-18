@@ -1,0 +1,10 @@
+# wmt_loader on this kernel: COMBO_IOCTL_EXT_CHIP_PWR_ON is the stub of a build
+# without combo support and answers -1 ("combo chip is not supported",
+# wmt_detect.c:170-184), so the detect step is never reached; GET_SOC_CHIP_ID
+# returns PLATFORM_SOC_CHIP = 0x0321 (CONFIG_ARCH_MT6735, mtk_wcn_consys_hw.h:43)
+# and the power-off answers 0 (wmt_detect.c:186-199 #else).
+ioctl /dev/wmtdetect 0x80047706 -1
+ioctl /dev/wmtdetect 0x80047703 0x0321
+ioctl /dev/wmtdetect 0x80047707 0
+ioctl /dev/wmtdetect 0x80047704 0
+ioctl /dev/wmtdetect 0x80047705 0

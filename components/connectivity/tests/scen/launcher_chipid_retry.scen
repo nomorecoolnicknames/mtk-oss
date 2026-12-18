@@ -1,0 +1,15 @@
+# The driver answers -1 to the first WMT_QUERY_CHIPID (the WMT task is not up
+# yet) and the chip id to the second.  The stock launcher sleeps 300 ms and asks the
+# driver directly; only an answer above zero is written to the property, so the
+# id from the second answer is used but never stored.
+prop service.wcn.driver.ready yes
+prop persist.mtk.wcn.combo.chipid 0x0337
+prop ro.build.type user
+ioctlseq /dev/stpwmt 0x8004a016 -1,0x6735
+ioctl /dev/stpwmt 0x4004a004 0
+ioctl /dev/stpwmt 0x4004a005 0
+ioctl /dev/stpwmt 0x4004a018 0
+ioctl /dev/stpwmt 0x4004a00d 0
+ioctl /dev/stpwmt 0x8004a01c -1
+ioctl /dev/stpwmt 0x4004a007 0
+poll /dev/stpwmt timeout

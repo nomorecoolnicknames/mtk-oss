@@ -1,0 +1,5 @@
+#!/bin/bash
+# Run a 32-bit Android program against your phone's system tree under qemu-arm.
+#   run32 [qemu options, e.g. -strace or -E VAR=x] program args...
+exec qemu-arm -L "${MTKOSS_SYSROOT:?source tools/emu/env.sh first}" \
+    -E LD_LIBRARY_PATH=/system/lib:/system/vendor/lib "$@"

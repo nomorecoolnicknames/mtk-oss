@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Thermal proc/sysfs nodes this board's kernel creates.
+# Paths come from platform/mt6735-k3.18/thermal_kernel.h; interface names and
+# the configured values from thermal.conf / platform defaults (CONFIG.md).
+#
+# Present on this board:
+#   clsd_pid           mtk_cooler_shutdown.c:374
+#   clwmt_pid          mtk_ts_wmt.c:1688 (CONFIG_MTK_COMBO_WIFI=y)
+#   mdm_*              mtk_ts_pa_thput.c:536-559 (PA_VIA_ATCMD=y)
+# Not created on this board:
+#   clmutt_tm_pid      FEATURE_MUTT_V2 is 0 (mt_cooler_setting.h:9)
+#   clmutt_tmd_pid     FEATURE_THERMAL_DIAG is 0 (mt_cooler_setting.h:13)
+#   tm_3Gpid           mtk_cooler_3Gmutt.o is not built
+#   amddulthro/tm_pid  mtk_cooler_amddulthro.o is not built
+rw	@THERMAL_PROC_CLSD_PID@	
+rw	@THERMAL_PROC_CLWMT_PID@	
+ro	@THERMAL_PROC_MDM_MDINFOEX_THRE@	@THERMAL_CONFIG_MDINFOEX_THRE@
+ro	@THERMAL_NET_SYSFS_DIR@/@THERMAL_CONFIG_WLAN_IFACE@/@THERMAL_NET_OPERSTATE_ATTR@	up
+ro	@THERMAL_NET_SYSFS_DIR@/@THERMAL_CONFIG_CCEMNI_IFACE@/@THERMAL_NET_OPERSTATE_ATTR@	up

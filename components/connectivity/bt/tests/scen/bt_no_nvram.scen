@@ -1,0 +1,13 @@
+# The controller on /dev/stpbt, an NVRAM record with a usable BD address
+# (11:22:33:44:55:66), the chip id the loader writes on the reference device, and a
+# NVRAM that is ready.  The same file drives the stock libbluetooth_mtk.so and
+# the replacement; only what they put on the wire is compared.
+prop service.nvram_init Ready
+prop persist.mtk.wcn.combo.chipid 0x0321
+prop persist.bt.syslog.enable 0
+hci /dev/stpbt
+nvram_fail 1
+# libnvram cannot give the record.  The stock library falls back to its built-in
+# default struct for the chip id, which carries a placeholder address and is
+# then written back to NVRAM; the replacement stops and reports.  Expected
+# divergence, see bt/tests/README.md.

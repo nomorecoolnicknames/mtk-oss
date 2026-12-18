@@ -1,0 +1,13 @@
+# /dev/ccci_monitor is missing: the daemon must retry the open 600 times at
+# 10 ms and then give up with exit status 1.
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/settings ""
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+exit 1

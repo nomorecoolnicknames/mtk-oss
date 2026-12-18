@@ -1,0 +1,16 @@
+# 6620_launcher on this kernel, with the answers the WMT driver really gives.
+# The requests below are the ones conn_soc/linux/pri/wmt_dev.c implements
+# (cases at :1876-2202, each answering 0 or the value named here).  GET_APO_FLAG
+# (nr 28) is not among them, so the switch takes its default at :2223 and the
+# ioctl fails with -EINVAL: the launcher then powers the chip on itself.
+prop service.wcn.driver.ready yes
+prop persist.mtk.wcn.combo.chipid 0x0337
+prop ro.build.type user
+ioctl /dev/stpwmt 0x8004a016 0x6735      # WMT_QUERY_CHIPID, mtk_wcn_wmt_chipid_query()
+ioctl /dev/stpwmt 0x4004a004 0           # SET_PATCH_NAME, wmt_lib_set_patch_name()
+ioctl /dev/stpwmt 0x4004a005 0           # SET_STP_MODE, wmt_lib_set_hif()
+ioctl /dev/stpwmt 0x4004a018 0           # WMT_COREDUMP_CTRL
+ioctl /dev/stpwmt 0x4004a00d 0           # SET_LAUNCHER_KILL
+ioctl /dev/stpwmt 0x8004a01c -1          # GET_APO_FLAG: not in this kernel
+ioctl /dev/stpwmt 0x4004a007 0           # LPBK_POWER_CTRL(1), func_on(LPBK)
+poll /dev/stpwmt timeout

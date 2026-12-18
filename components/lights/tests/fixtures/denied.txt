@@ -1,0 +1,9 @@
+# The three brightness nodes the kernel registers on this board, with DAC
+# refusing the writer: the LED core creates every attribute 0644 root:root
+# (include/linux/sysfs.h:96, fs/kernfs/dir.c:515) and the light HAL runs as uid
+# system.  This is NOT the phone as it boots - Android 11's init.rc:911-914
+# chowns all four brightness nodes to system:system - so it is a hypothetical
+# world, used to pin the answer down.  The phone is backlights.txt.
+ro	/sys/class/leds/lcd-backlight/brightness	0
+ro	/sys/class/leds/keyboard-backlight/brightness	0
+ro	/sys/class/leds/button-backlight/brightness	0
