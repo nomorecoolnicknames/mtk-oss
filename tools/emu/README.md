@@ -9,7 +9,8 @@ You need:
   built once: `m crtbegin_so crtend_so crtbegin_dynamic crtend_android`
 - a copy of your phone's root filesystem, at least `system/` (pull it with adb or extract it from
   the firmware); the stock binaries are taken from there
-- `qemu-user` and python3 with pyelftools and capstone, or the `Dockerfile` here
+- `qemu-user` and python3, or the `Dockerfile` here (the optional compatibility proofs in
+  `tools/tests` also use pyelftools and capstone, for the comparison only)
 
 Then:
 

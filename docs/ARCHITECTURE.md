@@ -55,8 +55,8 @@ example) collide. `MTKOSS_SYSROOT` is where the build-time extractors find the s
 hold data no source has: NVRAM defaults, chip-id tables and the like. A symlink to the vendor
 tree's `proprietary/` directory is enough.
 
-The extractors need `python3`, and for now `capstone` for fm, gps, graphics and media. When an
-extractor fails the build stops with its error.
+The extractors need only `python3` and its standard library; the decoder and ELF reader are in
+`tools/`. When an extractor fails the build stops with its error.
 
 ## Adding another platform
 
