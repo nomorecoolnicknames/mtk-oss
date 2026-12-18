@@ -20,8 +20,8 @@ import re
 import struct
 import sys
 
-from capstone import CS_ARCH_ARM, CS_MODE_THUMB, Cs
 from mtkoss_elf import ELFFile
+from mtkoss_thumb import ThumbDecoder
 
 CUST_SYMBOL = "CUST_get_cfg"
 
@@ -109,7 +109,7 @@ def plt_symbols(image):
 def extract_function(image, sym):
     code = sym["st_value"] & ~1
     size = sym["st_size"]
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    md = ThumbDecoder()
     instructions = []
     for insn in md.disasm(image.read(code, size), code):
         instructions.append(insn)

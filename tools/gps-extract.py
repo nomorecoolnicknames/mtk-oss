@@ -21,8 +21,8 @@ import re
 import struct
 import sys
 
-from capstone import CS_ARCH_ARM, CS_MODE_THUMB, Cs
 from mtkoss_elf import ELFFile
+from mtkoss_thumb import ThumbDecoder
 
 CHIP_RE = re.compile(r"^0x[0-9a-fA-F]{4}$")
 
@@ -148,8 +148,7 @@ def extract_chipids(image):
     prop_plt = wanted["property_get"]
     strcmp_plt = wanted["strcmp"]
 
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    md.skipdata = True
+    md = ThumbDecoder(skipdata=True)
     insns = list(md.disasm(text.data(), text["sh_addr"]))
     prop_calls = [
         index

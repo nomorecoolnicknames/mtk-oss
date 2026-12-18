@@ -20,8 +20,8 @@ import os
 import struct
 import sys
 
-from capstone import CS_ARCH_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import (
+from mtkoss_elf import ELFFile
+from mtkoss_thumb import (
     ARM_OP_IMM,
     ARM_OP_MEM,
     ARM_OP_REG,
@@ -31,8 +31,8 @@ from capstone.arm import (
     ARM_REG_R2,
     ARM_REG_R3,
     ARM_REG_SP,
+    ThumbDecoder,
 )
-from mtkoss_elf import ELFFile
 
 PROFILE_COUNT = 16
 CTOR_NAMES = ("_ZN10BWCProfileC1EiPciS0_", "_ZN10BWCProfileC2EiPciS0_")
@@ -120,8 +120,7 @@ def plt_symbols(image):
 
 def disassemble_init(image, address, max_bytes=0x1000):
     code = image.read(address, max_bytes)
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    md.detail = True
+    md = ThumbDecoder(detail=True)
     instructions = []
     for insn in md.disasm(code, address):
         instructions.append(insn)

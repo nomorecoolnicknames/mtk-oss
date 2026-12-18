@@ -12,16 +12,17 @@ from MTKOSS_SYSROOT when the variable is not exported).  Without a library
 argument the script checks $MTKOSS_graphics_GPU_AUX_LIB and then
 $MTKOSS_SYSROOT/system/lib/libgpu_aux.so.  Each format is a number (0x..
 accepted) or "null".  One "<format> <answer>" line is printed per input.  The
-function is decoded from the ELF with capstone and executed for the requested
-buffer format values, so no vendor table is stored in the repository.
+function is decoded from the ELF with tools/mtkoss_thumb.py and executed for
+the requested buffer format values, so no vendor table is stored in the
+repository.
 """
 
 import os
 import struct
 import sys
 
-from capstone import CS_ARCH_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import (
+from mtkoss_elf import ELFFile
+from mtkoss_thumb import (
     ARM_OP_IMM,
     ARM_OP_MEM,
     ARM_OP_REG,
@@ -33,8 +34,8 @@ from capstone.arm import (
     ARM_REG_R2,
     ARM_REG_R3,
     ARM_REG_R4,
+    ThumbDecoder,
 )
-from mtkoss_elf import ELFFile
 
 
 def load_image(path):
@@ -139,8 +140,7 @@ class Machine:
 
 
 def run(sections, start, fmt):
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    md.detail = True
+    md = ThumbDecoder(detail=True)
     m = Machine()
     m.regs = {ARM_REG_R0: 0 if fmt is None else 0x1000, ARM_REG_R1: 0, ARM_REG_R2: 0,
               ARM_REG_R3: 0, ARM_REG_R4: 0, ARM_REG_IP: 0, ARM_REG_LR: 0xFFFFFFFF,
