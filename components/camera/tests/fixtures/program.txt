@@ -1,0 +1,7 @@
+# A pass-1 register program in the format src/program.c reads. The values here are synthetic: a real
+# program is a capture of the phone's own stack (SPEC.md §9), which is why none is in this repository.
+0x4004 0x0000ffff   # module enables; the client's to write
+0x4028 0x00010000   # TG data width; the client's to write
+0x7300 0xdeadbeef   # IMGO base address: refused, the buffer ring owns it
+0x4414 0x00000001   # viewfinder enable: refused, cam_pipe_start owns it
+delay 10            # a pause between register groups

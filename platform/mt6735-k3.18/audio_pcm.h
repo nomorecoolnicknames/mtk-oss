@@ -65,5 +65,13 @@ enum audio_pcm_device {
 #define AUDIO_PCM_VOICE_RATE 16000
 #define AUDIO_PCM_FM_RATE_MIN 32000
 #define AUDIO_PCM_FM_RATE_MAX 48000
+/* The rate the stock HAL opens the FM links at, whatever the client asked for
+ * (`PCM open card=0 device=14 dir=out rate=44100`, device 22 likewise,
+ * NOTES-playback.md section 10); the FM transmit link accepts only
+ * {32000,44100,48000} and 44100 is the FM broadcast rate. */
+#define AUDIO_PCM_FM_RATE 44100
+/* Capture is always opened here, stereo, and resampled for the client: the
+ * stock HAL asks for 48000 Hz on MultiMedia1_Capture (SPEC.md section 4.2). */
+#define AUDIO_PCM_CAPTURE_RATE 48000
 
 #endif /* MTKOSS_AUDIO_PCM_H */

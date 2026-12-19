@@ -1,0 +1,37 @@
+# A phone that has never booted: /data/ccci_cfg/timezone exists but holds no
+# value, so the daemon has no stored time zone to send the modem.
+#
+# The kernel keeps the CCCI_IPC_UPDATE_TIMEZONE argument verbatim as
+# current_time_zone (port_ipc.c:180-182) and copies it into the boot-time
+# record the modem reads as its time zone (modem_cldma.c:3178, logged as
+# "Feature6 ... 0x<time> 0x0 0x<tz> 0x0"). The stock blob answers with an
+# uninitialised stack word here - it calls gettimeofday with its arguments
+# swapped (0x9f9c) and then sends the word the call never wrote - so this case
+# pins the replacement alone: it must send 0, not the epoch. On the phone the
+# stock run sent 0 as well (stock-blobs.dmesg.txt: "CCCI_IPC_UPDATE_TIMEZONE
+# keep 0x0").
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+dir /data/ccci_cfg
+wfile /data/ccci_cfg/timezone ""
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+dev /dev/ccci_ipc_5
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+exit 0

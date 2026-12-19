@@ -12,8 +12,13 @@
 #define RIL_DEFAULT_CHANNEL_COUNT 12
 
 /* Logical modem identity and RAT reported in RIL_RadioCapability
- * (SPEC.md §16). */
+ * (SPEC.md §16).  One modem, two slots: the stock library reports
+ * "modem_sys1_ps<slot>" and, on the reference phone, LTE/GSM/UMTS for the
+ * first slot and GSM only for the second (device.mk documents the modem's
+ * default network mode 9,1). */
 #define RIL_DEFAULT_LOGICAL_MODEM_UUID "modem_sys1_ps1"
+#define RIL_DEFAULT_LOGICAL_MODEM_UUID_SIM2 "modem_sys1_ps2"
 #define RIL_DEFAULT_RADIO_CAPABILITY_RAT 0x00014008
+#define RIL_DEFAULT_RADIO_CAPABILITY_RAT_SIM2 0x00010000
 
 #endif /* MTKOSS_PLATFORM_MT6735_K318_RIL_DEFAULTS_H */

@@ -220,10 +220,33 @@ WORLD = [
      "mtk_disp_mgr.c:611-624 fence_create, signalled by primary_display_update_present_fence",
      "the fence is not signalled before the trigger"),
     ("trigger_awake.ret", 0, "mtk_disp_mgr.c:494-556", "the trigger succeeds"),
-    ("trigger_awake.present_signalled", 0,
-     "mtk_disp_mgr.c:518-521 + primary_display_update_present_fence, "
-     "primary_display.c:6192-6198",
-     "a trigger with the present fence index signals it"),
+    ("trigger_awake.present_signalled", 1,
+     "mtk_disp_mgr.c:518-521 only records the index, "
+     "primary_display_update_present_fence (primary_display.c:6192-6196); the "
+     "timeline is advanced at the interface vsync (:4816-4822)",
+     "a trigger does not signal the present fence by itself"),
+    ("present_nomode.vsync_ret", 0, "primary_display.c:5519-5558",
+     "the vsync wait returns"),
+    ("present_nomode.vsync_signalled", 1,
+     "primary_display.c:4799-4805: with pgc->session_id still 0 the present "
+     "fence is not released, however many vsyncs pass",
+     "nobody told the driver which session owns the primary path, so no present "
+     "fence is ever signalled"),
+    ("set_session_mode.ret", 0,
+     "mtk_disp_mgr.c:1916-1939 set_session_mode -> primary_display_switch_mode "
+     "(primary_display.c:7071-7197), which assigns pgc->session_id at :7188",
+     "SET_SESSION_MODE is the only way to name that session"),
+    ("set_session_mode.errno", 0, "as above", "and it succeeds"),
+    ("present_mode.ret", 0, "mtk_disp_mgr.c:597-651", "another present fence"),
+    ("present_mode.trigger_ret", 0, "mtk_disp_mgr.c:494-556", "the trigger succeeds"),
+    ("present_mode.trigger_signalled", 1,
+     "same two lines as trigger_awake: the trigger records, the vsync releases",
+     "still not signalled by the trigger"),
+    ("present_mode.vsync_ret", 0, "primary_display.c:5519-5558", "the vsync wait returns"),
+    ("present_mode.vsync_signalled", 0,
+     "primary_display.c:4807-4822: fence_increment = gPresentFenceIndex - "
+     "timeline->value > 0 -> timeline_inc(), so the fence of that index fires",
+     "with the session known, the next vsync releases the present fence"),
     ("blank.0.ret", 0,
      "mtkfb.c:2024-2041 FB_BLANK_UNBLANK -> mtkfb_blank_resume",
      "unblank is accepted"),

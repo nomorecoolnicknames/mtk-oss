@@ -956,66 +956,122 @@ static void put_request_data(struct buf* p, int id, const char* what) {
  * (the lengths the library logs, e.g. "UNSOLICITED: UNSOL_RIL_CONNECTED
  * length:16", are these parcel sizes).
  */
-static unsigned char gRx[65536];
-static size_t gRxN;
+/* one receive buffer per RIL socket: the framework's socket 1 talks to us
+ * over "rild", socket 2 over "rild2" (each has its own command fd) */
+#define RIL_SOCKETS 2
+/* index into the per-socket arrays; the value is the RIL_SOCKET_ID the
+ * framework uses (RIL_SOCKET_1 = 0, RIL_SOCKET_2 = 1) */
+#define RIL_SOCKET_1_IDX 0
+#define RIL_SOCKET_2_IDX 1
+static unsigned char gRx[RIL_SOCKETS][65536];
+static size_t gRxN[RIL_SOCKETS];
+static int gCmdFd[RIL_SOCKETS] = {-1, -1};
 
 static int rd_i32(const unsigned char* p) {
     return (int)((unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) |
                  ((unsigned)p[3] << 24));
 }
 
-/* print every complete record in the buffer; return the token of a solicited
- * response seen, or -1 */
-static int drain_records(int verbose) {
+/* print every complete record in socket `sock`'s buffer; return the token of
+ * a solicited response seen, or -1 */
+static int drain_records(int sock, int verbose) {
+    unsigned char* rx = gRx[sock];
     size_t off = 0;
     int tok = -1;
-    while (gRxN - off >= 4) {
-        size_t len = ((size_t)gRx[off] << 24) | ((size_t)gRx[off + 1] << 16) |
-                     ((size_t)gRx[off + 2] << 8) | (size_t)gRx[off + 3];
+    while (gRxN[sock] - off >= 4) {
+        size_t len = ((size_t)rx[off] << 24) | ((size_t)rx[off + 1] << 16) |
+                     ((size_t)rx[off + 2] << 8) | (size_t)rx[off + 3];
         char hex[2100];
-        if (len > sizeof(gRx) || gRxN - off - 4 < len) break;
+        if (len > sizeof(gRx[0]) || gRxN[sock] - off - 4 < len) break;
         if (verbose) {
-            if (len >= 12 && rd_i32(gRx + off + 4) == 0) {
-                int t = rd_i32(gRx + off + 8);
-                emit("RESP solicit token=%d error=%d len=%zu", t, rd_i32(gRx + off + 12), len);
+            if (len >= 12 && rd_i32(rx + off + 4) == 0) {
+                int t = rd_i32(rx + off + 8);
+                emit("RESP solicit socket=%d token=%d error=%d len=%zu", sock, t,
+                     rd_i32(rx + off + 12), len);
                 tok = t;
             } else if (len >= 8) {
-                emit("UNSOL %d len=%zu", rd_i32(gRx + off + 8), len);
+                emit("UNSOL socket=%d id=%d len=%zu", sock, rd_i32(rx + off + 8), len);
             } else {
                 emit("RESP short len=%zu", len);
             }
-            hexdump(hex, gRx + off + 4, len, sizeof(hex));
+            hexdump(hex, rx + off + 4, len, sizeof(hex));
             emit("RESP bytes %s", hex);
         }
         off += 4 + len;
     }
     if (off) {
-        memmove(gRx, gRx + off, gRxN - off);
-        gRxN -= off;
+        memmove(rx, rx + off, gRxN[sock] - off);
+        gRxN[sock] -= off;
     }
     return tok;
 }
 
-static int pump(int fd, int ms, int verbose) {
+static int pump(int sock, int ms, int verbose) {
     fd_set rfds;
     struct timeval tv;
+    int fd = gCmdFd[sock];
     int tok;
+    if (fd < 0) return -1;
     FD_ZERO(&rfds);
     FD_SET(fd, &rfds);
     tv.tv_sec = ms / 1000;
     tv.tv_usec = (ms % 1000) * 1000;
     if (select(fd + 1, &rfds, NULL, NULL, &tv) > 0 && FD_ISSET(fd, &rfds)) {
-        ssize_t rn = read(fd, gRx + gRxN, sizeof(gRx) - gRxN);
+        ssize_t rn = read(fd, gRx[sock] + gRxN[sock], sizeof(gRx[0]) - gRxN[sock]);
         if (rn > 0)
-            gRxN += (size_t)rn;
+            gRxN[sock] += (size_t)rn;
         else if (rn == 0)
-            emit("EOS on command socket");
+            emit("EOS on command socket %d", sock);
     }
-    tok = drain_records(verbose);
+    tok = drain_records(sock, verbose);
     return tok;
 }
 
+/* A case whose id is negative is not a request: it names a hook the daemon
+ * side calls through dlsym (librilmtk does that during start-up).  The stock
+ * library keeps the card and SMS commands in those hooks rather than in its
+ * start-up lists, so a differential run has to call them on both libraries to
+ * compare the traffic they produce.  The hook argument is the socket index the
+ * case names: the stock's r0 is a pointer to that id for onSmsReady and the id
+ * itself for bootupGetIccid. */
+static void call_hook(void* handle, const char* name, int sockix) {
+    void* p = handle ? dlsym(handle, name) : NULL;
+    int rid = sockix;
+
+    if (!p) {
+        emit("NOHOOK %s", name);
+        return;
+    }
+    emit("HOOK %s socket=%d", name, sockix + 1);
+    if (!strcmp(name, "onSmsReady"))
+        ((void (*)(void*))p)(&rid);
+    else
+        ((void (*)(int))p)(rid);
+}
+
 #define RIL_CASE_MS 8000
+
+
+/* Connect to one RIL socket the way the framework does; returns the fd or -1. */
+static int connect_socket(const char* dir, int which) {
+    struct sockaddr_un sa;
+    char path[128];
+    int fd;
+    snprintf(path, sizeof(path), "%s/%s.sock", dir, which ? "rild2" : "rild");
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
+        emit("FATAL connect %s: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    gCmdFd[which] = fd;
+    emit("CONNECTED socket=%d fd=%d", which, fd);
+    return fd;
+}
 
 int main(int argc, char** argv) {
     const char *libpath, *script, *cases, *outpath, *sockdir;
@@ -1032,13 +1088,13 @@ int main(int argc, char** argv) {
     char line[1024];
     struct testcase {
         int id;
+        int sock;
         char name[40];
         char fix[64];
         void* data;
         size_t len;
     } tc[200];
     struct RIL_EnvSocket env;
-    int cmd_fd;
     struct sockaddr_un sa;
 
     if (argc < 6) {
@@ -1198,24 +1254,24 @@ int main(int argc, char** argv) {
     registerSocket(funcs);
     emit("REGISTERED");
 
-    /* the framework: connect to the "rild" socket and send request parcels.
-     * The listening descriptor is ours; librilmtk took a copy of the number. */
-    {
-        char path[128];
-        snprintf(path, sizeof(path), "%s/rild.sock", sockdir);
-        cmd_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        memset(&sa, 0, sizeof(sa));
-        sa.sun_family = AF_UNIX;
-        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
-        if (connect(cmd_fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
-            emit("FATAL connect %s: %s", path, strerror(errno));
-            return 4;
-        }
-        emit("CONNECTED fd=%d", cmd_fd);
+    /* the framework: connect to the "rild" and "rild2" sockets and send
+     * request parcels.  The listening descriptors are ours; librilmtk took a
+     * copy of the numbers.  Socket 1 is rild, socket 2 is rild2
+     * (RilSocket::socketInit reads ANDROID_SOCKET_rild and _rild2).
+     *
+     * Socket 2 connects only after the first socket's start-up has run: libril
+     * keeps one "last radio state" cache for all sockets (NOTES-dualsim.md
+     * section 1), so connecting both at once makes the number of 1000/1019
+     * indications depend on which accept the event loop services first.  One
+     * socket at a time is what a phone does anyway (the framework opens the
+     * second socket when the second SIM appears). */
+    if (connect_socket(sockdir, RIL_SOCKET_1_IDX) < 0) return 4;
+    for (i = 0; i < 40; i++) pump(RIL_SOCKET_1_IDX, 100, 1);
+    if (connect_socket(sockdir, RIL_SOCKET_2_IDX) < 0) emit("no second socket");
+    for (i = 0; i < 20; i++) {
+        pump(RIL_SOCKET_2_IDX, 50, 1);
+        pump(RIL_SOCKET_1_IDX, 50, 1);
     }
-
-    /* let the start-up AT sequence and the delayed init callbacks run */
-    for (i = 0; i < 40; i++) pump(cmd_fd, 100, 1);
 
     cf = fopen(cases, "r");
     if (!cf) {
@@ -1228,8 +1284,15 @@ int main(int argc, char** argv) {
         size_t len;
         line[strcspn(line, "\n")] = 0;
         if (line[0] == '#' || line[0] == 0) continue;
-        if (sscanf(line, "%d %39s %63s", &id, nm, what) < 2) continue;
-        if (sscanf(line, "%d %39s %63s", &id, nm, what) < 3) strcpy(what, "none");
+        {
+            /* <id> <name> [<fixture> [s2]]: s2 sends the request on the
+             * second RIL socket, i.e. for SIM 2 */
+            char where[8] = "";
+            int ok = sscanf(line, "%d %39s %63s %7s", &id, nm, what, where);
+            if (ok < 2) continue;
+            if (ok < 3) strcpy(what, "none");
+            tc[n].sock = (ok >= 4 && !strcmp(where, "s2")) ? RIL_SOCKET_2_IDX : RIL_SOCKET_1_IDX;
+        }
         tc[n].id = id;
         snprintf(tc[n].name, sizeof(tc[n].name), "%s", nm);
         snprintf(tc[n].fix, sizeof(tc[n].fix), "%s", what);
@@ -1243,7 +1306,14 @@ int main(int argc, char** argv) {
         struct buf p;
         int k;
         p.n = 0;
-        emit("CASE %d %s data=%zu", tc[i].id, tc[i].name, tc[i].len);
+        emit("CASE %d %s data=%zu socket=%d", tc[i].id, tc[i].name, tc[i].len, tc[i].sock + 1);
+        if (tc[i].id < 0) {
+            call_hook(hr, tc[i].name, tc[i].sock);
+            usleep(200 * 1000);
+            pump(RIL_SOCKET_1_IDX, 100, 1);
+            pump(RIL_SOCKET_2_IDX, 100, 1);
+            continue;
+        }
         put_i32(&p, tc[i].id);
         put_i32(&p, 0x1000 + i); /* token, unique per request */
         if (tc[i].len) put_request_data(&p, tc[i].id, tc[i].fix);
@@ -1257,28 +1327,38 @@ int main(int argc, char** argv) {
             frame[3] = (unsigned char)n4;
             memcpy(frame + 4, p.b, p.n);
             off = 4;
-            if (write(cmd_fd, frame, p.n + 4) < 0) {
+            if (write(gCmdFd[tc[i].sock], frame, p.n + 4) < 0) {
                 emit("FATAL write: %s", strerror(errno));
                 break;
             }
             (void)off;
         }
         /* wait for the answer to this token; the stock RIL's longer
-         * sequences (radio power) take seconds, so give it time */
+         * sequences (radio power) take seconds, so give it time.  The other
+         * socket is pumped as well so its unsolicited responses appear in
+         * the transcript too. */
         {
             int want = 0x1000 + i;
             int got = 0;
             long t;
             for (t = 0; t < RIL_CASE_MS; t += 100) {
-                k = pump(cmd_fd, 100, 1);
+                k = pump(tc[i].sock, 100, 1);
                 if (k == want) {
                     got = 1;
                     break;
                 }
+                pump(tc[i].sock == RIL_SOCKET_1_IDX ? RIL_SOCKET_2_IDX : RIL_SOCKET_1_IDX, 0, 1);
             }
             if (!got) emit("NOANSWER %d %s", tc[i].id, tc[i].name);
         }
         usleep(20 * 1000);
+    }
+    /* Both sockets may still carry unsolicited responses of the last request
+     * (the reset's modem-off URCs go to every socket), so give them a moment
+     * before the transcript closes. */
+    for (i = 0; i < 5; i++) {
+        pump(RIL_SOCKET_1_IDX, 60, 1);
+        pump(RIL_SOCKET_2_IDX, 60, 1);
     }
     emit("DONE");
     fclose(gOut);

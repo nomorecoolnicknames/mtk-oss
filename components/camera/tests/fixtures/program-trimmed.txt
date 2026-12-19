@@ -1,0 +1,10 @@
+# The same program as fixtures/program.txt, written the awkward way: indented comments, a
+  # comment that starts after blanks, blank lines with spaces, and CRLF line endings. The
+  # loader must read it as the same program; tests/run.sh compares the two runs.
+   0x4004 0x0000ffff   # module enables
+
+  
+	0x4028 0x00010000
+0x7300 0xdeadbeef
+  0x4414   0x00000001
+  delay 10

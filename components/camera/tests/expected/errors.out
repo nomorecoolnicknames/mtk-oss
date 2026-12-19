@@ -1,0 +1,15 @@
+set_driver_bad_index ret=-1 errno=I/O error
+set_current_zero ret=0
+power_on_unselected ret=0
+check_id_unselected ret=16 sensor_err=16
+chip_id=0xffffffff
+set_driver ret=0
+set_current ret=0
+power_on ret=0
+feature_unknown ret=17 sensor_err=17
+feature_len=4
+ioctl_getresolution_legacy ret=-1 errno=Not a typewriter
+set_scenario_null ret=-1 errno=Bad address
+ioctl_unknown ret=-1 errno=Operation not permitted
+power_off ret=0
+close ret=0

@@ -1,0 +1,8 @@
+nmea $GNGGA
+nmea $GPGSA
+nmea $GLGSA
+nmea $GPGSV
+nmea $GLGSV
+nmea $GNRMC
+nmea $GNVTG
+nmea $GNACCURACY

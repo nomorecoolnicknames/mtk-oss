@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# The Codec2 component store that carries c2.mtkoss.avc.decoder.
+#
+# Same shape as the reference Codec2 service the Android 11 tree ships
+# (frameworks/av/media/codec2/hidl/services/
+#  android.hardware.media.c2@1.1-default-service.rc): a "class hal" service, so
+# init starts it with the other HALs and restarts it if it dies.
+#
+# "user mediacodec" and "group camera" are what the phone's own video stack
+# uses: the decoder's device node is owned by system:camera and is opened read
+# and write (device tree rootdir/init.mt6735.rc: /dev/Vcodec is chmod 0660 and
+# chown system camera), and /dev/ion is 0666
+# (device tree rootdir/ueventd.mt6735.rc).
+service mtkoss-c2-hal /system/bin/android.hardware.media.c2@1.1-service.mtkoss
+    class hal
+    user mediacodec
+    group camera mediadrm drmrpc
+    ioprio rt 4
+    writepid /dev/cpuset/foreground/tasks

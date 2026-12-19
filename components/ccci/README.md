@@ -88,3 +88,8 @@ undecoded 2 s `check_to_restart_md` timer and SBP record interpretation in
 `ccci_fsd`, the real-modem framing compatibility and advanced mode in
 `gsm0710muxd`, and the pmsg log backend in `libccci_util`.  Nothing here has
 been run on a real phone yet; the tests prove equivalence in emulation only.
+
+`NOTES.md` is the state of each blob and how to go back to the stock one,
+`NOTES-mdboot.md` is the investigation of the modem that asserted with an
+earlier build of this component, and `AUDIT-mdboot.md` is the audit of the
+emulated-kernel answers those runs depend on.

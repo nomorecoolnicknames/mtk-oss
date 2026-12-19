@@ -36,9 +36,15 @@ minor version 4 on, and its mode numbers disagree with `blank()`'s
 
 `open` allocates the composer state, opens `/dev/mtk_disp_mgr`, creates the
 primary direct-link session (`type = DISP_SESSION_PRIMARY (1)`, `device_id = 0`,
-`mode = DISP_SESSION_DIRECT_LINK_MODE (1)`, `user = SESSION_USER_HWC (0)`), and
-reads `DISP_IOCTL_GET_SESSION_INFO`.  A failed open destroys the session and
-closes the descriptor.  Host-endian ABI types and ioctl numbers are in
+`mode = DISP_SESSION_DIRECT_LINK_MODE (1)`, `user = SESSION_USER_HWC (0)`), tells
+the driver that this session owns the primary path with
+`DISP_IOCTL_SET_SESSION_MODE`, and reads `DISP_IOCTL_GET_SESSION_INFO`.  A failed
+open destroys the session and closes the descriptor; a failed *session-mode*
+call is logged and open continues, as in the stock module, because a phone with
+no composer cannot show anything at all while a wrong answer to that call still
+boots and says why in the log.  The call is not optional - section 3.1 - and the
+stock module makes it from its first `prepare` (**read**, blob
+0x159c8-0x159e2).  Host-endian ABI types and ioctl numbers are in
 `hwc_disp.h`; their 32-bit sizes are checked by static assertions because the
 ioctl words encode them.
 
@@ -73,7 +79,38 @@ are 36 (`disp_session_config`), 36 (`disp_buffer_info`), 1068
 
 The session id is `MAKE_DISP_SESSION(type, dev) = (type << 16) | dev`
 (`disp_session.h:14`); the driver computes it in `disp_create_session`
-(`mtk_disp_mgr.c:227-291`).  `GET_SESSION_INFO` on a primary session calls
+(`mtk_disp_mgr.c:227-291`).
+
+### 3.1 `SET_SESSION_MODE` is what makes the present fence signal
+
+`DISP_IOCTL_GET_PRESENT_FENCE` creates a fence on the session's present timeline
+(`_ioctl_prepare_present_fence`, `mtk_disp_mgr.c:597-655`).  Nothing signals it
+directly: a kernel thread advances that timeline at the panel's vertical sync,
+and it returns early while `pgc->session_id` is still zero - "if session not
+created, do not release present fence" (`primary_display.c:4799-4805`), then
+`timeline_inc()` to the index the trigger carried (`:4816-4822`).  The field is
+written only at the exit of `primary_display_switch_mode()`
+(`primary_display.c:7188`, `:7268`), which `set_session_mode()` reaches from
+`DISP_IOCTL_SET_SESSION_MODE` alone (`mtk_disp_mgr.c:1916-1939`); creating a
+session (`:380-446`) and triggering do not touch it.
+
+A composer that never sends that ioctl hands SurfaceFlinger a retire fence that
+never signals; SurfaceFlinger treats the previous frame as pending
+(`SurfaceFlinger.cpp:1826-1836`), skips every later frame with backpressure on
+(`:1954-1959`) and the panel freezes on its last image.  That is the stall this
+branch fixes; `NOTES-stall.md` has the traces and the whole chain.
+
+The mode requested is the one the path is already in
+(`primary_display.c:5152-5155`), so the switch is a no-op and only the session
+id is assigned.  The kernel resolves the request through
+`select_session_mode()` (`mtk_disp_mgr.c:1856-1914`), which keeps direct link
+while this is the only session; with a second session it forces
+`DISP_SESSION_DECOUPLE_MODE` (`:1889-1895`, `OVL_TIME_SHARING` is defined for
+mt6753/mt6735, `videox/mt6735/disp_drv_platform.h:62`).  The composer cannot
+read the resulting mode back (`GET_SESSION_MODE` is not implemented,
+`:2032-2100`), and it never repeats the request: the field survives suspend and
+resume (nothing else assigns it), and a composer restart opens a session again
+and sends it again.  `GET_SESSION_INFO` on a primary session calls
 `primary_display_get_info` (`mtk_disp_mgr.c:1692-1727`); the driver memsets the
 caller's struct first (`primary_display.c:7402`) and writes only its own
 fields.  For the reference panel the answers are: `displayWidth/Height` from
@@ -182,7 +219,10 @@ The session ioctls carry no acquire fence in; `disp_buffer_info` carries
   `-ENODATA` and the frame is not displayed;
 - treats the fence returned by `PREPARE_INPUT_BUFFER` as each layer's release
   fence and hands it out only after `TRIGGER_SESSION` succeeds;
-- treats the fence from `GET_PRESENT_FENCE` as the display's retire fence;
+- treats the fence from `GET_PRESENT_FENCE` as the display's retire fence, and
+  relies on the kernel releasing it at the next vertical sync, which needs the
+  session-mode call of section 3.1 - the trigger only records the index
+  (`mtk_disp_mgr.c:527-531`, `primary_display.c:6194`);
 - closes all fences and returns `releaseFenceFd = -1` and `retireFenceFd = -1`
   on any failed ioctl or refused frame;
 - if `PREPARE_INPUT_BUFFER` returns index 0 / fence -1, drops that layer and
@@ -313,6 +353,12 @@ the spec records why it differs from the stock module where observable.
 - The real DPI is unknown because the driver reports physical size 0; the
   composer reports 0 rather than inventing a size.
 - Secure-buffer handles (offset 128) and the TEE path are not used or tested.
+- The fix of section 3.1 is proven against the kernel source and the emulated
+  kernel, not on the phone: whether the panel then updates at the SPI pusher's
+  rate in continuous capture (direct link) or one capture per trigger
+  (decouple, if another client holds a second session) is **guess**; both paths
+  are in `mtkfb.c` and both are driven by the trigger the composer already
+  sends.
 - `query(HWC_DISPLAY_TYPES_SUPPORTED)` answers primary only.  The stock
   module's answer could not be read reliably; primary-only keeps virtual
   displays off the HWC1 path, which is a performance choice, not a display
@@ -344,8 +390,17 @@ the tap emulator, the harness and the world probe, then:
    kernel with the kernel source line that computes it, and checks the
    composer's use of those answers (refresh period, DPI, offframe handling,
    present-fence index, dropped prepare, vsync idle, close during a wait,
-   descriptor balance, strict `-Werror` build);
-5. a second copy built with an empty configuration directory runs the basic
+   descriptor balance, strict `-Werror` build, and the present-fence release
+   that section 3.1 depends on);
+5. the `stall` scenario drives SurfaceFlinger's own frame loop - one frame per
+   vsync, and no frame composed while the previous retire fence has not
+   signalled (`SurfaceFlinger.cpp:1826-1836`, `1954-1959`), with the panel
+   powered off and on in the middle - and `findings.py` requires every frame of
+   that run to be presented.  The same run with the tap refusing
+   `DISP_IOCTL_SET_SESSION_MODE` (`stall-nomode`, `HWC_TAP_FAIL`) stops after the
+   first frame - the phone's behaviour (`NOTES-stall.md`) - so the check is
+   sensitive to that one call and not to the harness;
+6. a second copy built with an empty configuration directory runs the basic
    scenario with no configuration file at all, and `config.py` checks that the
    platform defaults are the reference phone's behaviour and that any value
    the reference phone overrides is recorded in `hwc.conf` and documented in

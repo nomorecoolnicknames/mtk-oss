@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!--
+  Declares the Codec2 component store this component adds, in the same shape as
+  the tree's reference service
+  (frameworks/av/media/codec2/hidl/services/manifest_media_c2_V1_1_default.xml).
+
+  It is installed as /vendor/etc/vintf/manifest/manifest_media_c2_mtkoss.xml,
+  which is where the device manifest takes its fragments from
+  (system/libvintf/VintfObject.cpp:255 and :609-617).  The instance name
+  is what the framework enumerates component stores by: hwservicemanager's
+  listManifestByInterface returns the instances of both the device and the
+  framework manifest (system/hwservicemanager/Vintf.cpp:87-104), and
+  Codec2Client asks for them by that name
+  (frameworks/av/media/codec2/hidl/client/client.cpp: GetServiceNames).
+
+  The name must not collide with another store on the device: the platform's
+  software codec store (media.swcodec) and any vendor store already use the
+  names it registers.  "mtkoss" is unique to this repository; a device whose
+  compatibility matrix is at level R or above also has to allow it, and the
+  matrix's media.c2 entry only allows "default[0-9]*" and
+  "vendor[0-9]*_software" (hardware/interfaces/compatibility_matrices/
+  compatibility_matrix.5.xml), so on such a device rename the instance here,
+  and in src/c2/service.cpp together (NOTES.md section 6).
+-->
+<manifest version="1.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.media.c2</name>
+        <transport>hwbinder</transport>
+        <version>1.1</version>
+        <interface>
+            <name>IComponentStore</name>
+            <instance>mtkoss</instance>
+        </interface>
+    </hal>
+</manifest>

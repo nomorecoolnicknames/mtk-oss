@@ -1,0 +1,7 @@
+open ret=0
+start ret=0
+frame ret=-1 errno=Try again
+frame ret=-1 errno=Try again
+frame-after-timeout ret=-1 errno=Try again
+stop ret=0
+closed

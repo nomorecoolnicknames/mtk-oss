@@ -11,7 +11,10 @@ of MediaTek MT6735/MT6737 phones on a 3.18 kernel:
   `platform/mt6735-k3.18/hwc_defaults.h`.
 
 `SPEC.md` has the interface, kernel evidence, deliberate differences and open
-questions.  Kernel ABI values and family defaults are in
+questions; `NOTES.md` is the state of the blob and what to do if a phone
+misbehaves; `NOTES-stall.md` is the investigation of the frozen panel this
+branch fixed (a retire fence the kernel never signalled because the composer
+never named its display session).  Kernel ABI values and family defaults are in
 `platform/mt6735-k3.18/hwc*.h`; per-phone values are documented in
 `CONFIG.md` and the reference phone's overrides are in
 `devices/ctyon-ct07/hwc/hwc.conf`.  The stock binary's ioctl words used by the

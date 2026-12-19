@@ -406,6 +406,30 @@ static int g_primary_asleep;
  */
 static volatile int g_wait_in_flight;
 
+/*
+ * pgc->session_id: the session the driver believes the primary display belongs
+ * to.  It gates the present-fence release: the thread that advances the present
+ * timeline at every vertical sync returns early while it is 0, "if session not
+ * created, do not release present fence" (primary_display.c:4799-4805) - and
+ * the present fence a composer gets from GET_PRESENT_FENCE is the retire fence
+ * it hands SurfaceFlinger.  The kernel writes the field at exactly two places,
+ * both at the end of primary_display_switch_mode() (primary_display.c:7188 and
+ * :7268), i.e. only when a client sends DISP_IOCTL_SET_SESSION_MODE
+ * (mtk_disp_mgr.c:1916-1939).  Creating a session does not set it
+ * (mtk_disp_mgr.c:380-446), and neither does a trigger.
+ */
+static unsigned int g_pgc_session_id;
+
+/*
+ * gPresentFenceIndex: the present index the last trigger carried
+ * (primary_display_update_present_fence(), primary_display.c:6192-6196, called
+ * from mtk_disp_mgr.c:527-531 for every trigger whose present_fence_idx is not
+ * -1).  The present timeline is not advanced by the trigger itself; it is
+ * advanced to this index at the next interface vsync (primary_display.c:
+ * 4816-4822).  One value for the whole driver, like the kernel's.
+ */
+static unsigned int g_present_fence_idx;
+
 /* get_current_time_us(), primary_display.c:1586-1592: CLOCK_REALTIME
  * microseconds with the seconds masked to 12 bits.  This is what the driver
  * puts in disp_session_vsync_config.vsync_ts, and it is not a timestamp that
@@ -678,6 +702,45 @@ static unsigned int make_session(int type, int dev) {
     return MAKE_DISP_SESSION(type, dev);
 }
 
+/*
+ * One interface vsync, as far as fences are concerned, i.e. what
+ * _present_fence_release_worker_thread() does every time
+ * dpmgr_wait_event(DISP_PATH_EVENT_IF_VSYNC) returns (primary_display.c:
+ * 4790-4823):
+ *
+ *   - with pgc->session_id == 0 nothing is released at all (:4800-4805), so a
+ *     present fence created by GET_PRESENT_FENCE stays unsignalled for ever;
+ *   - otherwise the present timeline is advanced to gPresentFenceIndex (:4816),
+ *     which signals every present fence up to that index.
+ *
+ * The kernel does this from its own thread, at the panel's vertical sync; the
+ * harness asks for a vsync explicitly (hwctap_vsync_tick) or gets one from the
+ * driver's wait (WAIT_FOR_VSYNC below), which is the same event.
+ */
+static void present_fence_at_vsync(void) {
+    struct tap_session* s;
+
+    if (g_pgc_session_id == 0) {
+        if (g_present_fence_idx > 0)
+            LOG("    model: vsync: present fence %u not released, pgc->session_id is 0 "
+                "(primary_display.c:4800)\n",
+                g_present_fence_idx);
+        return;
+    }
+    s = sess_by_id(g_pgc_session_id);
+    if (!s || s->tl[TL_PRESENT] < 0) return;
+    if ((int)g_present_fence_idx > g_tl[s->tl[TL_PRESENT]].value) {
+        LOG("    model: vsync: present %s to %u (primary_display.c:4816-4822)\n",
+            g_tl[s->tl[TL_PRESENT]].name, g_present_fence_idx);
+        g_tl[s->tl[TL_PRESENT]].value = (int)g_present_fence_idx;
+    }
+}
+
+/* the harness's version of the panel's vertical sync */
+void hwctap_vsync_tick(void) {
+    present_fence_at_vsync();
+}
+
 static int handle_disp_ioctl(unsigned int cmd, void* arg) {
     struct tap_session* s;
     char b1[64];
@@ -724,7 +787,13 @@ static int handle_disp_ioctl(unsigned int cmd, void* arg) {
             s = sess_by_id(c->session_id);
             if (s) s->mode = c->mode;
             /* disp_mgr.c:1916-1927 set_session_mode() runs the request through
-             * select_session_mode(); with one session it is the requested mode. */
+             * select_session_mode(); with one session it is the requested mode.
+             * primary_display_switch_mode() then stores the session id at its
+             * exit (primary_display.c:7188), which is what the present-fence
+             * thread needs before it releases anything (:4800). */
+            g_pgc_session_id = c->session_id;
+            LOG("    model: pgc->session_id=0x%x, direct link=%d\n", g_pgc_session_id,
+                (s ? s->mode : c->mode) == DISP_SESSION_DIRECT_LINK_MODE);
             LOG("    ret=0 mode=%d\n", s ? s->mode : c->mode);
             return 0;
         }
@@ -951,11 +1020,16 @@ static int handle_disp_ioctl(unsigned int cmd, void* arg) {
                 return 0;
             }
             session_retire_onscreen(s);
-            if (c->present_fence_idx != (unsigned)-1 && (int)c->present_fence_idx > 0 &&
-                g_tl[s->tl[TL_PRESENT]].value < (int)c->present_fence_idx) {
-                LOG("    model: present %s to %d\n", g_tl[s->tl[TL_PRESENT]].name,
-                    (int)c->present_fence_idx);
-                g_tl[s->tl[TL_PRESENT]].value = (int)c->present_fence_idx;
+            /*
+             * mtk_disp_mgr.c:527-531: the index becomes gPresentFenceIndex
+             * (primary_display.c:6194).  It is not signalled here: the present
+             * timeline is advanced by the interface vsync, and only while
+             * pgc->session_id is set (primary_display.c:4799-4822).
+             */
+            if (c->present_fence_idx != (unsigned)-1) {
+                g_present_fence_idx = c->present_fence_idx;
+                LOG("    model: present fence index %u queued, released at the next vsync\n",
+                    g_present_fence_idx);
             }
             LOG("    ret=0\n");
             return 0;
@@ -993,6 +1067,7 @@ static int handle_disp_ioctl(unsigned int cmd, void* arg) {
             v->vsync_ts = tap_vsync_ts();
             LOG("    in session=0x%x model:sleep 16ms -> cnt=%u ts=realtime-us\n", v->session_id,
                 v->vsync_cnt);
+            present_fence_at_vsync();
             LOG("    ret=0\n");
             return 0;
         }

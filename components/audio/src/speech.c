@@ -249,10 +249,14 @@ static int ccci_send_extra(struct speech_driver* s, uint16_t msg, uint16_t param
     if (s->modem_away) return -ENODEV;
     if (write(s->fd, buf, len) != (ssize_t)len) {
         ALOGE("ccci: write(msg %#x) failed: %s", msg, strerror(errno));
-        if (errno == EIO || errno == ENODEV || errno == EBADF) {
-            /* The port is gone: the modem has reset, or the node was closed
-             * under us.  Say so once and stop writing; the call keeps its
-             * audio path, the modem side is re-opened at the next call. */
+        if (errno == EIO || errno == ENODEV || errno == EBADF || errno == ETXTBSY) {
+            /*
+             * The port is gone: the modem has reset (ENODEV while it boots,
+             * ETXTBSY while it is in EXCEPTION, port_char.c:400-413), or the
+             * node was closed under us.  Say so once and stop writing; the
+             * call keeps its audio path, the modem side is re-opened at the
+             * next call.
+             */
             s->modem_away = true;
             ALOGW("ccci: the modem port failed, signalling is off until the next call");
         }

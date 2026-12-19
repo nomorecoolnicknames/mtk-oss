@@ -876,7 +876,7 @@ static void check_handed_fences(struct frame* f) {
  * tables and then the composer's ioctls start failing for the harness's reason.
  * The tags are in the "after set" line above this, so nothing is lost.
  */
-static void close_returned_fences(hwc_display_contents_1_t* c) {
+static void close_returned_fences(hwc_display_contents_1_t* c, int keep_retire) {
     size_t i;
 
     for (i = 0; i < c->numHwLayers; i++) {
@@ -885,7 +885,7 @@ static void close_returned_fences(hwc_display_contents_1_t* c) {
             c->hwLayers[i].releaseFenceFd = -1;
         }
     }
-    if (c->retireFenceFd >= 0) {
+    if (!keep_retire && c->retireFenceFd >= 0) {
         close(c->retireFenceFd);
         c->retireFenceFd = -1;
     }
@@ -895,7 +895,7 @@ static void close_returned_fences(hwc_display_contents_1_t* c) {
     }
 }
 
-static int do_frame(const struct scene* s, const char* id) {
+static int do_frame_ex(const struct scene* s, const char* id, int* retire_out) {
     struct frame f;
     int err;
 
@@ -914,10 +914,15 @@ static int do_frame(const struct scene* s, const char* id) {
         report_contents("after set", f.contents);
         report_expected(f.contents);
         check_handed_fences(&f);
-        close_returned_fences(f.contents);
+        if (retire_out) *retire_out = f.contents->retireFenceFd;
+        close_returned_fences(f.contents, retire_out != NULL);
     }
     free_frame(&f);
     return err;
+}
+
+static int do_frame(const struct scene* s, const char* id) {
+    return do_frame_ex(s, id, NULL);
 }
 
 static int fd_count(void) {
@@ -1248,6 +1253,60 @@ static int run_scenario(const char* scenario) {
         OUT("eventControl VSYNC 1 -> %d", g_dev->eventControl(g_dev, 0, HWC_EVENT_VSYNC, 1));
         usleep(60000);
         do_frame(scene_by_name("wallpaper"), "1");
+    } else if (!strncmp(scenario, "stall", 5)) {
+        /* "stall" and "stall-nomode" (the same loop with the tap refusing
+         * DISP_IOCTL_SET_SESSION_MODE, see tests/run.sh) */
+        /*
+         * SurfaceFlinger's frame loop, as far as fences are concerned.  Before
+         * composing a frame it checks the previous frame's present (retire)
+         * fence with a zero timeout (previousFramePending(),
+         * SurfaceFlinger.cpp:1826-1836); if that fence has not signalled the
+         * frame is counted as missed and not composed at all
+         * (":1954-1959").  Frames keep arriving, so a fence that never signals
+         * stops the display for ever - which is what happened on the phone.
+         *
+         * Each round is one panel frame: a vertical sync (the point at which
+         * the kernel releases the present fence, primary_display.c:4790-4822),
+         * then the decision, then the frame.  The middle of the run powers the
+         * panel off and on: frames while it is off hand out no fences at all,
+         * so nothing is pending afterwards and the first frame after the
+         * unblank must present.
+         */
+        int i, presented = 0, missed = 0, prev = -1;
+        const int frames = 8;
+
+        for (i = 0; i < frames; i++) {
+            int retire = -1;
+
+            if (i == 4) {
+                OUT("setPowerMode OFF -> %d", g_dev->setPowerMode(g_dev, 0, HWC_POWER_MODE_OFF));
+            } else if (i == 5) {
+                OUT("setPowerMode NORMAL -> %d", g_dev->setPowerMode(g_dev, 0, HWC_POWER_MODE_NORMAL));
+            }
+            hwctap_vsync_tick();
+            if (prev >= 0 && !hwctap_fence_signalled(prev)) {
+                /*
+                 * Not composed, and the pending fence is *kept*: SurfaceFlinger
+                 * holds the last present fence it was given and checks that same
+                 * one again next vsync (mPreviousPresentFences,
+                 * SurfaceFlinger.cpp:1818-1836), so a fence that never signals
+                 * stops every later frame too - the phone's frozen panel.
+                 */
+                OUT("  sf: frame %d not composed: the previous retire fence has not "
+                    "signalled", i);
+                missed++;
+                continue;
+            }
+            if (prev >= 0) {
+                close(prev);
+                prev = -1;
+            }
+            do_frame_ex(scene_by_name(i % 2 ? "three" : "wallpaper"), i % 2 ? "a" : "b", &retire);
+            prev = retire;
+            presented++;
+        }
+        if (prev >= 0) close(prev);
+        OUT("present_loop: frames=%d presented=%d missed=%d", frames, presented, missed);
     } else if (!strcmp(scenario, "maxlayer")) {
         /* four layers with the driver reporting three: with HWC_TAP_MAXLAYER=3
          * the DAL assert layer holds the fourth input, so this frame cannot go

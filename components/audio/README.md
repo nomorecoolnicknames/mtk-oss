@@ -87,19 +87,29 @@ stay under `<outdir>`.
 ## What differs or is unknown
 
 Deliberate differences (A11 patch routing, bounded 100 ms ack wait, write/read
-error recovery and path teardown, accepting an 8 kHz mono call stream, capture
-at the client rate, per-device client counting, stream start/stop members,
-refusing to guess presentation position after playback, and unimplemented FM
-chip control, BT SCO transport, offload, voice wake-up, factory test and
-speech enhancement) are listed with reasons in `SPEC.md` section 11.  Open
+error recovery and path teardown, accepting an 8 kHz mono call stream, the
+linear rate converter where the stock HAL uses libblisrc, stopping speech
+writes when the modem is in EXCEPTION, per-device client counting, stream
+start/stop members, refusing to guess presentation position after playback,
+and unimplemented FM chip control, BT SCO transport, offload, voice wake-up,
+factory test and speech enhancement) are listed with reasons in `SPEC.md`
+section 11.  Open
 items with bounded test budgets are in `tests/run.sh` `known_diff`: the modem
 downlink gain messages on every in-call volume step, `BGSoundOff` for a stream
 open before a call, capture control re-application, deferred second-stream PCM
 open, headphone DC-offset write race and the stock send-queue stalls.
 
-Unknowns, each with what would settle it, are in `SPEC.md` section 10: what
-the stock `libtinyalsa` does with `period_size = 0x0FFFFFFF`, the source of the
-wired-headset voice gain, the uplink gain on a non-default NVRAM microphone
-table, how long a real modem takes to acknowledge, real NVRAM partition
-geometry and whether a BT SCO HAL exists on this Android 11 tree.  The stock
-HAL has not been run on a real phone here; all comparisons are in emulation.
+Unknowns, each with what would settle it, are in `SPEC.md` section 10: how the
+stock `ChooseTargetSampleRate()` maps a client rate the link cannot take, the
+source of the wired-headset voice gain, the uplink gain on a non-default NVRAM
+microphone table, how long a real modem takes to acknowledge, real NVRAM
+partition geometry and whether a BT SCO HAL exists on this Android 11 tree.  The
+stock HAL has not been run on a real phone here; all comparisons are in
+emulation.
+
+`NOTES-playback.md` records the PCM parameters this phone's kernel accepts for
+playback, capture, the FM links and the BT SCO links, the stock values they were
+checked against, the emulated kernel's per-link limits (which
+`tests/gen_pcm_limits.py` reads out of the kernel source at build time, frame
+formats included), and which of the phone's own complaints come from this HAL
+and which do not.

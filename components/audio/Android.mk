@@ -35,6 +35,7 @@ LOCAL_MODULE_TAGS := optional
 LOCAL_SRC_FILES := \
     src/audio_hal.c \
     src/audio_config.c \
+    src/resample.c \
     src/routes.c \
     src/streams.c \
     src/volume.c \

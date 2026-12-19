@@ -1,0 +1,11 @@
+open ret=0
+set_driver ret=0
+set_current ret=0
+set_mclk ret=0
+power_on ret=0
+check_id ret=0
+chip_id=0x0a09 expected=0x0a09
+socket_position ret=0
+position=0x1
+power_off ret=0
+close ret=0

@@ -140,10 +140,11 @@ that (call site 0x18226 `str r0,[fp,#0x10]`, then 0x1826c `blx at_open`).
 Which request uses which channel: every request handler calls
 `getRILChannelCtxFromToken` and then `at_send_command(cmd, &resp, ctx)`, so the
 channel is the one `env->QueryMyChannelId(token)` returns for that request;
-libril fixes it from the request's `socket_id`/`cid`. In practice on a
-single-SIM phone: SIM and registration/rIL commands on `pttycmd1`/`pttycmd3`,
-URCs on `pttynoti`. **Partly guess** - the mapping table lives in libril, not
-in the blob, and the blob only ever asks.
+libril fixes it from the request's `socket_id`/`cid` as
+`proxyId + 6 * socketId` (section 10).  Per socket, SIM and
+registration/rIL commands land on `pttycmd1`/`pttycmd3` and the URCs on
+`pttynoti`; the second set is the same with `ptty2*`.  A few handlers read the
+modem on a fixed channel instead of the request's (section 7, ids 27 and 108).
 
 ## 4. Start-up
 
@@ -199,6 +200,21 @@ Start-up thread: 0x1812c.
    `AT+EGMR=0,9`, `AT+EGMR=0,4`, `AT+EGMR=0,13`, `AT+CGMR`, `AT+CGMR` (in the
    differential transcript). The radio is left OFF by `AT+EFUN=0`, which is why
    `RADIO_POWER` is the first request the framework has to send.
+
+   `AT+EFUN=<n>` is a mask of the slots the modem serves: bit 0 the first slot,
+   bit 1 the second.  Measured from the differential transcript of the same
+   modem:
+
+   | request | channel | commands |
+   |---|---|---|
+   | power on, socket 1 | slot 1 command channel | `AT+EGFB=0,1`, `AT+EGTYPE=2`, `AT+EGMR=0,16`, `AT+CGPRCO=0,...`, `AT+CGDCONT=0,"IP","",,0,0`, `AT+EFUN=1`, `AT+CPIN?`, `AT+EPINC` |
+   | power on, socket 2 | slot 1 command channel, then slot 2's notification channel | `AT+EGFB=0,1`, `AT+EFUN=3`, then `AT+CPIN?`, `AT+EPINC` |
+   | power off, socket 1, second slot on | slot 1 command channel | `AT+EGMR=0,16`, `AT+CGPRCO=0,...`, `AT+CGDCONT=0,"IP","",,0,0`, `AT+EFUN=2` |
+   | power off, socket 1, no other slot on | slot 1 command channel | `AT+EFUN=0` |
+
+   The data-context reset commands appear only with the first slot (it is the
+   slot that carries the default context) and, on power-off, only when the
+   modem stays up for the other slot.
 
 ## 5. AT layer
 
@@ -291,9 +307,12 @@ the reply field; each row is one disassembly session of the named function.
 | 24 | DTMF | | `AT+VTS=<char>` | final only |
 | 25 | SEND_SMS | `requestSendSMS` 0x2f27c | `AT+CMGS=<octets>`, PDU after `"> "`, `AT+CMMS=0`, CNMA | `+CMGS: n` |
 | 27 | SETUP_DATA_CALL | `requestSetupDataCall` 0x2cdc4 | `AT+CGDCONT=<cid>,"<proto>","<apn>",,0,0`, `AT+CGACT=1,<cid>`, `AT+CGDATA="<proto>",<cid>,<cid>`, plus `+CGEQREQ`/`+CGTFT`/`+CGDSCONT` when QoS/TFT are requested | `+CGACT`/`CGDATA` OK, then the CCCI interface is configured (section 9) |
+| 27 | SETUP_DATA_CALL, second context | `requestSetupDataCall` 0x2cdc4 | the same sequence with the next free cid (`AT+CGPRCO=2`, `AT+CGDCONT=2`, `AT+CGACT=1,2`) and **without** `AT+EGLD`/`AT+CGDATA`; the address is always read with `AT+CGPADDR=1` | final only |
+| 37 | SMS_ACKNOWLEDGE | `requestSMSAcknowledge` 0x2f28d | with a pending incoming SMS: `AT+CNMA=1, 2, "0000"` (accepted) or `AT+CNMA=2, 3, "00%02X00"` with the failure cause, `AT+EIMSCNMA...` for an IMS message (strings 0x68f00-0x68f58); without one: no AT, `RIL_E_GENERIC_FAILURE` | final only |
 | 40 | ANSWER | `requestAnswer` 0x1bbf4 | `ATA` | final only |
 | 46 | SET_NETWORK_SELECTION_AUTOMATIC | `requestSetNetworkSelectionAutomatic` | `AT+COPS=0` | final only |
 | 47 | SET_NETWORK_SELECTION_MANUAL | | `AT+COPS=1, 2, "<plmn>"` | final only |
+| 108 | VOICE_RADIO_TECH | `requestVoiceRadioTech` | `AT+EPSB?` on the **first slot's first reader** (`pttycmd1`) whatever socket asked | `+EPSB:` value 1/2, else 3 |
 | 48 | QUERY_AVAILABLE_NETWORKS | `requestQueryAvailableNetworks` 0x26d20 region | `AT+COPS=?` | one `+COPS:` line per network, `"<stat>,<alpha>,<short>,<numeric>"` |
 | 56 | LAST_DATA_CALL_FAIL_CAUSE | `requestLastDataCallFailCause` | none - answered from the stored cause | returns 14 when no data call exists |
 | 57 | DATA_CALL_LIST | `requestDataCallList` | `AT+EGTYPE?` | empty list when no local PDN table entry exists |
@@ -369,16 +388,55 @@ set), which is why the modem is told about the context over AT only
 
 ## 10. Dual SIM
 
-The blob is built for `SIM_COUNT` sockets: two complete channel sets, two
-`RIL_RadioFunctionsSocket` instances, the request path selecting a set from the
-`RIL_SOCKET_ID` the `RIL_EnvSocket` callbacks carry, and MTK per-slot
-properties (`ril.iccid.sim1`, `ril.iccid.sim2`, ... in the string table;
-`setMSimProperty`, `switchProperty`, `upadteSystemPropertyByCurrentModeGemini`
-are exported). The reference phone has one SIM slot; the replacement opens
-both channel sets at start-up and answers requests on socket 1. **Guess**:
-nothing in the image needs a second active SIM - the device tree builds
-libril with `-DANDROID_SIM_COUNT_2 -DANDROID_MULTI_SIM`, so the code paths
-exist, but the hardware has one slot.
+The reference phone has two SIM slots (`persist.radio.multisim.config=dsds`,
+`ro.telephony.sim.count=2` in the device tree) and one modem.  One `rild` serves
+both RIL sockets; `librilmtk` creates `rild` and `rild2` and `mtk-ril.so` keeps
+one state set per socket.  The full evidence, with addresses, is in
+`NOTES-dualsim.md`; this section is the contract.
+
+* **Channel of a request.**  `librilmtk` computes
+  `channelId = proxyId + 6 * socketId` in
+  `_ZN7android7enqueueEPNS_11RequestInfoEPvjPNS_16UserCallbackInfoE13RIL_SOCKET_ID`
+  (0x158f9, `adds r4,r7,#6` at 0x15a1c for socket 1) and returns it from
+  `RIL_queryMyChannelId` (0x15859, `ldr r0,[r0,#24]`).  The stock's `onRequest`
+  (0x18c94) buckets that value into four slot indexes (`cmp` against 17/11/5,
+  base pointers `.data` 0x873e8/0x873ec/0x873f0/0x873f4); with two SIMs,
+  channels 0-5 are slot 1 and 6-11 slot 2.  The replacement uses the
+  `socket_id` argument of `onRequest` instead, which is the same split, and
+  `chan_sel(slot, base)` maps a base channel id to the slot's set.
+* **Per-slot state.**  `setRadioState` (0x171b5) keeps one word per socket
+  (`cmp r5,#1/#2/#3` -> `.data` 0x873ec/0x873f0/0x873f4, default 0x873e8).
+  Handlers re-derive their slot from the token (`getRILChannelCtxFromToken`
+  0x34961, `getRILIdByChannelCtx` at 0x22cb4 in `rilSimMain`).  The replacement
+  keeps `struct slot s_slot[RIL_SOCKET_NUM]` with the radio state, card status,
+  IMSI, operator numeric, restricted state and STK state.
+* **Modem-wide state.**  The incoming SMS type is one global in the stock
+  (`showCurrIncomingSmsType`, read in `requestSMSAcknowledge` 0x2f29c), so a
+  message that arrived on slot 1's channel is acknowledged from slot 2's
+  socket; the AT context ids are one space for both slots (`AT+CGACT=1,2` for
+  the second data call in the transcript); `AT+EFUN` carries the slot mask
+  (section 4).
+* **Start-up.**  Both channel sets get the full setup sequence (section 4).
+  Each socket then receives one `RIL_UNSOL_RADIO_CAPABILITY` (1042) with its own
+  technology mask and logical modem uuid (`0x00014008`/`modem_sys1_ps1` for
+  slot 1, `0x00010000`/`modem_sys1_ps2` for slot 2 on the reference phone; the
+  defaults in `platform/mt6735-k3.18/ril_defaults.h`).  Slot 1 is taken to
+  `RADIO_STATE_OFF`; slot 2 stays `RADIO_STATE_UNAVAILABLE` until the framework
+  powers it.
+* **SIM switch.**  The stock's switch machinery is CCCI, not AT:
+  `getSimSwitchMode` (0x31cd9) opens `/dev/ccci_ioctl1` and issues ioctl
+  `0x80044318`, `requestConfigSimSwitch` (0x31e39) issues `0x80044316`, and no
+  request id reaches the latter.  `AT+ES3G=%d, %d` (0x5f53b) and
+  `AT+ERAT=%d,%d` (0x65be6) belong to the radio-capability and
+  preferred-network-type paths.  The replacement therefore implements no
+  switch: `AT+EFUN` decides which SIM the modem serves, and
+  `RIL_REQUEST_SET_UICC_SUBSCRIPTION` (122), which the stock has no handler for
+  either, stays `RIL_E_REQUEST_NOT_SUPPORTED`.
+* **Properties.**  The stock writes per-slot properties with a name suffix
+  (`ril.ecclist{1,2,3}` 0x7f2c0.., `ril.iccid.sim1..4` 0x87070..,
+  `gsm.sim.retry.pin1{,.2,.3,.4}` 0x7f370..) and a comma list for others
+  (`getMSimProperty` 0x178d9 / `setMSimProperty` 0x179dd).  The replacement
+  writes none (deliberate differences, section 14).
 
 ## 11. Properties and files
 
@@ -821,3 +879,69 @@ fixtures in `tests/scripts/modem.at`, not captures from a real modem.
   response.  The replacement leaves 105 `RIL_E_REQUEST_NOT_SUPPORTED` rather
   than copying a broken response; a real implementation should return the
   parsed string in the third `+ESIMAUTH` token.
+
+## 20. Round 8: what the two phone recordings settled
+
+Two recordings of the same phone, one with the stock library and one with the
+replacement, both without a card, were reduced to per-channel AT transcripts
+(`tools/at-trace.py`, `NOTES-phone.md`).  They turned several sections above
+from "read from the blob" into "compared command for command and byte for
+byte", and corrected these points:
+
+* **OPERATOR (22).** `requestOperator` 0x26d20 asks `AT+COPS?` and, when that
+  reply carries only the mode, asks `AT+EOPS?` (`+EOPS: <mode>,<format>,
+  "<numeric>",<act>`).  In the four-field case it answers **one** string, the
+  numeric - not three - which the recording shows on both slots
+  (`+COPS: 0` followed by the four-field `+EOPS:`).  The three-string answer
+  belongs to the `+COPS: <mode>,2,"<oper>"` case, three empty strings to an
+  `AT+EOPS?` error, and `mode > 4`, `mode == 2` or `format != 2` to
+  `RIL_E_GENERIC_FAILURE`.  The operator *names* the framework displays are
+  not this library's: `getname()` (`_Z7getnamei`, with an operator table) is
+  in the daemon side's `libril.so`, and the recording has the library
+  answering the numeric while the radio log shows names.
+* **Registration state (20, 21) and the restricted state.** `convertRegState`
+  0x265d8 gives the framework's state (the recording's state 0 becomes 10,
+  `NOT_REG_MT_NOT_SEARCHING_OP_EM`), and both handlers update the slot's
+  restricted state after answering: voice clears the three CS bits when
+  (state & ~4) == 1 and sets `CS_EMERGENCY` otherwise (0x29d90-0x29daa), data
+  does the same with `PS_ALL` (0x2998c-0x299ac).  The indication
+  `RIL_UNSOL_RESTRICTED_STATE_CHANGED` (1023) goes out when the value changes;
+  the emulated stock sends it for the recorded reply shapes with payload 2 and
+  then 0x12.
+* **`AT+PSBEARER?` in the data path.** `requestGprsRegistrationState`
+  0x295d0 sends it only when the modem reports a cell (0x2985e), and the
+  reply's two integers replace the answer's radio technology through a table
+  at 0x298de that is not decoded.  With an `OK`-only reply - the phone and the
+  emulated modem - the `+CGREG` value stays, which is what the replacement
+  does.
+* **Signal strength (19).** `getSingnalStrength` 0x26774 fills 16 ints (64
+  bytes, the size the recording's unsolicited indication has), takes the
+  three optional fields from the tail of the `+ECSQ` line, and needs the
+  property `gsm.baseband.capability` for the 3G conversion; the stock sets
+  that property from the `AT+EPSB?` reply, and so does the replacement now.
+* **Broadcast config (90) and IMS registration (112).** 90 sends one
+  `AT+CSCB?` (through `rild_sms_queryCBInfo`) and then answers
+  `RIL_E_GENERIC_FAILURE`; the phone log has error 2 for all 40 requests.
+  112 answers success with `{0, 1}` and no AT.  93 keeps answering
+  `RIL_E_REQUEST_NOT_SUPPORTED`, as the stock does.
+* **Start-up command set.** The blob's own lists are short: `pttycmd3` gets
+  `AT+ES3G?`, `AT+ES3G?`, `AT+CFUN?` three times, `AT+EFUN=0`, `AT+CFUN?`, and
+  `pttynoti`/`ptty2noti` the long configuration list ending in `AT+ECUSD?`.
+  The card and SMS commands the recording shows after them come from two
+  exported hooks the daemon side calls: `onSmsReady` 0x2e589 (3006
+  indication, `AT+CSMS=1`, `AT+CNMI=1,2,2,1,1`, `AT+CPMS="SM", "SM", "SM"`)
+  and `bootupGetIccid` 0x32699 (`AT+ICCID?`).  The replacement exports both
+  and sends the same commands from them; it does not write the ICCID into
+  `ril.iccid.sim1`/`sim2`.
+* **A slot without a card.** `GET_SIM_STATUS` sends `AT+CPIN?` and, when the
+  modem reports no card, nothing else - no `AT+ETESTSIM?`, `AT+CRSM`,
+  `AT+CLCK`, `AT+EPINC` or `AT+ESIMAPP`.  A radio power on that finds no card
+  does not follow the query with `AT+EPINC`; one that does find a card does.
+* **Screen state (61) and TTY mode (80).** `AT+CTMCALL=%d` belongs to
+  `requestSetTTYMode` 0x37090 only; the screen-state list is
+  `AT+ECREG=0`, `AT+CREG=3`, `AT+ECGREG=0`, `AT+CGREG=3`, `AT+ECSQ=1` and the
+  signal query.
+* **Cell info (109).** Both libraries answer `RIL_E_GENERIC_FAILURE` for the
+  recorded reply shapes (`+ECELL: 0` and the quoted two-cell form), and the
+  framework logged the same error for both on the phone; there was nothing to
+  fix here, and the recorded shapes are fixtures now.

@@ -1507,6 +1507,15 @@ stopping `emdlogger1` in the four-service stop path.
   record and the `SET_MD_SBP_CFG` push are not decoded. The kernel already
   supplies `CONFIG_MTK_MD_SBP_CUSTOM_VALUE` (`port_char.c:840-874`), so the
   modem gets the project's signing parameter without the daemon mirroring it.
+  The stock blob's `GET_MD_SBP_CFG` (`0x40044329`, issued before the SIM
+  set-up — see `stock-blobs.dmesg.txt:15.072`) is not reproduced either: on
+  this kernel the request only returns `md->sbp_code_default`, which is `0`
+  because the option is unset, and the `SET` it feeds runs only for a value
+  `> 0` (`0x8a8c-0x8ac0`). The boot record the modem reads is byte-identical
+  either way (`modem_cldma.c:3148-3155`). The blob's own predicate for the
+  call (`0x8862`) is not decoded, and no test scenario reaches it, so adding
+  it would be a guess that also breaks the differential comparison. See
+  `NOTES-mdboot.md` §5.
 * **`aee_system_exception`**: the one call in the nvram timeout path is now
   implemented and compared (scenario 04). Other mrdump paths in the blob were
   not exercised.
@@ -1527,10 +1536,23 @@ stopping `emdlogger1` in the four-service stop path.
   request shape comes from `port_ipc.c:164-181`; the exact value on the
   phone's stock blob is therefore **open/unknown** (and garbage by the
   disassembly, not a designed value).
+* **The initial `CCCI_IPC_UPDATE_TIMEZONE` argument is `0` when no value is
+  stored.** The kernel keeps that argument as `current_time_zone`
+  (`port_ipc.c:180-182`) and copies it into the boot-time record the modem
+  reads as its time zone (`modem_cldma.c:3178`, printed as `Feature6`). The
+  blob's "no stored value" path (`0x9f94-0x9fa2`) sends the stack word its
+  swapped `gettimeofday` never wrote; the replacement sends `0`, which is what
+  the phone's stock run sent (`stock-blobs.dmesg.txt`: `keep 0x0`) and the
+  only value that is not a wrong time zone. Scenario 20 pins it
+  (`kern ipc timezone tz=0`); the differential comparison masks the value
+  because the blob's is an uninitialised stack word. See
+  `NOTES-mdboot.md` §3.
 * **The mdlog boot data** (`0x4040432f`, `_IOW('C',47,64)`) is sent as the
   stock blob sends it (first word 2 when `/data/mdlog/mdlog<N>_config` is
-  absent) and the kernel answers `-ENOTTY` because it has no such request
-  (`port_char.c:914` default). The mdlog config file write itself is not
+  absent, then zeros) and the kernel answers `-ENOTTY` because it has no such
+  request (`port_char.c:913-915` default). The blob discards that answer
+  (`FUN_00009820` returns 0 at `0x9854` without looking at it) and so does the
+  replacement: no error is logged. The mdlog config file write itself is not
   reproduced.
 * **The 2000 ms `check_to_restart_md` timer** armed in the ready/bootup
   exception handlers (`FUN_0000733c(...,0x7d0)`, 0x2a64/0x2a6e) is not
@@ -1566,7 +1588,9 @@ stopping `emdlogger1` in the four-service stop path.
 5. **The time-sync value bytes** (`0x5004`/`0x5006` argument and
    `/data/ccci_cfg/timezone` write) are not compared because the stock blob's
    `gettimeofday` call is reversed (`0x9f9c`, `0xa066`). The request sequence
-   is compared (scenario 13). Settled by decoding whether the blob intended
+   is compared (scenario 13), and scenario 20 pins the one value that matters
+   to the modem — the initial time zone must be `0` when nothing is stored.
+   Settled by decoding whether the blob intended
    `gettimeofday(&tv, NULL)` (the replacement does that) or by observing the
    real value on hardware.
 6. **The DRVB devinfo contents** and the SBP record decoding remain unknown
@@ -2207,15 +2231,28 @@ same transport as the phone.
 1. Read `/sys/kernel/ccci/version` (see §2) [D]/[T].
 2. `mkdir` `/data/nvram`, `/data/nvram/md_cmn` and the partition root; the
    strings and the `STAT`/`MKDIR` calls are visible in the fixture journal [T].
-3. Open `/dev/otp`; when it opens, one ioctl `0x40046b01` with a buffer holding
-   `"ccci"` follows [T]. Nothing in this daemon may write fuses.
-4. Poll `mtk.mdN.status` every 100 ms until it reads `ready` (`strncmp(...,5)`
-   at 0x1cf0) [D]/[T].
-5. Open `/dev/ccci_fs` with `O_RDWR`, retrying 600 times with a 10 ms sleep
-   [D 0x1260-0x1294].
+3. **Open `/dev/ccci_fs`** with `O_RDWR`, retrying 600 times with a 10 ms sleep
+   [D 0x1260-0x1294]; the kernel logs `port ccci_fs open with flag 20002 by
+   ccci_fsd` (`port_char.c:86`), and on the phone that happens 2 s before
+   `ccci_mdinit` opens its monitor port (`stock-blobs.dmesg.txt` 12.793 vs
+   14.880) [K].
+4. Poll `mtk.mdN.status` every 100 ms while it has no value or still reads
+   `init` [D 0x1360-0x1388, `strcmp` with the string at 0x13cb0 = `"init"`].
+   This is the gate the daemon opens on, so it has to be the port that is open
+   first: the status only reaches `ready` after the modem's boot handshake, and
+   that handshake needs this daemon to serve file requests. Waiting for
+   `ready` before opening the port deadlocks the modem — that is what the open
+   stack did (`NOTES-mdboot.md` §2) [K `port_kernel.c:483-505`].
+5. Open `/dev/otp`; when it opens, one ioctl `0x40046b01` with a buffer holding
+   `"ccci"` follows [D 0x139c, 0x13e0]. Nothing in this daemon may write fuses.
 6. Install signal handlers for SIGHUP/PIPE/INT/USR1/USR2/TERM/ALRM; the
    SIGKILL attempt at 0x1430 fails and logs `can't catch SIGKILL` [D]/[T].
-7. Per request: `acquire_wake_lock(1, "ccci_fsd")`, answer, release [D]/[T].
+7. Main loop [D 0x1508..0x15d0]: before each frame it reads `mtk.mdN.status`;
+   `"bootup"` (0x13d70, `strncmp` 6) only sets a flag, `"ready"` (0x13d78,
+   `strncmp` 5 at 0x1cf0) clears three state words, and the frame is read
+   (`read(fd, buf, 0xd94)` at 0x15cc) and answered either way. The status is
+   therefore *not* what decides whether a frame is served.
+8. Per request: `acquire_wake_lock(1, "ccci_fsd")`, answer, release [D]/[T].
 
 ## 4. The protocol
 
@@ -2261,12 +2298,92 @@ This matters on the phone: a modem open with bit `0x20000` would truncate
 `NVD_DATA`/`NVD_IMEI`, and the blob does that by design. Matching the blob is
 the contract.
 
+### 4.2 Item access (0x1022): the modem's NVRAM item read
+
+This is the operation that stopped the open stack on the phone: the daemon
+answered `-2`, the modem got no item data, and it asserted in its own
+`ccci_fs.c:1180` about 90 s later (`NOTES-mdboot.md` §8). 905 of the 1066
+requests a whole boot makes are this operation, so it is the most used one.
+
+The request is the DOS path plus a **40-byte descriptor**; the reply is four
+segments. Both are [D] from `0x312c..0x32dc` (the handler and its reply
+builder, reached from the jump table entry 33 at `0x1d44+33*4`) and [T] from the
+phone's two traces, where every reply of this operation is byte identical
+between the two runs except for the file contents.
+
+```
+descriptor (+0 bytes from the segment start)
+  +0   u32  operation flags: 1 open, 2 size, 4 seek, 8 read, 16 close
+  +4   u32  modem-side value (0x700/0x100 seen), unused by the daemon
+  +8   u32  unused
+  +12  u32  unused
+  +16  u32  a modem memory pointer, unused
+  +20  u32  byte offset for the seek
+  +24  u32  unused
+  +28  u32  unused (1 seen)
+  +32  u32  byte count for the read
+  +36  u32  a modem memory pointer, unused
+
+reply segments
+  0    8 bytes: { u32 flags, u32 0 } on success, { u32 0, u32 code } on failure
+  1    u32 file size, 0 when the flags do not ask for it
+  2    u32 bytes read, 0 when the flags do not ask for it
+  3    that many bytes of the file
+```
+
+* The modem sends `0x1f` (open, size, seek, read, close) for a read and `0x13`
+  (open, size, close) to learn a size; the blob names the steps in its log
+  strings `cmpt_Read, miss read flag` (`0x13ffc`) and `cmpt_Read, miss close
+  flag` (`0x13fe0`), which is where the bit meanings come from.
+* Every request opens the file `O_RDONLY`, `fstat()`s it, `lseek()`s to the
+  offset, reads, and closes it again (the `fsd-stock` trace shows exactly that
+  per request), so there is no handle and the offset is absolute.
+* Failure codes, measured against the blob in `tests/ccci_fsd` case `items`:
+  missing file `-9`, a path that is a directory `-18`, a descriptor without the
+  close bit `-18`, a drive letter that is not Z/X/Y/W/V `-19`. A read at or past
+  the end answers the size with 0 bytes, and a length longer than the rest of
+  the file answers what is there.
+* The blob caps the read at its 16432-byte message buffer; our daemon caps it at
+  the largest segment that fits a 3472-byte frame (`FS_ITEM_MAX_DATA`). No
+  request on this phone asks for more than 3072 bytes, and the largest item the
+  modem reads (4088 bytes) comes in two requests.
+
+Everything above is compared, byte for byte, against the stock daemon by case
+`items` and case `items-cip` in `tests/ccci_fsd/run.py`, on file sizes taken
+from the phone trace and synthetic contents.
+
+### 4.3 The DSP image name comes from the kernel, not from the modem
+
+A `W:` path does not name a file. The stock daemon asks the kernel for the modem
+image postfix (`CCCI_IOC_GET_EXT_MD_POST_FIX`, `0x80044322`) and opens
+`<W: root>/dsp_<postfix>.bin` instead of the name in the request: the phone's
+trace shows the request `W:\dsp_5_wl_n.bin` answered by an open of
+`/system/etc/firmware/dsp_1_lwg_n.bin` right after that ioctl, and the kernel
+builds the postfix string as `"<md id + 1>_<type>_n"`
+(`ccci_util_lib_load_img.c:936`). If the file is not there the blob tries the
+same name under `/custom/etc/firmware` (`DSP image %s not exist, try CIP path
+%s`, rodata `0x12ef0`; string `0x12f1c`).
+
+Only the two operations that open a file do this: `attributes` and `find` use
+the plain translation (measured: `attributes W:\` stats `/system/etc/firmware`,
+`attributes W:\dsp_5_wl_n.bin` stats `/system/etc/firmware/dsp_5_wl_n.bin` and
+answers `-9`). Our daemon implements the same rule in `fs_open_translate()` and
+gives the modem's own name back when the kernel reports no postfix, instead of
+formatting leftover stack bytes into a path the way the blob does.
+
 ## 5. Files
 
 Modem paths are DOS style and are **UTF-16LE** strings in the frame [T]. Drive
 letters map to partitions with no fallback: `Z:` → `/data/nvram/md`, `X:` →
-`/protect_f/md`, `Y:` → `/protect_s/md` [T]. Everything before the drive letter
+`/protect_f/md`, `Y:` → `/protect_s/md`, `W:` → `/system/etc/firmware` (the DSP
+image, §4.3) and `V:` → `/data/nvram/md_cmn` [T]. Everything before the drive letter
 is a path inside that partition; `..` answers -16 and an unknown drive -19 [T].
+
+Both separators (`\` and `/`) and a repeated separator are passed through as
+they come. The modem asks for `X:\\ST33A004` and `Y:\\ST33B004` (two backslashes
+after the drive, phone trace) and the vendor daemon opens
+`/protect_f/md//ST33A004`, which the kernel resolves like the single-separator
+name; it is a file access, not an error [T].
 
 Files the modem asks for at boot (from `PROTOCOL.md` §6 and the `Z:\NVRAM\*`
 strings in the modem image): `NVD_DATA`, `CALIBRAT`, `NVD_IMEI`, `NVD_CORE`,
@@ -2289,8 +2406,11 @@ table, and the fixture journal shows every read/write on one descriptor.
 * **The OTP replies when `/dev/otp` really opens**: everything we know about
   those four operations comes from a machine without that node. Our daemon never
   opens it, on purpose.
-* **The 0x1022 drive-enumeration operation**: it answers four segments and opens
-  the partition root; it is not implemented here and not compared.
+* **The `W:` drive name on a kernel without a postfix.** The stock daemon asks
+  the kernel for the modem image postfix and opens `dsp_<postfix>.bin`; when
+  the kernel answers nothing it formats leftover stack bytes into the name, so
+  what it opens there is not reproducible. Our daemon then serves the path the
+  modem sent (§4.3).
 * **The `fs_ops` word** that the dual_ccci transport puts in front of each
   buffer: the daemon writes `0xffff` into its low half in that path (verified
   with a dual-CCCI fixture). It does not exist in
@@ -2350,12 +2470,18 @@ struct fs_frame {
 };
 ```
 
-A frame is at most **3472 bytes** (the vendor port refuses larger writes), so
-the body (`count` plus all segment bytes, padding included) is at most
-**3452 bytes**. A message whose body is longer is split over several frames:
-every frame but the last has bit 31 of `hdr0` set, and all of them carry the
-same `hdr8` (which is the slot the daemon reassembles in). The largest body the
-vendor daemon accepts is 16432 bytes.
+A frame is at most **3492 bytes**: `CCCI_MTU` 3472 bytes of payload after the
+16-byte header and the four-byte op word (`port_char.c:413-420`,
+`ccci_bm.h:9-15`). The modem's longest frame in the phone trace is 3476 bytes,
+i.e. 3456 bytes of payload. A message whose body is longer is split over
+several frames: every frame but the last has bit 31 of `hdr0` set, and **every
+frame repeats the 16-byte header and the op word**, so the count word and the
+segments of frame *n* start at offset 20 of that frame. `hdr8` is *not* the
+same in all frames: the modem increments it per frame (phone trace: the
+16256-byte write of `CALIBRAT/EL08_000` arrives as five frames with `hdr8`
+`0x02c4000e`, `0x02c5000e`, `0x02c6000e`, `0x02c7000e`, `0x02c8000e`), and the
+reply echoes the **last** frame's word plus one. The largest body the vendor
+daemon accepts is 16432 bytes.
 
 The reply repeats the request's four header words with three rules:
 
@@ -2366,6 +2492,10 @@ The reply repeats the request's four header words with three rules:
 * `index` is echoed unchanged;
 * **the op word is the request op OR `0xffff0000`** (0x1016 answers
   `0xffff1016`).
+
+Verified for a five-frame message: request `hdr8` `0x02c8000e` answers
+`0x02c8000f`, and the 16256 bytes the vendor daemon wrote to the file are the
+payloads of the five frames one after another (test case `write`).
 
 Segment padding is *not* part of a segment: the vendor daemon leaves whatever
 was in its buffer there, so a comparison must ignore those bytes.
@@ -2426,6 +2556,7 @@ it:
 | 0x1014 find close | `code` |
 | 0x1015, 0x1019, 0x101c | `0` |
 | 0x1016 | `1` |
+| 0x1022 item access | `{ flags, 0 }` (or `{ 0, code }` on failure), file size, bytes read, the data (§4.2) |
 | 0x1017 | no segments at all |
 | 0x101b get cluster size | `-4`, see above |
 
@@ -2452,9 +2583,18 @@ The daemon maps drive letters to partitions (verified in `tests/ccci_fsd`):
 Z:\NVRAM\NVD_DATA   ->  /data/nvram/md/NVRAM/NVD_DATA     (writable)
 X:\NVRAM\NVD_IMEI   ->  /protect_f/md/NVRAM/NVD_IMEI       (factory copy)
 Y:\...              ->  /protect_s/md/...                  (second copy)
+W:\dsp_5_wl_n.bin   ->  /system/etc/firmware/dsp_<postfix>.bin  (DSP image, §4.2)
+V:\...              ->  /data/nvram/md_cmn/...             (common tree)
 ```
 
-* the drive letter is upper case and must be one of those three: `z:` and `C:`
+The five letters and their order come from the stock daemon's lookup at
+`0x7934` (`cmp #0x5a, #0x58, #0x59, #0x57, #0x56`, jumping to the table entries
+0..4 of `.data:0x18280`) and from its per-MD tables (`.data:0x18280` for MD1,
+`:0x18320` for MD2, `:0x183c0` for MD3; entry 3 is `/system/etc/firmware` and
+entry 4 `/data/nvram/md_cmn` in every one). Only the three roots ending in
+`/md` take the MD suffix (`2`, `3`); the other two are the same for every MD.
+
+* the drive letter is upper case and must be one of those five: `z:` and `C:`
   both answer `-19`;
 * backslashes become slashes and the name is used **as sent** — there is no
   case folding (a name that only exists in lower case is not found);
@@ -2552,7 +2692,9 @@ here (`declared_mask()` in `run.py`):
 
 * **find record, 52 bytes** (ops 0x1012/0x1013): offsets 0..11 zero, two
   identical 8-byte blocks at 12 and 20 that change when the file's timestamp
-  changes, the file's size at 28, the rest zero. The encoding of the two time
+  changes, the file's size at 28, the rest zero. A directory is never listed:
+  the blob answers only the regular files of the searched directory, which is
+  measured by the `session` case (its NVRAM tree holds two subdirectories). The encoding of the two time
   blocks is *not* decoded: our daemon writes a DOS date/time there and the
   harness masks bytes 12..27. When a directory is exhausted the vendor daemon
   answers `-6` and repeats whatever was in its buffer, so that record is masked

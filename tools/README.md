@@ -81,6 +81,14 @@ Decodes each initializer until `pop ... pc`, `bx lr` or `b`/`b.w`:
   relative), `str.w` (immediate12)
 - `blx` (32-bit immediate), `b`, `b.w`, `bx`/`bx.w`
 
+### `camera-extract.py` (tables and constants, not code)
+
+Reads the sensor table out of the phone's `libcameracustom.so` (`SensorList`) and, from the `.text`
+of `libcam.halsensor.so`, `libcamdrv.so` and `libimageio_plat_drv.so`, every camera `_IOC()` value,
+whether the compiler emitted it as a 32-bit literal or as the immediate of a `MOVW`. It generates
+`camera_stock_list.h` and `camera_stock_ioctls.h` for the camera component's tests. A value found in a
+library means the constant is in its code, not that the library sends it; the tests use it that way.
+
 ## Proof
 
 `tools/tests/elf_compat.sh` proves `mtkoss_elf.py` against pyelftools and

@@ -1,0 +1,15 @@
+# A synthetic isp-dump capture, frame 1 of 2. Every value is made up: this stands in for what the
+# stock stack would report on the phone, so that the converter can be tested without one.
+# range isp 0x15004000..0x15008000 read-register: the ISP block: module registers, TG, pass-1 DMA
+0x4000 0x00000000
+0x4004 0x00000003
+0x4410 0x00000005
+0x4414 0x00000001
+0x4418 0x00000004
+0x7300 0x20000000
+# range seninf 0x15008000..0x15008c00 read-register: the SENINF window
+0x8000 0x00000080
+0x8100 0x00000000
+# range mipi-analog-0 0x10215800..0x10215840 mapped: outside the aperture, not program-able
+0x10215830 0x00000011
+# end of dump

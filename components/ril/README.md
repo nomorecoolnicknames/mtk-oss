@@ -66,7 +66,12 @@ source tools/emu/env.sh
 components/ril/tests/run.sh /tmp/ril-tests
 ```
 
-The runner builds the replacement and test harness, extracts the channel table
+The runner drives both RIL sockets (`rild` for slot 1 and `rild2` for slot 2)
+with about 170 requests, so the second SIM's AT traffic, responses and
+unsolicited set are compared as well.  Four of them are hook cases (a negative
+id in `scripts/cases.txt` makes the runner call the exported start-up hook of
+that name on both libraries instead of sending a request).  It builds the replacement and test
+harness, extracts the channel table
 from `$MTKOSS_SYSROOT/system/lib/mtk-ril.so` (or `MTKOSS_ril_STOCK_LIB`),
 installs `devices/${MTKOSS_DEVICE}/ril/*.conf` into a test configuration
 directory compiled in with `-DMTKOSS_CONFIG_DIR=...`, and also builds a copy
@@ -85,13 +90,31 @@ The sysroot must provide the stock `system/lib/mtk-ril.so`, `librilmtk.so` and
 * The deliberate safety/data-integrity differences (AT final-response
   whitespace tolerance, no emergency-call path, no MTK/SIM property writes)
   are listed in `SPEC.md` under "Deliberate differences".
-* Emergency numbers are documentation only: the stock ECC path
-  (`AT+ECCTRL`, `AT+EECCUD`, emergency PDN/list) is not implemented and a
-  dialled number is not special-cased.  Treat builds as development builds.
+* Emergency numbers are documentation only: the stock ECC path is not
+  implemented and a dialled number is not special-cased.  In particular the two
+  vendor requests the framework uses to push its list to the modem
+  (`requestSetEccServiceCategory` 0x37799 = id 2088,
+  `requestSetEccList` 0x37819 = id 2089, which sends `AT+EECCUD=<slot>` per
+  entry and writes `ril.ecclist{1,2,3}`) are absent, so the modem keeps its own
+  emergency-number list.  Treat builds as development builds.
 * No code changes IMEI, MAC, serial numbers or other identity data; only the
   read forms of `AT+EGMR` are used.
-* The second SIM channel set is opened at start-up, but request dispatch and
-  state use socket 1/command channel 3; dual-SIM behaviour is not implemented.
+* Dual SIM is implemented the way the stock library does it: every request
+  works on its own socket's channel set and its own slot state (radio state,
+  card, IMSI, operator, restricted state, STK), the modem-wide parts stay shared
+  (incoming SMS, AT context ids, `AT+EFUN` slot mask), and each socket gets its
+  own `RIL_RadioCapability`.  `NOTES-dualsim.md` has the evidence.  Not
+  reproduced: MTK's CCCI SIM-switch ioctls and per-slot properties (below).
+* Round 8 compared the replacement with the stock library on two recordings of
+  the same phone (`NOTES-phone.md`): the start-up command set, the operator
+  and registration polling, the signal-strength and card-info answers and the
+  handling of a slot without a card now follow the stock library command for
+  command and byte for byte.  The recordings themselves stay out of this
+  repository - they carry cell and SIM data.  The two exported hooks the
+  daemon side calls (`onSmsReady`, `bootupGetIccid`) exist again with the
+  commands the blob sends from them; `bootupGetIccid` reads the ICCID and drops
+  it instead of writing `ril.iccid.sim1`/`sim2`, because that is the card's
+  identity data.
 * The emulated modem is a fixture, not a capture from a real modem.  The
   catch-all `OK` default, `AT+COPS=?` trailing fields, `AT+ERAT?` four-field
   reply, `AT+EPSB?` value, `AT+EGMR=0,16` unsupported branch, `AT+CGDATA=?`
@@ -113,7 +136,7 @@ The sysroot must provide the stock `system/lib/mtk-ril.so`, `librilmtk.so` and
 ## Request list
 
 The vendor header defines 144 request `#define`s across 143 numeric ids
-(id 15 has two aliases).  The replacement accepts 92 standard ids (93
+(id 15 has two aliases).  The replacement accepts 94 standard ids (95
 names) plus vendor requests 2010 `MODEM_POWEROFF` and 2028 `MODEM_POWERON`,
 which the Android 11 HAL uses for `SET_SIM_CARD_POWER`; the rest return
 `RIL_E_REQUEST_NOT_SUPPORTED`.  Entries marked implemented match the tested
@@ -149,7 +172,7 @@ not-started id gives its reason.
 | 24 | `RIL_REQUEST_DTMF` | implemented | matches the stock no-active-call path (`RIL_E_CANCELLED`) |
 | 25 | `RIL_REQUEST_SEND_SMS` | implemented | compared in differential tests |
 | 26 | `RIL_REQUEST_SEND_SMS_EXPECT_MORE` | implemented | compared in differential tests |
-| 27 | `RIL_REQUEST_SETUP_DATA_CALL` | implemented | compared in differential tests |
+| 27 | `RIL_REQUEST_SETUP_DATA_CALL` | implemented | compared in differential tests; a second context takes the next free cid and skips `AT+EGLD`/`AT+CGDATA` |
 | 28 | `RIL_REQUEST_SIM_IO` | implemented | compared in differential tests |
 | 29 | `RIL_REQUEST_SEND_USSD` | implemented | compared in differential tests |
 | 30 | `RIL_REQUEST_CANCEL_USSD` | implemented | compared in differential tests |
@@ -159,7 +182,7 @@ not-started id gives its reason.
 | 34 | `RIL_REQUEST_SET_CALL_FORWARD` | implemented | compared in differential tests |
 | 35 | `RIL_REQUEST_QUERY_CALL_WAITING` | implemented | compared in differential tests |
 | 36 | `RIL_REQUEST_SET_CALL_WAITING` | implemented | compared in differential tests |
-| 37 | `RIL_REQUEST_SMS_ACKNOWLEDGE` | implemented | matches the stock no-incoming-SMS path (`RIL_E_GENERIC_FAILURE`) |
+| 37 | `RIL_REQUEST_SMS_ACKNOWLEDGE` | implemented | acknowledges a pending incoming SMS (`AT+CNMA=1, 2, "0000"`, or `AT+CNMA=2, 3, "00xx00"` with the failure cause); without one the stock's no-AT `RIL_E_GENERIC_FAILURE` |
 | 38 | `RIL_REQUEST_GET_IMEI` | implemented | compared in differential tests |
 | 39 | `RIL_REQUEST_GET_IMEISV` | implemented | compared in differential tests |
 | 40 | `RIL_REQUEST_ANSWER` | implemented | compared in differential tests |
@@ -211,11 +234,11 @@ not-started id gives its reason.
 | 86 | `RIL_REQUEST_CDMA_VALIDATE_AND_WRITE_AKEY` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
 | 87 | `RIL_REQUEST_CDMA_SEND_SMS` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
 | 88 | `RIL_REQUEST_CDMA_SMS_ACKNOWLEDGE` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
-| 89 | `RIL_REQUEST_GSM_GET_BROADCAST_SMS_CONFIG` | not started | stock linked-list broadcast-config parser not reproduced; activation 91 is implemented |
-| 90 | `RIL_REQUEST_GSM_SET_BROADCAST_SMS_CONFIG` | not started | stock linked-list broadcast-config parser not reproduced; activation 91 is implemented |
+| 89 | `RIL_REQUEST_GSM_GET_BROADCAST_SMS_CONFIG` | not started | the stock's handler is `requestGSMGetBroadcastSMSConfigEx` 0x5676d (980 bytes) with the shared CB parser `rild_sms_handleCBConfig` 0x56601; the Android 11 framework asks for the list with 89 only on the vendor HAL path, so the list itself is not reproduced (the request answers `RIL_E_REQUEST_NOT_SUPPORTED`, as before) |
+| 90 | `RIL_REQUEST_GSM_SET_BROADCAST_SMS_CONFIG` | implemented as stock | `requestGSMSetBroadcastSMSConfigEx` 0x56b41 reads the modem's current configuration (one `AT+CSCB?`) and then answers `RIL_E_GENERIC_FAILURE`; the phone log has error 2 for all 40 requests and the trace exactly one `AT+CSCB?` per request, so that is what the replacement does.  The channel list itself is still not written to the modem |
 | 91 | `RIL_REQUEST_GSM_SMS_BROADCAST_ACTIVATION` | implemented | compared in differential tests |
 | 92 | `RIL_REQUEST_CDMA_GET_BROADCAST_SMS_CONFIG` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
-| 93 | `RIL_REQUEST_CDMA_SET_BROADCAST_SMS_CONFIG` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
+| 93 | `RIL_REQUEST_CDMA_SET_BROADCAST_SMS_CONFIG` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem; the stock library has no handler either, it answers `RIL_E_REQUEST_NOT_SUPPORTED` (error 6 in the phone log) and so does the replacement |
 | 94 | `RIL_REQUEST_CDMA_SMS_BROADCAST_ACTIVATION` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
 | 95 | `RIL_REQUEST_CDMA_SUBSCRIPTION` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
 | 96 | `RIL_REQUEST_CDMA_WRITE_SMS_TO_RUIM` | not applicable | CDMA/1x, not applicable to this GSM/WCDMA/LTE modem |
@@ -230,12 +253,12 @@ not-started id gives its reason.
 | 105 | `RIL_REQUEST_ISIM_AUTHENTICATION` | not started | stock handler returns stack-pointer bytes; not reproduced (`SPEC.md` §19) |
 | 106 | `RIL_REQUEST_ACKNOWLEDGE_INCOMING_GSM_SMS_WITH_PDU` | implemented | compared in differential tests |
 | 107 | `RIL_REQUEST_STK_SEND_ENVELOPE_WITH_STATUS` | implemented | compared in differential tests |
-| 108 | `RIL_REQUEST_VOICE_RADIO_TECH` | implemented | compared in differential tests |
+| 108 | `RIL_REQUEST_VOICE_RADIO_TECH` | implemented | compared in differential tests, both sockets; `AT+EPSB?` goes to the first slot's first reader |
 | 109 | `RIL_REQUEST_GET_CELL_INFO_LIST` | implemented | compared in differential tests |
 | 110 | `RIL_REQUEST_SET_UNSOL_CELL_INFO_LIST_RATE` | implemented | compared in differential tests |
 | 111 | `RIL_REQUEST_SET_INITIAL_ATTACH_APN` | implemented | queries `AT+EGMR=0,16`; no supported-branch APN commands |
-| 112 | `RIL_REQUEST_IMS_REGISTRATION_STATE` | not started | IMS not implemented |
-| 113 | `RIL_REQUEST_IMS_SEND_SMS` | not started | IMS not implemented |
+| 112 | `RIL_REQUEST_IMS_REGISTRATION_STATE` | implemented as stock | answers success with the two ints `{0, 1}` and no AT traffic, which is what the stock library does; IMS/VoLTE itself stays with the stock IMS stack (`rilNwMain` 0x2ac6c has the rest, we do not take it over) |
+| 113 | `RIL_REQUEST_IMS_SEND_SMS` | not started | as 112 |
 | 114 | `RIL_REQUEST_SIM_TRANSMIT_APDU_BASIC` | implemented | compared in differential tests |
 | 115 | `RIL_REQUEST_SIM_OPEN_CHANNEL` | implemented | compared in differential tests |
 | 116 | `RIL_REQUEST_SIM_CLOSE_CHANNEL` | implemented | compared in differential tests |
@@ -244,7 +267,7 @@ not-started id gives its reason.
 | 119 | `RIL_REQUEST_NV_WRITE_ITEM` | not started | NV item access not implemented |
 | 120 | `RIL_REQUEST_NV_WRITE_CDMA_PRL` | not started | NV item access not implemented |
 | 121 | `RIL_REQUEST_NV_RESET_CONFIG` | not started | NV item access not implemented |
-| 122 | `RIL_REQUEST_SET_UICC_SUBSCRIPTION` | not started | multi-SIM UICC subscription not implemented |
+| 122 | `RIL_REQUEST_SET_UICC_SUBSCRIPTION` | not applicable | no handler in the stock library either; MTK switches SIMs over CCCI ioctls (`NOTES-dualsim.md` section 4), not over this request |
 | 123 | `RIL_REQUEST_ALLOW_DATA` | implemented | compared in differential tests |
 | 124 | `RIL_REQUEST_GET_HARDWARE_CONFIG` | not started | hardware config request not implemented |
 | 125 | `RIL_REQUEST_SIM_AUTHENTICATION` | implemented | compared in differential tests |

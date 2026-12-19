@@ -33,20 +33,47 @@ CHANS = [
 
 
 def zero_cellinfo_timestamps(data, payload_off):
+    """Blank the timeStamp of every cell entry.
+
+    RIL_CellInfo is a fixed 64-byte record.  The two volatile words sit at
+    +12 of each record (measured: the same values on both sides except the
+    boot clock, see SPEC.md section 19).  The timestamp is the boot clock at the
+    moment the modem's answer was parsed, so it differs between two runs and
+    is not part of what the test proves.
+    """
     b = bytearray.fromhex(data)
     if payload_off + 4 > len(b):
         return data
     count = struct.unpack_from("<i", b, payload_off)[0]
     o = payload_off + 4
     for _ in range(max(0, count)):
-        if o + 20 > len(b):
-            break
-        typ = struct.unpack_from("<i", b, o)[0]
-        if typ != 3:
+        if o + 64 > len(b):
             break
         b[o + 12 : o + 20] = b"\0" * 8
         o += 64
     return b.hex()
+
+
+def zero_nitz_text(data):
+    """Keep the parcel header and the string length, blank the text.
+
+    RIL_UNSOL_NITZ_TIME_RECEIVED carries the host's current UTC time, so two
+    runs a second apart differ in the text only.
+    """
+    b = bytearray.fromhex(data)
+    if len(b) > 12:
+        b[12:] = b"\0" * (len(b) - 12)
+    return b.hex()
+
+
+# Radio-state indications libril synthesises for a socket when it first sees
+# it: RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED (1000) and
+# RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED (1019).  libril keeps one
+# "last radio state" cache for every socket, so how many of them a socket gets
+# during the start-up handshake depends on the order its accept is serviced in
+# and differs between runs of the *same* library.  They are compared only from
+# the first case on, where the RIL itself decides them.
+LIBRIL_STARTUP_IDS = (1000, 1019)
 
 
 def parse(path):
@@ -55,10 +82,12 @@ def parse(path):
     uns = collections.Counter()
     case_ids = []
     pending = None
+    in_cases = False
     for raw in open(path, "rb").read().decode("utf-8", "ignore").splitlines():
         line = re.sub(r"^\s*[0-9.]+\s+", "", raw)
         m = re.match(r"CASE (\d+) ", line)
         if m:
+            in_cases = True
             case_ids.append(int(m.group(1)))
             continue
         m = re.match(r"AT\s+(\S+)\s+(.*)", line)
@@ -69,9 +98,9 @@ def parse(path):
         if m:
             pending = ("sol", int(m.group(1)), int(m.group(2)), int(m.group(3)))
             continue
-        m = re.match(r"UNSOL (\d+) len=(\d+)", line)
+        m = re.match(r"UNSOL socket=(\d+) id=(\d+) len=(\d+)", line)
         if m:
-            pending = ("unsol", int(m.group(1)), int(m.group(2)))
+            pending = ("unsol", (int(m.group(1)), int(m.group(2))), int(m.group(3)))
             continue
         m = re.match(r"RESP bytes ([0-9a-f]*)", line)
         if m and pending:
@@ -88,13 +117,13 @@ def parse(path):
                 sol.append((tok, pending[2], pending[3], data))
             else:
                 uid = pending[1]
-                if uid == 1036:
+                if uid[1] == 1036:
                     data = zero_cellinfo_timestamps(data, 8)
-                elif uid == 1008:
-                    b = bytearray.fromhex(data)
-                    if len(b) >= 8:
-                        b[-8:] = b"\0" * 8
-                        data = b.hex()
+                elif uid[1] == 1008:
+                    data = zero_nitz_text(data)
+                if not in_cases and uid[1] in LIBRIL_STARTUP_IDS:
+                    pending = None
+                    continue
                 uns[(uid, pending[2], data)] += 1
             pending = None
     return at, sol, uns
@@ -122,7 +151,9 @@ def main():
                 uns.items(), key=lambda kv: (kv[0][0], kv[0][2])
             ):
                 for _ in range(n):
-                    f.write("id=%d len=%d bytes=%s\n" % (uid, ln, data))
+                    f.write(
+                        "socket=%d id=%d len=%d bytes=%s\n" % (uid[0], uid[1], ln, data)
+                    )
 
     def diff(name, a, b):
         nonlocal bad

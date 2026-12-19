@@ -26,6 +26,21 @@ RULE * AT+ECSQ=1 :: OK
 RULE * AT+ENBR :: +ENBR: 1,20,1234,5678|+ENBR: 2,20,128|OK
 RULE * pttycmd1 AT+EPSB? :: +EPSB: 2|OK
 RULE * AT+ECSQ=0 :: OK
+# The second slot answers with the shapes the phone recording has for its
+# second SIM (no card in the slot, not camped): the operator query carries no
+# fields, so the RIL falls back to AT+EOPS?; the registration state is 0 with a
+# location echoed anyway; the signal strength is the nine-field +ECSQ form; the
+# cell query reports no cells; and the card query is a CME error 10.  All
+# values are synthetic, the field counts are the recorded ones
+# (NOTES-phone.md section 3).
+RULE ptty2cmd1 AT+ECSQ :: +ECSQ: 19,36,1,-406,-28,1,1,2,32767|OK
+RULE ptty2cmd1 AT+CREG? :: +CREG: 3,0,"0AAA","0000AAAA",2,0,0|OK
+RULE ptty2cmd1 AT+CGREG? :: +CGREG: 3,4,"0AAA","0000AAAA",2|OK
+RULE ptty2cmd1 AT+COPS? :: +COPS: 0|OK
+RULE ptty2cmd1 AT+EOPS? :: +EOPS: 0,2,"00101",0|OK
+RULE ptty2cmd2 AT+ECELL :: +ECELL: 0|OK
+RULE ptty2cmd3 AT+CPIN? :: +CME ERROR: 10
+RULE ptty2noti AT+CPIN? :: +CME ERROR: 10
 RULE * AT+ECSQ :: +ECSQ: 20,0,0,0|OK
 RULE * AT+CMEE=1 :: OK
 RULE * AT+CREG=2 :: OK

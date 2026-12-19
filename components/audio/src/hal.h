@@ -17,6 +17,7 @@
 #include <tinyalsa/asoundlib.h>
 
 #include "audio_pcm.h"
+#include "resample.h"
 
 #define LOG_TAG "audio"
 
@@ -163,9 +164,18 @@ struct hal_stream_out {
 
     audio_devices_t device;
     struct pcm_config cfg;
-    unsigned period_req;
+    /*
+     * The stream the framework asked for and the link the kernel runs do not
+     * always share a rate: the FM transmit link is 44.1 kHz only.  cfg holds
+     * the link (what the kernel gets), these two hold the client (what the
+     * framework asked for and what get_sample_rate() answers).
+     */
+    unsigned client_rate;
+    unsigned client_channels;
+    struct resample rs;
+    int16_t* rs_buf;
+    size_t rs_frames;
     unsigned period_frames;
-    unsigned buffer_frames;
     unsigned latency_ms;
     float volume_l;
     float volume_r;
@@ -186,6 +196,20 @@ struct hal_stream_in {
 
     audio_devices_t device;
     struct pcm_config cfg;
+    unsigned client_rate;
+    unsigned client_channels;
+    struct resample rs;
+    /* One period of the link as the kernel wrote it, the same period as 16-bit
+     * stereo at the link rate, and the client-format frames the next read
+     * still has to hand out. */
+    int32_t* period_buf;
+    size_t period_bytes;
+    int16_t* s16_buf;
+    size_t s16_frames;
+    int16_t* pend;
+    size_t pend_cap;
+    size_t pend_frames;
+    size_t pend_pos;
     audio_source_t source;
     bool running;
     bool pcm_borrowed;

@@ -421,6 +421,8 @@ struct pcm {
     struct pcm_config_rec cfg;
     int prepared;
     int running;
+    int took_sram;
+    const char* err;
     unsigned char last[16];
 };
 
@@ -448,37 +450,148 @@ int pcm_bytes_to_frames(struct pcm* p, unsigned int bytes) {
     return (int)(bytes / frame);
 }
 
+/*
+ * The PCM links of this kernel.  tests/gen_pcm_limits.py reads them out of the
+ * phone's kernel source at build time (the dai_link order in mt_soc_machine.c,
+ * each link's snd_pcm_hardware, the sample-rate list its open() adds and the
+ * directions its CPU and codec DAIs give), so the emulated kernel refuses what
+ * this kernel refuses; the header names the file and line of every number.
+ */
+#define LINK_OUT PCM_LINK_OUT
+#define LINK_IN PCM_LINK_IN
+
+struct pcm_link {
+    unsigned int dir;
+    const unsigned int* rates;
+    unsigned int nrates;
+    unsigned int buffer_bytes_max; /* 0: follows the playback/capture SRAM */
+    unsigned int period_bytes_max;
+    unsigned int periods_max;
+    unsigned int channels_min;
+    unsigned int channels_max;
+    unsigned int formats;
+};
+
+#include "pcm_limits.h"
+
+/* Playback streams that have taken the internal SRAM (SRAM_STATE_FREE in the
+ * driver), i.e. what makes the next one's buffer_bytes_max 36864. */
+static int g_sram_taken;
+
+static const struct pcm_link* link_of(unsigned int device) {
+    const struct pcm_link* l;
+    if (device >= PCM_LINK_COUNT) return NULL;
+    l = &pcm_links[device];
+    return l->dir ? l : NULL;
+}
+
+static unsigned int link_buffer_bytes(const struct pcm_link* l) {
+    return l->buffer_bytes_max ? l->buffer_bytes_max
+                               : (g_sram_taken ? PCM_DRAM_BYTES : PCM_SRAM_BYTES);
+}
+
+static int link_has_rate(const struct pcm_link* l, unsigned int rate) {
+    for (unsigned int i = 0; i < l->nrates; i++)
+        if (l->rates[i] == rate) return 1;
+    return 0;
+}
+
+/* Why the kernel would refuse these parameters, or NULL if it takes them:
+ * snd_pcm_hw_refine() intersects the request with the link's intervals and
+ * fails with -EINVAL as soon as one is empty (sound/core/pcm_native.c:306-309),
+ * with PERIOD_BYTES derived from PERIOD_SIZE (pcm_native.c:2099-2101) and
+ * bounded by period_bytes_max (pcm_native.c:2163-2165), BUFFER_BYTES bounded
+ * by buffer_bytes_max (pcm_native.c:2173-2175) and the rate taken from the
+ * link's constraint list (pcm_native.c:1976-1983). */
+static const char* link_reason(const struct pcm_link* l, unsigned int flags,
+                               const struct pcm_config_rec* cfg) {
+    unsigned int dir = (flags & PCM_IN) ? LINK_IN : LINK_OUT;
+    unsigned int frame_bytes, period_bytes, buffer_bytes;
+
+    if (!(l->dir & dir)) return "no such stream";
+    if (!cfg->rate || !cfg->channels || !cfg->period_size || !cfg->period_count)
+        return "cannot set hw params";
+    if (!link_has_rate(l, cfg->rate)) return "cannot set hw params";
+    if (cfg->channels < l->channels_min || cfg->channels > l->channels_max)
+        return "cannot set hw params";
+    if (!(l->formats & PCM_FMT_ADV) &&
+        (unsigned int)pcm_format_to_bits(cfg->format) > 16)
+        return "cannot set hw params";
+    if (cfg->period_count > l->periods_max) return "cannot set hw params";
+    frame_bytes = (unsigned int)pcm_format_to_bits(cfg->format) / 8 * cfg->channels;
+    if (!frame_bytes) return "cannot set hw params";
+    period_bytes = cfg->period_size * frame_bytes;
+    buffer_bytes = period_bytes * cfg->period_count;
+    if (period_bytes > l->period_bytes_max) return "cannot set hw params";
+    if (buffer_bytes > link_buffer_bytes(l)) return "cannot set hw params";
+    return NULL;
+}
+
+/* A failed open still returns a pcm object, as tinyalsa's bad_pcm does, so the
+ * caller's pcm_is_ready()/pcm_get_error()/pcm_close() see what the phone gives
+ * them (external/tinyalsa/pcm.c:884-950). */
+static struct pcm* pcm_failed(unsigned int card, unsigned int device, unsigned int flags,
+                              const struct pcm_config_rec* cfg, const char* err) {
+    struct pcm* p;
+    if (g_pcm_used >= (int)(sizeof(g_pcms) / sizeof(g_pcms[0]))) return NULL;
+    p = &g_pcms[g_pcm_used++];
+    memset(p, 0, sizeof(*p));
+    p->card = (int)card;
+    p->device = (int)device;
+    p->flags = flags;
+    if (cfg) p->cfg = *cfg;
+    p->err = err;
+    return p;
+}
+
 struct pcm* pcm_open(unsigned int card, unsigned int device, unsigned int flags,
                      const struct pcm_config_rec* config) {
     struct pcm* p;
+    const struct pcm_link* l = card == AUDIO_PCM_CARD ? link_of(device) : NULL;
+    const char* why;
     unsigned arg_period = 0;
     unsigned arg_count = 0;
     if (config) {
         arg_period = config->period_size;
         arg_count = config->period_count;
     }
-    if (g_pcm_used >= 8) {
+    if (!l) {
+        rec("PCM open card=%u device=%u -> ENODEV (this kernel has no such PCM)",
+            card, device);
+        return pcm_failed(card, device, flags, config, "cannot open device");
+    }
+    why = config ? link_reason(l, flags, config) : "cannot set hw params";
+    if (why) {
+        rec("PCM open card=%u device=%u dir=%s rate=%u ch=%u fmt=%u period=%u count=%u -> %s",
+            card, device, (flags & PCM_IN) ? "in" : "out", config ? config->rate : 0,
+            config ? config->channels : 0, config ? config->format : 0, arg_period, arg_count, why);
+        return pcm_failed(card, device, flags, config, why);
+    }
+    if (g_pcm_used >= (int)(sizeof(g_pcms) / sizeof(g_pcms[0]))) {
         rec("PCM open card=%u device=%u -> ENOSPC (all %d slots in use)", card, device, 8);
         return NULL;
     }
     p = &g_pcms[g_pcm_used++];
     memset(p, 0, sizeof(*p));
     p->open = 1;
-    p->card = card;
-    p->device = device;
+    p->card = (int)card;
+    p->device = (int)device;
     p->flags = flags;
-    if (config) p->cfg = *config;
-    /* Model of the kernel/tinyalsa period clamp: the stock HAL asks for
-     * 0x0FFFFFFF on playback and 0x1FFFFFFF on the impedance link and gets
-     * 1024 / 0x1FFFFFFF back (SPEC.md section 10).  The argument is logged as
-     * passed so both sides are compared on what they ask for. */
-    if (config && config->rate && (config->period_size == 0 || config->period_size > 4096))
-        ((struct pcm_config_rec*)config)->period_size = 1024;
+    p->took_sram = l->buffer_bytes_max == 0;
+    if (p->took_sram) g_sram_taken++;
+    p->cfg = *config;
+    /* The kernel refines the period size from the requested minimum up and
+     * writes the result back into the caller's config
+     * (external/tinyalsa/pcm.c:921,953-956); the request that produced it is
+     * what the two sides are compared on, so both numbers are in the trace. */
     rec("PCM open card=%u device=%u dir=%s rate=%u ch=%u fmt=%u period=%u count=%u start=%u "
         "stop=%u silence=%u",
         card, device, (flags & PCM_IN) ? "in" : "out", p->cfg.rate, p->cfg.channels, p->cfg.format,
         arg_period, arg_count, p->cfg.start_threshold, p->cfg.stop_threshold,
         p->cfg.silence_threshold);
+    if (p->cfg.period_size != arg_period)
+        rec("PCM period negotiated card=%u device=%u asked=%u got=%u", card, device, arg_period,
+            p->cfg.period_size);
     g_pcm_opens++;
     g_pcm_open_live++;
     return p;
@@ -487,17 +600,19 @@ struct pcm* pcm_open(unsigned int card, unsigned int device, unsigned int flags,
 void pcm_close(struct pcm* p) {
     if (!p) return;
     rec("PCM close card=%d device=%d", p->card, p->device);
-    if (p->open) g_pcm_open_live--;
+    if (p->open) {
+        g_pcm_open_live--;
+        if (p->took_sram && g_sram_taken) g_sram_taken--;
+    }
     p->open = 0;
 }
 
 int pcm_is_ready(struct pcm* p) {
-    return p != NULL;
+    return p != NULL && p->open;
 }
 
 const char* pcm_get_error(struct pcm* p) {
-    (void)p;
-    return "recorder";
+    return p && p->err ? p->err : "recorder";
 }
 
 int pcm_prepare(struct pcm* p) {
@@ -555,6 +670,7 @@ static int errno_by_name(const char* n) {
     if (!strncmp(n, "EIO", 3)) return EIO;
     if (!strncmp(n, "ENODEV", 6)) return ENODEV;
     if (!strncmp(n, "EAGAIN", 6)) return EAGAIN;
+    if (!strncmp(n, "ETXTBSY", 7)) return ETXTBSY;
     if (!strncmp(n, "ESTRPIPE", 8)) return -1;
     return EIO;
 }
@@ -636,57 +752,36 @@ int pcm_get_htimestamp(struct pcm* p, unsigned int* avail, struct timespec* tsta
 struct pcm_params {
     unsigned int rate_min, rate_max;
     unsigned int ch_min, ch_max;
+    unsigned int buffer_bytes_max;
+    unsigned int period_bytes_max;
+    unsigned int periods_max;
+    unsigned int formats;
 };
 
 static struct pcm_params g_params;
 
 /*
- * The per-link ranges from the kernel:
- *   - I2S0DL1 (8), HP_IMPEDANCE (20) and UL1 capture (1) use SOC_HIGH rates
- *     8000..192000 (mt_soc_pcm_common.h:185-189, mt_soc_pcm_dl1_i2s0Dl1.c:122-136,
- *     mt_soc_pcm_capture.c:81-96);
- *   - Voice_MD1 (2) and the BT voice links (10,12,19) restrict rates to
- *     {8000,16000,32000} (mt_soc_pcm_voice_md1.c:94-97,161);
- *   - FM links (14,21) restrict to {32000,44100,48000} (mt_soc_pcm_fmtx.c:142,
- *     AudDrv_Def.h).
- * Unknown devices have no PCM node and pcm_params_get() returns NULL, as
- * tinyalsa's open() of /dev/snd/pcmC?D? does (external/tinyalsa/pcm.c:601-630).
+ * What the link reports through SNDRV_PCM_IOCTL_HW_REFINE, which is what
+ * tinyalsa's pcm_params_get() hands back to the HAL
+ * (external/tinyalsa/pcm.c:597-630): the rate and channel intervals of the
+ * link's snd_pcm_hardware, and the same buffer/period limits pcm_open()
+ * enforces.  A device with no link has no PCM node at all and gets a NULL
+ * from pcm_params_get(), as tinyalsa's open() of /dev/snd/pcmC?D? does.
  */
-static void pcm_limits(unsigned int card, unsigned int device, unsigned int* rmin,
-                       unsigned int* rmax, unsigned int* cmin, unsigned int* cmax) {
-    *rmin = AUDIO_PCM_RATE_MIN;
-    *rmax = AUDIO_PCM_RATE_MAX;
-    *cmin = AUDIO_PCM_CHANNELS_MIN;
-    *cmax = AUDIO_PCM_CHANNELS_MAX;
-    switch (device) {
-        case AUDIO_PCM_VOICE_MD1:
-        case AUDIO_PCM_VOICE_MD1_BT:
-        case AUDIO_PCM_VOIP_BT_IN:
-        case AUDIO_PCM_VOICE_MD2_BT:
-            *rmin = AUDIO_PCM_VOICE_RATE_MIN;
-            *rmax = AUDIO_PCM_VOICE_RATE_MAX;
-            break;
-        case AUDIO_PCM_FM_MRGTX:
-        case AUDIO_PCM_FM_I2S:
-            *rmin = AUDIO_PCM_FM_RATE_MIN;
-            *rmax = AUDIO_PCM_FM_RATE_MAX;
-            break;
-        default:
-            break;
-    }
-    if (card != AUDIO_PCM_CARD || device > AUDIO_PCM_DEVICE_MAX) {
-        *rmin = 1;
-        *rmax = 0;
-        *cmin = 1;
-        *cmax = 0;
-    }
-}
-
 struct pcm_params* pcm_params_get(unsigned int card, unsigned int device, unsigned int flags) {
+    const struct pcm_link* l = card == AUDIO_PCM_CARD ? link_of(device) : NULL;
+    unsigned int dir = (flags & PCM_IN) ? LINK_IN : LINK_OUT;
+
     rec("PCM params_get card=%u device=%u dir=%s", card, device, (flags & PCM_IN) ? "in" : "out");
-    if (card != AUDIO_PCM_CARD || device > AUDIO_PCM_DEVICE_MAX) return NULL;
-    pcm_limits(card, device, &g_params.rate_min, &g_params.rate_max, &g_params.ch_min,
-               &g_params.ch_max);
+    if (!l || !(l->dir & dir)) return NULL;
+    g_params.rate_min = l->rates[0];
+    g_params.rate_max = l->rates[l->nrates - 1];
+    g_params.ch_min = AUDIO_PCM_CHANNELS_MIN;
+    g_params.ch_max = AUDIO_PCM_CHANNELS_MAX;
+    g_params.period_bytes_max = l->period_bytes_max;
+    g_params.periods_max = l->periods_max;
+    g_params.buffer_bytes_max = link_buffer_bytes(l);
+    g_params.formats = l->formats;
     return &g_params;
 }
 
@@ -695,22 +790,49 @@ void pcm_params_free(struct pcm_params* p) {
 }
 
 /* Parameter numbers are tinyalsa's (external/tinyalsa/include/tinyalsa/
- * asoundlib.h:124): CHANNELS is 5, RATE is 6. */
+ * asoundlib.h:124-139): CHANNELS is 5, RATE is 6, PERIOD_SIZE 8, PERIODS 10,
+ * BUFFER_BYTES 13. */
 #define REC_PARAM_CHANNELS 5
 #define REC_PARAM_RATE 6
+#define REC_PARAM_PERIOD_SIZE 8
+#define REC_PARAM_PERIODS 10
+#define REC_PARAM_BUFFER_BYTES 13
 
 unsigned int pcm_params_get_min(struct pcm_params* p, int param) {
     if (!p) return 0;
-    if (param == REC_PARAM_CHANNELS) return p->ch_min;
-    if (param == REC_PARAM_RATE) return p->rate_min;
-    return 0;
+    switch (param) {
+        case REC_PARAM_CHANNELS: return p->ch_min;
+        case REC_PARAM_RATE: return p->rate_min;
+        case REC_PARAM_PERIODS: return 1;
+        default: return 0;
+    }
 }
 
 unsigned int pcm_params_get_max(struct pcm_params* p, int param) {
     if (!p) return 0;
-    if (param == REC_PARAM_CHANNELS) return p->ch_max;
-    if (param == REC_PARAM_RATE) return p->rate_max;
-    return 0xffffffffu;
+    switch (param) {
+        case REC_PARAM_CHANNELS: return p->ch_max;
+        case REC_PARAM_RATE: return p->rate_max;
+        case REC_PARAM_PERIODS: return p->periods_max;
+        case REC_PARAM_BUFFER_BYTES: return p->buffer_bytes_max;
+        default: return 0xffffffffu;
+    }
+}
+
+/*
+ * Whether the link takes a frame format.  The kernel's hw->formats mask is
+ * SND_SOC_STD_MT_FMTS (16-bit) or SND_SOC_ADV_MT_FMTS (16/24/32-bit,
+ * mt_soc_pcm_common.h:155-171), which is what pcm_open() enforces below;
+ * this answer has to agree with that one, and check_world() compares both.
+ */
+int pcm_params_format_test(struct pcm_params* p, int format) {
+    /* tinyalsa's enum pcm_format: S16_LE 0, S32_LE 1, S8 2, S24_LE 3. */
+    if (!p) return 0;
+    switch (format) {
+        case 0: return 1;
+        case 2: return 0;
+        default: return (p->formats & PCM_FMT_ADV) ? 1 : 0;
+    }
 }
 
 /* ---------------------------------------- device nodes and /proc, /sys */

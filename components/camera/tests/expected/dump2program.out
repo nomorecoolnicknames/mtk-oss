@@ -1,0 +1,15 @@
+# A pass-1 register program for src/program.c, made by tools/dump2program.py from
+# dump-frame1.txt dump-frame2.txt
+# 8 registers, from dump-frame1.txt.
+# 2 dumps were given and only the first was used; --stable keeps what all
+# of them agree on.
+# The registers the driver owns are refused when the program is applied, so nothing
+# has to be filtered out of this file first.
+0x4000 0x00000000
+0x4004 0x00000003
+0x4410 0x00000005
+0x4414 0x00000001
+0x4418 0x00000004
+0x7300 0x20000000
+0x8000 0x00000080
+0x8100 0x00000000

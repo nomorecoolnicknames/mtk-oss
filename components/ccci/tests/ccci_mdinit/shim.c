@@ -363,6 +363,7 @@ struct kccci_state {
     unsigned int sim_type;   /* md->sim_type, 0xEEEEEEEE until MD sends */
     unsigned int md_version; /* md->img_info[IMG_MD].img_info.version */
     unsigned int md_type;    /* md->config.load_type (ccci_core.c:223) */
+    unsigned int sbp_code_default; /* md->sbp_code_default, port_char.c:841 */
     int reset_ret;           /* md->ops->reset() result */
     int stop_ret;            /* md->ops->stop() result */
     int start_ret;           /* md->ops->start() result */
@@ -1019,6 +1020,17 @@ static int kccci_ioctl(int req, void* arg) {
                 o[2] = kccci.slot2_mode;
             }
             return 0;
+        case 0x40044329: /* CCCI_IOC_GET_MD_SBP_CFG, _IOW('C',41,u32) */
+            /*
+             * port_char.c:840-872. The value comes from
+             * CONFIG_MTK_MD_SBP_CUSTOM_VALUE through kstrtouint(); this kernel
+             * does not set that option, so the source is "" and the parse
+             * fails, which leaves md->sbp_code_default at 0 - the value the
+             * phone's own stock run logged ("get config sbp code:0!").
+             * put_user() of it is what the request returns.
+             */
+            if (arg) *(unsigned int*)arg = kccci.sbp_code_default;
+            return 0;
         case 0x4004432b: /* CCCI_IOC_SEND_SIGNAL_TO_USER, _IOW('C',43,u32) */
             /* port_char.c:891: kill_proc_info(SIGUSR2, ..., pid) */
             return 0;
@@ -1052,8 +1064,12 @@ static int kccci_ioctl(int req, void* arg) {
              * port_char.c:913 default: ret = -ENOTTY. This includes
              * CCCI_IOC_DO_MD_RST (_IO('C',6), 0x4306) and the mdlog
              * boot-data request the stock blob issues (0x4040432f); neither
-             * has a case in this kernel.
+             * has a case in this kernel. The rejection is journalled so a
+             * case can assert that nothing else falls through here: a
+             * replacement that leans on a request this kernel does not have
+             * would look healthy in a world that answered it.
              */
+            jline("kern ioctl not implemented req=0x%08x", (unsigned)req);
             errno = ENOTTY;
             return -1;
     }

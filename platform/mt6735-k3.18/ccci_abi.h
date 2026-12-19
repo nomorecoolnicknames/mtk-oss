@@ -23,6 +23,11 @@
 #define CCCI_IOC_RELOAD_MD_TYPE _IO(CCCI_IOC_MAGIC, 25)                     /* :354 */
 #define CCCI_IOC_SET_MD_IMG_EXIST _IOW(CCCI_IOC_MAGIC, 29, unsigned int)    /* :358 */
 #define CCCI_IOC_GET_MD_TYPE _IOR(CCCI_IOC_MAGIC, 31, unsigned int)         /* :360 */
+/* The kernel copies IMG_POSTFIX_LEN bytes, not sizeof(unsigned int):
+ * port_char.c:771-777 copy_to_user(arg, md->post_fix, IMG_POSTFIX_LEN),
+ * and mt_ccci_common.h:780 defines that as 16. */
+#define CCCI_IOC_GET_EXT_MD_POST_FIX _IOR(CCCI_IOC_MAGIC, 34, unsigned int) /* :363 */
+#define CCCI_IMG_POSTFIX_LEN 16                                            /* :780 */
 #define CCCI_IOC_UPDATE_SIM_SLOT_CFG _IOW(CCCI_IOC_MAGIC, 38, unsigned int) /* :367 */
 #define CCCI_IOC_GET_CFG_SETTING _IOW(CCCI_IOC_MAGIC, 39, unsigned int)     /* :368 */
 #define CCCI_IOC_SET_MD_SBP_CFG _IOW(CCCI_IOC_MAGIC, 40, unsigned int)      /* :370 */

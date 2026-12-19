@@ -3,7 +3,9 @@
 # Check the symbol contract the rest of the tree expects from mtk-ril.so:
 #   RIL_InitSocket is exported (rild dlsyms it),
 #   RIL_SAP_Init is not exported (SAP stays off),
-#   getIaCache is exported (libril imports it).
+#   getIaCache is exported (libril imports it),
+#   onSmsReady and bootupGetIccid are exported (librilmtk dlsyms them during
+#   start-up; the stock library keeps its SMS and card commands there).
 #   tests/check-exports.sh <lib> <workdir>
 set -e
 : "${MTKOSS_SYSROOT:?source tools/emu/env.sh first}"
@@ -30,9 +32,9 @@ readelf -sW --dyn-syms "$RIL" | awk '$7=="UND"{print $8}' | sort -u > "$OUT/und.
 for s in $(comm -12 "$OUT/exp.txt" "$OUT/und.txt"); do
     echo "ok    $s exported and imported by libril"
 done
-for s in getIaCache; do
+for s in getIaCache onSmsReady bootupGetIccid; do
     if [ -z "$(sym "$LIB" "$s")" ]; then
-        echo "FAIL  $s missing: libril.so will not load"; fail=1
+        echo "FAIL  $s missing: the daemon side looks it up and calls it"; fail=1
     fi
 done
 echo

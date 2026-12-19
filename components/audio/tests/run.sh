@@ -32,6 +32,22 @@ ABSENT_NODES=$(world_val absent_nodes)
 
 say() { printf '%s\n' "$*"; }
 
+# The guests are 32-bit Android programs.  32-bit bionic stores a thread id in
+# the 16-bit owner field of pthread_mutex_t and aborts on the first mutex lock
+# when the tid does not fit, so on a host whose PID counter is above 65535
+# every run -- stock module and replacement alike -- dies before opening a PCM.
+# Nothing measured there would mean anything, so say so instead.
+check_host_pid() {
+    local last
+    last=$(cat /proc/sys/kernel/ns_last_pid 2>/dev/null) || return 0
+    [ -n "$last" ] || return 0
+    [ "$last" -le 65535 ] && return 0
+    say "host pid counter is at $last, above the 65535 that 32-bit bionic accepts"
+    say "every guest would abort at its first mutex lock instead of running the scenario"
+    say "run this suite on a host booted recently enough that its PID counter is below 65535"
+    return 1
+}
+
 scenarios_all="device play_speaker play_headset capture mode params volume play_fm play_bt call
 master_sweep master_speaker master_headset master_earpiece
 voice_earpiece voice_speaker voice_headset mic_gain
@@ -137,7 +153,10 @@ run_one() {
 #   - the fake /proc/asound/pcm keeps the kernel's link-numbered PCM devices
 #     (mt_soc_machine.c:848-1102, soc-pcm.c:2507);
 #   - the mixer table has the controls the kernel registers for this defconfig
-#     and none compiled out (CONFIG_MTK_SPEAKER off leaves out Audio_Speaker_*).
+#     and none compiled out (CONFIG_MTK_SPEAKER off leaves out Audio_Speaker_*);
+#   - the PCM limits the emulated kernel enforces are the link's own ones
+#     (tests/gen_pcm_limits.py reads them out of the kernel, and
+#     check_pcm_world() below re-checks the numbers the phone's log shows).
 check_world() {
     local sc=$1 rc=0 side f
     f=$OUT/fakefs/sys/kernel/ccci/version
@@ -163,6 +182,63 @@ check_world() {
     for ctl in Speech_MD_USAGE 'Audio_I2S0dl1_hd_Switch' 'Audio IRQ1 CNT' 'Audio_Amp_R_Switch'; do
         grep -q "\"$ctl\"" "$f" || { say "  WORLD  mixer_table.h lacks $ctl"; rc=1; }
     done
+    return $rc
+}
+
+# The emulated kernel refuses a parameter set the way sound/core/pcm_native.c
+# does (PERIOD_BYTES from PERIOD_SIZE at :2099-2101, bounded by
+# period_bytes_max at :2163-2165, BUFFER_BYTES by buffer_bytes_max at
+# :2173-2175, empty interval means -EINVAL at :306-309).  Its limits come from
+# the kernel through tests/gen_pcm_limits.py; this re-reads the source so that a
+# generator mistake or a kernel change is reported instead of silently moving
+# the world:
+#   - device 8 (I2S0DL1) is playback only, period_bytes_max 49152 (= 48 KiB,
+#     SOC_NORMAL_USE_BUFFERSIZE_MAX) and periods_max 4
+#     (mt_soc_pcm_dl1_i2s0Dl1.c:134,136);
+#   - its buffer is the internal SRAM (32768) until a stream takes it, then
+#     36864 (mt_soc_pcm_dl1_i2s0Dl1.c:303-313, mt_soc_afe_control.c:279-290,
+#     AudDrv_Afe.h:387);
+#   - device 1 (UL1 capture) takes only the nine "normal" rates, so no capture
+#     above 48000 (mt_soc_pcm_capture.c:351-355, mt_soc_pcm_common.h:201-204);
+#   - device 2 (Voice_MD1) takes only 8000/16000/32000
+#     (mt_soc_pcm_voice_md1.c:94-97).
+check_pcm_world() {
+    local f=$OUT/gen/pcm_limits.h rc=0 kaudio
+    [ -f "$f" ] || {
+        say "  WORLD  $f is missing: the emulated PCM limits were not generated"
+        return 1
+    }
+    grep -q '#define PCM_SRAM_BYTES 32768' "$f" ||
+        { say "  WORLD  $f: the SRAM clamp of GetPLaybackSramFullSize is not 32768"; rc=1; }
+    grep -q '#define PCM_DRAM_BYTES 36864' "$f" ||
+        { say "  WORLD  $f: the DRAM playback size is not 36864"; rc=1; }
+    grep -q '\[8\] = {1, .*, 0, 49152, 4, 1, 2, PCM_FMT_ADV}' "$f" || {
+        say "  WORLD  $f: device 8 is not playback-only with a 48 KiB period limit"
+        rc=1
+    }
+    grep -q '\[1\] = {2, pcm_rates_[0-9]*, 9, 0, 36864, 36864' "$f" ||
+        { say "  WORLD  $f: device 1 is not capture-only with the nine normal rates"; rc=1; }
+    grep -q '\[2\] = {3, pcm_rates_[0-9]*, 3,' "$f" ||
+        { say "  WORLD  $f: device 2 does not take exactly three rates"; rc=1; }
+    f=$OUT/fakefs/proc/asound/pcm
+    grep -q '^00-08: I2S0DL1_PLayback .*playback 1$' "$f" ||
+        { say "  WORLD  $f: 00-08 is not playback only"; rc=1; }
+    grep -q '^00-01: MultiMedia1_Capture .*capture 1$' "$f" ||
+        { say "  WORLD  $f: 00-01 is not capture only"; rc=1; }
+    if [ -n "${MTKOSS_KERNEL_SRC:-}" ]; then
+        kaudio=$MTKOSS_KERNEL_SRC/sound/soc/mediatek/mt_soc_audio_v3
+        if [ -d "$kaudio" ]; then
+            grep -q '\.period_bytes_max = SOC_NORMAL_USE_BUFFERSIZE_MAX' \
+                "$kaudio/mt_soc_pcm_dl1_i2s0Dl1.c" || {
+                say "  WORLD  the kernel no longer gives I2S0DL1 a 48 KiB period limit"
+                rc=1
+            }
+            grep -q '^#define AFE_INTERNAL_SRAM_SIZE  (0x8000)' "$kaudio/AudDrv_Afe.h" ||
+                { say "  WORLD  the kernel's AFE_INTERNAL_SRAM_SIZE is not 0x8000"; rc=1; }
+            grep -q 'soc_normal_supported_sample_rates\[9\]' "$kaudio/mt_soc_pcm_common.h" ||
+                { say "  WORLD  the kernel's normal rate list is not nine rates"; rc=1; }
+        fi
+    fi
     return $rc
 }
 
@@ -193,11 +269,13 @@ must_kinds="steps ctl pcm ccciq dev cccinode"
 known_diff() {
     case "$1:$2" in
     capture:steps)
-        echo "4|the blob resamples its capture to the client's rate and leaves the second buffer's low byte at 0xfe (0xda on BT_SCO); the replacement hands the client what the device produced" ;;
-    capture:pcm)
-        echo "8|the blob shares one 48 kHz stereo capture PCM between clients and resamples itself (7680-byte reads); the replacement opens the device at the client's rate and reads the client's buffer size" ;;
-    capture_playback:steps | capture_playback:ctl | capture_playback:pcm)
-        echo "17|capture and playback at once: the blob defers the second stream's PCM to its first write and resamples the capture, the replacement opens both PCMs at open" ;;
+        echo "4|the PCM side is identical (one 48 kHz stereo link, 960-frame periods, four periods, 7680-byte reads); only the samples the client reads differ: the blob's libblisrc leaves 0xfe at the start of the second buffer (0xda on the BT uplink) where the linear converter here leaves 0x00 - SPEC.md section 4.3" ;;
+    capture_playback:steps)
+        echo "4|two streams at once: the blob defers its first look-after-write to the end of the capture setup and converts the capture with libblisrc, the replacement writes as soon as AudioFlinger does and converts linearly (first byte of a read) - SPEC.md section 4.3" ;;
+    capture_playback:ctl)
+        echo "4|two streams at once: the same control writes in the same order, but the blob applies the capture controls before its first look-after-write and the replacement before it writes at all" ;;
+    capture_playback:pcm)
+        echo "4|two streams at once: same links, same parameters, same byte counts; the first write lands before the capture open on our side (the blob defers it) and the output PCM is stopped and closed on close without a prior standby (SPEC.md difference 3)" ;;
     mic_gain:ctl)
         echo "51|the scenario walks capture sources: the blob re-applies only the controls that changed, the replacement re-applies the whole capture sequence. Same values, more writes" ;;
     mic_gain:ccciq | call_ccci:ccciq | voice_earpiece:ccciq | voice_speaker:ccciq | voice_headset:ccciq)
@@ -222,14 +300,20 @@ known_diff() {
         echo "999|the blob rejects the A11 patch (audio_port_config layout) and leaves the speaker path; the replacement routes to headset and back (SPEC.md section 7)" ;;
     play_fm:ctl | play_fm:dev)
         echo "14|FM chip control is not implemented: the blob opens /dev/fm and drives it, the replacement routes the FM PCM only" ;;
-    play_bt:ctl | play_bt:steps)
-        echo "12|BT SCO audio is not implemented: the blob opens the SCO path and sends the BT volume messages, the replacement does neither" ;;
+    play_bt:ctl)
+        echo "4|BT SCO audio is not implemented: the blob writes the four FM/BT PGA controls for the SCO path, the replacement does not" ;;
+    play_bt:steps)
+        echo "4|BT SCO playback is refused by both sides (-EINVAL) and the BT DAI capture link opens on both with the same rate, channels and format; the blob reports a stereo channel mask in the config it refuses the output with, the replacement leaves the client's, and its second read starts with the blob's own resampler output (0xda) against the linear one here" ;;
     standby_write:ctl)
         echo "4|close without a prior standby: the stock HAL leaves the device path on until standby, the replacement tears it down on close (SPEC.md, deliberate differences: close without standby, and SPEC.md section 5)" ;;
     standby_write:pcm)
         echo "2|close without a prior standby: the stock HAL leaves the PCM open until standby, the replacement closes it on close (SPEC.md, deliberate differences: close without standby, and SPEC.md section 5)" ;;
-    two_streams:ctl | two_streams:pcm)
-        echo "18|two streams: the blob defers the second stream's PCM to its first write, the replacement opens it at open - SPEC.md section 4" ;;
+    play_fm:pcm)
+        echo "7|the FM links are opened with the stock parameters (44100 Hz, 32-bit frames, 2048-frame periods, two periods on FM_MRGTX; 48000 Hz, 16-bit frames, 2048-frame periods, eight periods on FM_I2S_Capture). The remaining lines are the resampler's frame rounding (for the first 480 frames the client writes libblisrc produces 442 and resample.c 441, so one write length differs by one frame), the one parameter query the replacement makes for the capture link before opening it, and the documented close-without-standby departure: the blob leaves both FM PCMs open until standby - NOTES-playback.md section 10" ;;
+    two_streams:ctl)
+        echo "18|two streams: the blob defers the second stream's path and PCM to its first write, the replacement opens them at open - SPEC.md section 4" ;;
+    two_streams:pcm)
+        echo "4|two streams: the blob defers the second stream's PCM to its first write, the replacement opens it at open - SPEC.md section 4" ;;
     *) echo "" ;;
     esac
 }
@@ -262,6 +346,16 @@ emit() {
         python3 "$here/ccci_queue.py" "$b/$side.$sc.raw.log" "$b/$side.$sc.ccci"
     elif [ "$kind" = pcm ]; then
         case "$sc" in
+        play_fm)
+            # The blob's FM capture provider reads from its own thread, so the
+            # number of identical back-to-back reads varies between runs (two
+            # blob runs differed by four of ~300); collapse them, and keep the
+            # write payload out of the comparison: the stock HAL resamples the
+            # FM stream with libblisrc and this replacement with resample.c, so
+            # the samples (hash) differ while the frame counts stay within the
+            # converter's rounding (NOTES-playback.md section 10).
+            uniq "$b/$side.$sc.$kind" |
+                sed -E 's/^(PCM write card=0 device=14 bytes=[0-9]+) first=[0-9a-f]+ hash=[0-9a-f]+$/\1/' ;;
         capture | capture_playback | faults)
             # The blob's capture provider reads PCM from its own thread, so the
             # number of identical back-to-back reads varies between runs and
@@ -498,12 +592,17 @@ calibration_factor() {
 
 check_ack_modes() {
     local mode rc steps raw msgs written ok ms n factor timeout_s limit_ms
-    for mode in normal late none reset; do
+    for mode in normal late none reset exception; do
         local -a acken=()
         case $mode in
         late) acken=(HALREC_ACK=late:250) ;;
         none) acken=(HALREC_ACK=none) ;;
         reset) acken=(HALREC_CCCI_ERR=6:EIO) ;;
+        # The phone's second capture had the port answer ETXTBSY ("Text file
+        # busy"), which is what this kernel returns while the modem is in
+        # EXCEPTION (port_char.c:405-411): the port is unusable, not busy for a
+        # moment, so the HAL must stop writing rather than retry every message.
+        exception) acken=(HALREC_CCCI_ERR=6:ETXTBSY) ;;
         esac
         say "== ack mode: $mode"
         factor=$(calibration_factor)
@@ -542,10 +641,16 @@ check_ack_modes() {
         if [ "$msgs" -lt 8 ]; then
             say "  FAIL   only $msgs speech messages decided"; ok=0
         fi
-        written=$(grep -c '^DEVW /dev/ccci_aud' "$raw")
-        if [ "$mode" = reset ]; then
+        written=$(grep -c '^DEVW /dev/ccci_aud fd=[0-9]* len=[0-9]* hash=' "$raw")
+        attempts=$(grep -c '^DEVW /dev/ccci_aud' "$raw")
+        if [ "$mode" = reset ] || [ "$mode" = exception ]; then
             if [ "$written" -lt 5 ]; then
-                say "  FAIL   only $written speech packets written before the reset"; ok=0
+                say "  FAIL   only $written speech packets written before the port failed"; ok=0
+            fi
+            # One attempt may fail; after that the port is known dead and the
+            # remaining messages must not be written into it.
+            if [ "$attempts" -gt $((written + 1)) ]; then
+                say "  FAIL   $((attempts - written)) writes attempted into a dead port"; ok=0
             fi
         elif [ "$written" != "$msgs" ]; then
             say "  FAIL   $written of $msgs decided speech packets reached the port"; ok=0
@@ -574,6 +679,8 @@ case "${1:-}" in
 -l | --list) say "$scenarios_all"; exit 0 ;;
 esac
 
+check_host_pid || exit 2
+
 rm -f "$b"/diff.*.txt "$b"/stable.*.txt
 build || exit 1
 
@@ -581,6 +688,7 @@ scenarios=("$@")
 [ ${#scenarios[@]} -eq 0 ] && scenarios=($scenarios_all)
 
 fail=0
+if ! check_pcm_world; then fail=1; fi
 for sc in "${scenarios[@]}"; do
     say "== $sc"
     run_one blob "$STOCK" "$sc"

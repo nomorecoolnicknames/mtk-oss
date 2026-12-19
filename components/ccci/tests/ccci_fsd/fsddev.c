@@ -24,10 +24,15 @@
  *
  *   properties     served from the environment, looked up by name, so
  *                  mtk.md1.status=ready releases the daemon's boot gate.
+ *                  CCCI_FS_STATUS_FILE points at a file whose first line is the
+ *                  value of mtk.md<N>.status; a case uses it to move that
+ *                  property the way ccci_mdinit does (init -> init_done ->
+ *                  bootup -> ready) while the daemon is already running.  The
+ *                  environment value is the fallback when the file is absent.
  *
  *   CCCI_FS_JOURNAL   append a line per interesting call: OPEN, STAT, ACCESS,
- *                  MKDIR, RMDIR, UNLINK, RENAME, OPENDIR, READ, WRITE, IOCTL,
- *                  GETPROP, SETPROP, FAULT.
+ *                  MKDIR, RMDIR, UNLINK, RENAME, OPENDIR, READ, WRITE, FSYNC,
+ *                  IOCTL, GETPROP, SETPROP, FAULT.
  *
  *   CCCI_FS_FAKE_IOCTL  answer ioctl 0x4b01 with this value instead of ENOTTY, and
  *                  accept 0x80044b02 as a no-op.  That emulates the MediaTek
@@ -64,6 +69,7 @@ static int fake_fd = -1;
 static int journal_fd = -1;
 static unsigned char pending[70000];
 static size_t pending_len;
+static size_t partial_left;   /* bytes of a partly read frame still queued */
 static int fault_installed;
 
 static void open_journal(void) {
@@ -189,11 +195,28 @@ static int queue_fill(int fd) {
     return 1;
 }
 
+/*
+ * One frame per read, as dev_char_read() does (port_char.c:159-240): the
+ * request at the head of the receive list is handed over whole, and the next
+ * read returns the next one.  A reader whose buffer is shorter than the frame
+ * gets count bytes now and the rest on the next read, without a header in
+ * front of them (port_char.c:203-226, req->state = PARTIAL_READ).
+ */
 static ssize_t dev_read(int fd, void* buf, size_t n) {
     uint32_t flen;
     size_t want;
     int ret;
 
+    if (partial_left) {
+        /* the tail of a frame the reader did not have room for */
+        want = n < partial_left ? n : partial_left;
+        memcpy(buf, pending, want);
+        memmove(pending, pending + want, pending_len - want);
+        pending_len -= want;
+        partial_left -= want;
+        jrnl("PARTIAL %zu left=%zu\n", want, partial_left);
+        return (ssize_t)want;
+    }
     while (pending_len < 4) {
         ret = queue_fill(fd);
         if (ret <= 0) return ret;
@@ -207,12 +230,11 @@ static ssize_t dev_read(int fd, void* buf, size_t n) {
     }
     jrnl("FRAME len=%u want=%zu queued=%zu\n", flen, want, pending_len);
     if (want) memcpy(buf, pending + 4, want);
-    memmove(pending + 4, pending + 4 + want, pending_len - 4 - want);
-    pending_len -= want;
-    if (pending_len == 4) {
-        memmove(pending, pending + 4, pending_len - 4);
-        pending_len = 0;
-    }
+    /* drop this frame's length prefix and the bytes handed over; whatever
+     * follows in the stream is the next frame, prefix and all */
+    memmove(pending, pending + 4 + want, pending_len - 4 - want);
+    pending_len -= 4 + want;
+    if (want < flen) partial_left = flen - want;
     return (ssize_t)want;
 }
 
@@ -384,10 +406,12 @@ ssize_t write(int fd, const void* buf, size_t n) {
     if (!is_dev(fd)) return real(fd, buf, n);
 
     /*
-     * port_char.c:400 rejects a frame larger than CCCI_MTU + the 12-byte
-     * header (+4 for the FS port) with ENOMEM: max 3472 + 16.
+     * port_char.c:413-420 computes header_len as sizeof(struct ccci_header)
+     * plus four bytes on the FS port and rejects a longer frame with ENOMEM:
+     * CCCI_MTU + 20 = 3492 bytes.  ccci_bm.h:9-15 says the same from the other
+     * side ("both ccci_header and op_id as header").
      */
-    if (n > 3472 + 16) {
+    if (n > 3472 + 20) {
         errno = ENOMEM;
         jrnl("WRITE-TOO-BIG %zu\n", n);
         return -1;
@@ -429,11 +453,52 @@ int ioctl(int fd, int request, ...) {
             jrnl("IOCTL %s 0x80044b02 (SEND) -> 0\n", FS_DEV);
             return 0;
         }
+        /*
+         * CCCI_IOC_GET_EXT_MD_POST_FIX, _IOR('C', 34, unsigned int) --
+         * mt_ccci_common.h:363.  The kernel ignores the declared size and
+         * copies IMG_POSTFIX_LEN = 16 bytes of md->post_fix into the caller's
+         * buffer (port_char.c:771-777, mt_ccci_common.h:780).  CCCI_FS_POSTFIX
+         * is that string; without it the request is ENOTTY, which is what an
+         * emulated kernel without the node would answer.
+         */
+        if ((unsigned)request == 0x80044322u) {
+            const char* post = getenv("CCCI_FS_POSTFIX");
+
+            if (!post) {
+                jrnl("IOCTL %s 0x80044322 (GET_EXT_MD_POST_FIX) -> ENOTTY\n", FS_DEV);
+                errno = ENOTTY;
+                return -1;
+            }
+            memset(arg, 0, 16);
+            strncpy(arg, post, 15);
+            jrnl("IOCTL %s 0x80044322 (GET_EXT_MD_POST_FIX) -> 0, postfix %s\n", FS_DEV, post);
+            return 0;
+        }
         jrnl("IOCTL %s 0x%x -> ENOTTY\n", FS_DEV, (unsigned)request);
         errno = ENOTTY;
         return -1;
     }
     return real(fd, request, arg);
+}
+
+/*
+ * The daemon flushes the file it wrote before closing it.  Journal it so a case
+ * can compare when a daemon flushes: the stock daemon's 31 closes (phone trace)
+ * carry 29 fsyncs, and the two without are the NVRAM directory and the DSP
+ * image, both opened read-only.
+ */
+int fsync(int fd) {
+    int (*real)(int) = dlsym(RTLD_NEXT, "fsync");
+
+    if (!is_dev(fd)) jrnl("FSYNC %d\n", fd);
+    return real(fd);
+}
+
+int fdatasync(int fd) {
+    int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync");
+
+    if (!is_dev(fd)) jrnl("FDATASYNC %d\n", fd);
+    return real(fd);
 }
 
 int close(int fd) {
@@ -448,11 +513,31 @@ int close(int fd) {
 
 /* ---- properties ---- */
 
+/* Read the first line of the status file, if one is configured. */
+static const char* status_file_value(const char* name) {
+    static char buf[96];
+    const char* path = getenv("CCCI_FS_STATUS_FILE");
+    FILE* f;
+    size_t n;
+
+    if (!path || !path[0] || !name) return NULL;
+    if (strncmp(name, "mtk.md", 6) != 0) return NULL;
+    if (strlen(name) < 7 || strcmp(name + strlen(name) - 7, ".status") != 0) return NULL;
+    f = fopen(path, "r");
+    if (!f) return NULL;
+    if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
+    fclose(f);
+    n = strlen(buf);
+    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    return buf[0] ? buf : NULL;
+}
+
 static const char* prop_value(const char* name) {
     const char* v;
 
     if (!name) return "";
-    v = getenv(name);
+    v = status_file_value(name);
+    if (!v) v = getenv(name);
     if (!v) v = "";
     jrnl("GETPROP %s = '%s'\n", name, v);
     return v;

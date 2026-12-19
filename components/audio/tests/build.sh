@@ -46,7 +46,10 @@ python3 "$REPO/tools/audio-extract.py" \
     || fail "audio-extract.py"
 python3 "$HERE/gen_mixer_table.py" "$KAUDIO" "$DEFCONFIG" > "$OUT/gen/mixer_table.h" \
     || fail "gen_mixer_table.py"
-python3 "$HERE/gen_fakefs.py" "$KAUDIO" "$FIXTURES/test_world.conf" "$OUT/fakefs" > /dev/null \
+python3 "$HERE/gen_pcm_limits.py" "$KAUDIO" "$OUT/gen" > /dev/null \
+    || fail "gen_pcm_limits.py"
+python3 "$HERE/gen_fakefs.py" "$KAUDIO" "$FIXTURES/test_world.conf" "$OUT/fakefs" \
+    "$OUT/gen/pcm_links.txt" > /dev/null \
     || fail "gen_fakefs.py"
 
 SHIM_INC=(-I"$OUT/gen" -I"$HDR/include" -I"$PLAT" -I"$FIXTURES" -I"$HERE")

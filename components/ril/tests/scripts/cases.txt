@@ -114,6 +114,71 @@
 41  DEACTIVATE_DATA_CALL        int1
 43  SET_FACILITY_LOCK           none
 55  QUERY_CLIP                  none
+# ---- the second SIM slot: the same framework requests on socket 2 --------
+# The stock library serves each RIL socket with its own channel set and its
+# own state (SPEC.md section 10); everything below runs on the "rild2" socket.
+23  RADIO_POWER                 int1 s2
+1   GET_SIM_STATUS              none s2
+11  GET_IMSI                    none s2
+19  SIGNAL_STRENGTH             none s2
+20  VOICE_REGISTRATION_STATE    none s2
+21  DATA_REGISTRATION_STATE     none s2
+22  OPERATOR                    none s2
+45  QUERY_NETWORK_SELECTION_MODE none s2
+74  GET_PREFERRED_NETWORK_TYPE  none s2
+108 VOICE_RADIO_TECH            none s2
+109 GET_CELL_INFO_LIST          none s2
+75  GET_NEIGHBORING_CELL_IDS    none s2
+130 GET_RADIO_CAPABILITY        none s2
+9   GET_CURRENT_CALLS           none s2
+28  SIM_IO                      simio_imsi s2
+28  SIM_IO                      simio_iccid s2
+100 GET_SMSC_ADDRESS            none s2
+63  WRITE_SMS_TO_SIM            sms_write s2
+64  DELETE_SMS_ON_SIM           int1 s2
+25  SEND_SMS                    sms_pdu s2
+37  SMS_ACKNOWLEDGE             sms_ack s2
+29  SEND_USSD                   str_ussd s2
+30  CANCEL_USSD                 none s2
+35  QUERY_CALL_WAITING          int1 s2
+36  SET_CALL_WAITING            int1 s2
+33  QUERY_CALL_FORWARD_STATUS   callfwd_query s2
+34  SET_CALL_FORWARD            callfwd_set s2
+10  DIAL                        dial s2
+40  ANSWER                      none s2
+12  HANGUP                      int1 s2
+55  QUERY_CLIP                  none s2
+42  QUERY_FACILITY_LOCK         facility_query s2
+91  GSM_SMS_BROADCAST_ACTIVATION int1 s2
+102 REPORT_SMS_MEMORY_STATUS    int1 s2
+27  SETUP_DATA_CALL             setup_data_call s2
+57  DATA_CALL_LIST              none s2
+41  DEACTIVATE_DATA_CALL        int1 s2
+123 ALLOW_DATA                  int1 s2
+76  SET_LOCATION_UPDATES        int1 s2
+110 SET_UNSOL_CELL_INFO_LIST_RATE int1 s2
+61  SCREEN_STATE                int1 s2
+53  SET_MUTE                    int1 s2
+54  GET_MUTE                    none s2
+73  SET_PREFERRED_NETWORK_TYPE  int1 s2
+65  SET_BAND_MODE               int1 s2
+66  QUERY_AVAILABLE_BAND_MODE   none s2
+47  SET_NETWORK_SELECTION_MANUAL str_mccmnc s2
+46  SET_NETWORK_SELECTION_AUTOMATIC none s2
+48  QUERY_AVAILABLE_NETWORKS    none s2
+31  GET_CLIR                    none s2
+32  SET_CLIR                    int1 s2
+
+# Hooks the daemon side calls during start-up.  The stock library keeps the
+# card and SMS commands there rather than in its own start-up lists:
+# onSmsReady sends AT+CSMS=1, AT+CNMI and AT+CPMS, bootupGetIccid sends
+# AT+ICCID? (NOTES-phone.md section 4).  A negative id means "call this hook";
+# the fourth column picks the socket, as everywhere else.
+-1  onSmsReady     none
+-1  bootupGetIccid none
+-1  onSmsReady     none s2
+-1  bootupGetIccid none s2
+
 23  RADIO_POWER                 int0
 2010 RIL_REQUEST_MODEM_POWEROFF none
 2028 RIL_REQUEST_MODEM_POWERON none

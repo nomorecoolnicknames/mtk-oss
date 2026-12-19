@@ -315,7 +315,10 @@ static int prj_cfg_value(const char* name, int def) {
 
 /*
  * Send the mdlog boot-data buffer before the boot-node write and on start.
- * The kernel has no such request on this port and answers ENOTTY.
+ * The kernel has no such request on this port and answers ENOTTY; the stock
+ * blob discards that answer (FUN_00009820 in bin/ccci_mdinit returns 0 without
+ * looking at it), so no failure is logged here either.  Sending it with the
+ * blob's zero-filled buffer keeps the request on the wire identical.
  * See SPEC.md, ccci_mdinit section 2.
  */
 static void mdlog_boot_data(void) {
@@ -323,7 +326,7 @@ static void mdlog_boot_data(void) {
 
     memset(buf, 0, sizeof(buf));
     buf[0] = (unsigned char)MDLOG_BOOT_DATA;
-    ccci_ioctl(CCCI_IOC_MDLOG_BOOT_DATA, (unsigned int*)buf);
+    (void)ioctl(g_mon_fd, CCCI_IOC_MDLOG_BOOT_DATA, buf);
 }
 
 /* ---------------------------------------------------------------- settings */
@@ -597,6 +600,12 @@ static void* time_update_thread(void* arg) {
 /*
  * Open the IPC time port, send the initial time zone and start the update
  * thread.  See SPEC.md, ccci_mdinit section 2.
+ *
+ * The value sent here ends up in the modem's boot-time record as its time zone
+ * (port_ipc.c:180-182, modem_cldma.c:3178), so it must not be a time.  When no
+ * stored value exists the stock blob passes an uninitialised stack word
+ * (0x9f9c: gettimeofday with its arguments swapped) which was 0 on the phone;
+ * we send 0 on purpose instead of pretending the epoch is a time zone.
  */
 static void time_srv_init(void) {
     pthread_t th;
@@ -608,12 +617,7 @@ static void time_srv_init(void) {
         logp(ANDROID_LOG_ERROR, "Open ipc port %d fail", 2);
         return;
     }
-    if (load_timezone(&tz) < 0) {
-        struct timeval tv;
-
-        gettimeofday(&tv, NULL);
-        tz = (int)tv.tv_sec;
-    }
+    if (load_timezone(&tz) < 0) tz = 0;
     if (ioctl(g_ipc_fd, CCCI_IPC_UPDATE_TIMEZONE, (void*)(long)tz) < 0)
         logp(ANDROID_LOG_ERROR, "Set default tz by ipc port fail(%d)", errno);
     if (pthread_create(&th, NULL, time_update_thread, (void*)(long)tz) == 0) pthread_detach(th);

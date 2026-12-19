@@ -46,6 +46,7 @@ scenario_env() {
     nopresent) echo "HWC_TAP_FAIL=GET_PRESENT_FENCE" ;;
     preparenull) echo "HWC_TAP_PREPARE_NULL=0" ;;
     closewait) echo "HWC_TAP_SLOWWAIT=300" ;;
+    stall-nomode) echo "HWC_TAP_FAIL=SET_SESSION_MODE" ;;
     fail-*) echo "HWC_TAP_FAIL=${1#fail-}" ;;
     esac
 }
@@ -85,9 +86,9 @@ DIFF_SCEN="basic blank vsync power rgb565 three video transform overflow scaled
            blankflight maxlayer"
 CHECK_SCEN="basic noconfig vsync alpha reduce three rgb565 layout overflow maxlayer
             scaled fractional offscreen solid nullhandle skip blankflight
-            frames1000 fail-PREPARE_INPUT_BUFFER fail-SET_INPUT_BUFFER
-            fail-TRIGGER_SESSION fail-GET_PRESENT_FENCE fail-CREATE_SESSION
-            fail-GET_SESSION_INFO"
+            frames1000 stall stall-nomode fail-PREPARE_INPUT_BUFFER
+            fail-SET_INPUT_BUFFER fail-TRIGGER_SESSION fail-GET_PRESENT_FENCE
+            fail-CREATE_SESSION fail-GET_SESSION_INFO"
 AUDIT_SCEN="basic power blankflight config offframe nopresent preparenull
              vsyncidle closewait"
 ALL_SCEN=$(printf '%s\n' $DIFF_SCEN $CHECK_SCEN $AUDIT_SCEN | awk '!seen[$0]++')

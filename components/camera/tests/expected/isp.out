@@ -1,0 +1,23 @@
+isp_open ret=0
+isp_ref_inc ret=0
+ref=1
+isp_ref_get ret=0
+ref=1
+isp_ref_bad_id ret=-1 errno=Bad address
+isp_ref_dec ret=0
+ref=0
+isp_set_user_pid ret=0
+isp_wakelock_on ret=0
+isp_wakelock_off ret=0
+isp_reset_p1 ret=0
+isp_reset_bad ret=-1 errno=Invalid argument
+isp_write_regs ret=0
+isp_write_regs_zero ret=-1 errno=Invalid argument
+isp_read_regs ret=0
+isp_buf_enque_inactive ret=-1 errno=Bad address
+isp_dma_en ret=0
+isp_buf_enque ret=0
+isp_buf_deque ret=-1 errno=Bad address
+isp_buf_bad_ctrl ret=0
+isp_buf_null ret=-1 errno=Invalid argument
+isp_close ret=0

@@ -1,0 +1,6 @@
+open ret=0
+start ret=0
+frame 0 mva=0x20000000 ts=0.033333 size=640x480 xsize=1280 stride=1280
+frame 1 mva=0x20100000 ts=0.066666 size=640x480 xsize=1280 stride=1280
+stop ret=0
+closed

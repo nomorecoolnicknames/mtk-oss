@@ -1,0 +1,17 @@
+set_driver ret=0
+set_current ret=0
+power_on ret=0
+check_id ret=0
+chip_id=0x0a09
+get_info2 ret=0
+resolution=640x480 full=640x480
+set_scenario_preview ret=0
+set_scenario_bad ret=4 sensor_err=4
+get_period ret=0
+period line=806 frame=499
+get_pclk ret=0
+pclk=12000000
+set_shutter ret=0
+set_gain ret=0
+power_off ret=0
+close ret=0

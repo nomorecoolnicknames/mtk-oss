@@ -13,6 +13,11 @@
 
 #define PERIOD_FRAMES_DEFAULT 1024
 #define PERIOD_COUNT 2
+/* Capture keeps four periods on the AWB link and the client's own rate and
+ * channel count on the others; the FM I2S capture link takes eight
+ * (NOTES-playback.md section 10). */
+#define CAPTURE_PERIOD_COUNT 4
+#define FM_CAPTURE_PERIOD_COUNT 8
 
 static unsigned bytes_per_frame(const struct pcm_config* cfg) {
     unsigned sample = cfg->format == PCM_FORMAT_S32_LE ? 4 : 2;
@@ -20,29 +25,64 @@ static unsigned bytes_per_frame(const struct pcm_config* cfg) {
 }
 
 /*
+ * What a link offers, in one parameter query: the largest buffer it will take
+ * (the stock HAL divides that into its periods) and whether it takes 32-bit
+ * frames.  The I2S0 DL1, DL1 and FM transmit links take SND_SOC_ADV_MT_FMTS
+ * (32-bit included), the BT DAI and FM I2S links only SND_SOC_STD_MT_FMTS
+ * (16-bit) - a 32-bit request on those is refused with -EINVAL
+ * (mt_soc_pcm_common.h:155-171).
+ */
+struct link_caps {
+    unsigned buffer_bytes;
+    bool s32;
+};
+
+static void link_query(unsigned card, unsigned device, unsigned flags, struct link_caps* caps) {
+    struct pcm_params* p = pcm_params_get(card, device, flags);
+
+    caps->buffer_bytes = 0;
+    caps->s32 = true;
+    if (!p) return;
+    caps->buffer_bytes = pcm_params_get_max(p, PCM_PARAM_BUFFER_BYTES);
+    caps->s32 = pcm_params_format_test(p, PCM_FORMAT_S32_LE) != 0;
+    pcm_params_free(p);
+}
+
+/* The period the link can take: its largest buffer divided into the periods
+ * this HAL opens with, which is the arithmetic the stock handler uses
+ * (NOTES-playback.md section 2). */
+static unsigned period_frames(unsigned buffer_bytes, unsigned frame_bytes, unsigned period_count) {
+    if (!buffer_bytes || !frame_bytes || !period_count) return 0;
+    return buffer_bytes / frame_bytes / period_count;
+}
+
+/*
  * S16 client samples to the 32-bit slot the kernel wants: each 16-bit sample
  * goes in bits 8..23 (a 24-bit sign-extended sample), and the speaker device
- * gets the mono average in both slots (SPEC.md section 4.1).
+ * gets the mono average in both slots (SPEC.md section 4.1).  src is in the
+ * client's channel count and dst in the link's.
  */
-static void s16_to_dev(const int16_t* src, int32_t* dst, size_t frames, unsigned channels,
-                       bool mono) {
+static void s16_to_dev(const int16_t* src, int32_t* dst, size_t frames, unsigned client_ch,
+                       unsigned link_ch, bool mono) {
     size_t f;
+    unsigned c;
 
     for (f = 0; f < frames; f++) {
         if (mono) {
             int32_t v;
-            if (channels == 1)
+            if (client_ch == 1)
                 v = src[f];
             else
                 /* Halved one channel at a time, then added, as the stock
                  * downmix does (SPEC.md section 4.1). */
-                v = ((int32_t)src[f * channels] >> 1) + ((int32_t)src[f * channels + 1] >> 1);
-            dst[f * channels] = v << 8;
-            if (channels > 1) dst[f * channels + 1] = v << 8;
-            for (unsigned c = 2; c < channels; c++) dst[f * channels + c] = v << 8;
+                v = ((int32_t)src[f * client_ch] >> 1) + ((int32_t)src[f * client_ch + 1] >> 1);
+            for (c = 0; c < link_ch; c++) dst[f * link_ch + c] = v << 8;
         } else {
-            for (unsigned c = 0; c < channels; c++)
-                dst[f * channels + c] = (int32_t)src[f * channels + c] << 8;
+            for (c = 0; c < link_ch; c++) {
+                /* A mono client stream feeds every link channel. */
+                int16_t s = src[f * client_ch + (c < client_ch ? c : client_ch - 1)];
+                dst[f * link_ch + c] = (int32_t)s << 8;
+            }
         }
     }
 }
@@ -50,7 +90,7 @@ static void s16_to_dev(const int16_t* src, int32_t* dst, size_t frames, unsigned
 /* ------------------------------------------------------------- playback */
 
 static uint32_t out_get_sample_rate(const struct audio_stream* s) {
-    return ((const hal_stream_out*)s)->cfg.rate;
+    return ((const hal_stream_out*)s)->client_rate;
 }
 
 static int out_set_sample_rate(struct audio_stream* s, uint32_t rate) {
@@ -61,14 +101,27 @@ static int out_set_sample_rate(struct audio_stream* s, uint32_t rate) {
 }
 
 static size_t out_get_buffer_size(const struct audio_stream* s) {
-    /* One period of 32-bit frames, as the stock HAL reports it (SPEC.md 4.1). */
+    /* The buffer AudioFlinger writes into, which the stock HAL sizes by sample
+     * rate and not by the PCM period (SPEC.md 4.1). */
     const hal_stream_out* o = (const hal_stream_out*)s;
     return o->period_frames * bytes_per_frame(&o->cfg);
 }
 
+/* The stream buffer the stock HAL hands AudioFlinger: 1024 frames up to
+ * 48000 Hz, 2048 up to 96000 and 4096 above
+ * (AudioALSAStreamOut::setBufferSize(), 0x66614: 512000/rate latency and
+ * 256/512/1024 frames per shot).  It is independent of the period the kernel
+ * gets; the phone logs both for one stream: buffer_size = 8192 with
+ * period_size = 2048 (NOTES-playback.md section 2). */
+static unsigned stream_period_frames(unsigned rate) {
+    if (rate <= 48000) return 1024;
+    if (rate <= 96000) return 2048;
+    return 4096;
+}
+
 static audio_channel_mask_t out_get_channels(const struct audio_stream* s) {
     const hal_stream_out* o = (const hal_stream_out*)s;
-    return o->cfg.channels == 1 ? AUDIO_CHANNEL_OUT_MONO : AUDIO_CHANNEL_OUT_STEREO;
+    return o->client_channels == 1 ? AUDIO_CHANNEL_OUT_MONO : AUDIO_CHANNEL_OUT_STEREO;
 }
 
 static audio_format_t out_get_format(const struct audio_stream* s) {
@@ -213,15 +266,60 @@ static ssize_t out_write(struct audio_stream_out* s, const void* buffer, size_t 
         }
         o->running = true;
     }
-    frames = bytes / (2 * o->cfg.channels);
-    if (frames * 4 * o->cfg.channels > sizeof(stackbuf)) {
-        conv = malloc(frames * 4 * o->cfg.channels);
-        if (!conv) {
-            pthread_mutex_unlock(&o->lock);
-            return -ENOMEM;
+    frames = bytes / (2 * o->client_channels);
+    if (o->client_rate != o->cfg.rate) {
+        /*
+         * The link runs at its own rate (the FM transmit link is 44.1 kHz
+         * only): convert the client's frames to the link's before they become
+         * 32-bit slots.  The converter works on stereo frames, so a mono
+         * client stream is duplicated into a scratch pair first.
+         */
+        const int16_t* src = (const int16_t*)buffer;
+        int16_t* dup = NULL;
+        size_t cap, i;
+
+        if (o->client_channels == 1) {
+            dup = malloc(frames * 2 * sizeof(int16_t));
+            if (!dup) {
+                pthread_mutex_unlock(&o->lock);
+                return -ENOMEM;
+            }
+            for (i = 0; i < frames; i++) dup[2 * i] = dup[2 * i + 1] = ((const int16_t*)buffer)[i];
+            src = dup;
         }
+        cap = resample_capacity(&o->rs, frames);
+        if (cap > o->rs_frames) {
+            int16_t* nb = realloc(o->rs_buf, cap * 2 * sizeof(int16_t));
+            if (!nb) {
+                free(dup);
+                pthread_mutex_unlock(&o->lock);
+                return -ENOMEM;
+            }
+            o->rs_buf = nb;
+            o->rs_frames = cap;
+        }
+        frames = resample_run(&o->rs, src, frames, o->rs_buf, o->rs_frames);
+        free(dup);
+        if (frames * 4 * o->cfg.channels > sizeof(stackbuf)) {
+            conv = malloc(frames * 4 * o->cfg.channels);
+            if (!conv) {
+                pthread_mutex_unlock(&o->lock);
+                return -ENOMEM;
+            }
+        }
+        s16_to_dev(o->rs_buf, conv, frames, 2, o->cfg.channels,
+                   o->device == AUDIO_DEVICE_OUT_SPEAKER);
+    } else {
+        if (frames * 4 * o->cfg.channels > sizeof(stackbuf)) {
+            conv = malloc(frames * 4 * o->cfg.channels);
+            if (!conv) {
+                pthread_mutex_unlock(&o->lock);
+                return -ENOMEM;
+            }
+        }
+        s16_to_dev(buffer, conv, frames, o->client_channels, o->cfg.channels,
+                   o->device == AUDIO_DEVICE_OUT_SPEAKER);
     }
-    s16_to_dev(buffer, conv, frames, o->cfg.channels, o->device == AUDIO_DEVICE_OUT_SPEAKER);
     fb = frames * 4 * o->cfg.channels;
     {
         int rc = pcm_write(pcm, conv, fb);
@@ -327,7 +425,10 @@ static int out_pcm_device(audio_hal* h, audio_devices_t device) {
         case AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT:
             return AUDIO_PCM_VOICE_MD1_BT;
         case AUDIO_DEVICE_OUT_FM:
-            return AUDIO_PCM_FM_I2S;
+            /* FM goes to the FM chip's transmit path, not through the I2S
+             * capture/playback pair the same driver also offers
+             * (NOTES-playback.md section 10). */
+            return AUDIO_PCM_FM_MRGTX;
         default:
             return AUDIO_PCM_I2S0_DL1;
     }
@@ -338,7 +439,7 @@ static int in_pcm_device(audio_devices_t device) {
         case AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET:
             return AUDIO_PCM_VOIP_BT_IN;
         case AUDIO_DEVICE_IN_FM_TUNER:
-            return AUDIO_PCM_FM_I2S;
+            return AUDIO_PCM_FM_I2S_CAPTURE;
         case AUDIO_DEVICE_IN_VOICE_CALL:
             return AUDIO_PCM_VOICE_MD1;
         default:
@@ -346,28 +447,21 @@ static int in_pcm_device(audio_devices_t device) {
     }
 }
 
-/* Ask the link for its rate and channel range before opening it; a config
- * outside the range is refused with -EINVAL (SPEC.md section 4). */
-static int pcm_check_rate(unsigned card, unsigned device, unsigned flags, unsigned rate) {
+/* Ask the link for its rate and channel ranges before opening it; a config
+ * outside them is refused with -EINVAL (SPEC.md section 4).  One query covers
+ * both, as the stock handler's single parameter dump does. */
+static int pcm_check(unsigned card, unsigned device, unsigned flags, unsigned rate, unsigned ch) {
     struct pcm_params* p = pcm_params_get(card, device, flags);
     unsigned min, max;
 
     if (!p) return 0; /* nothing to compare against: try the open */
     min = pcm_params_get_min(p, PCM_PARAM_RATE);
     max = pcm_params_get_max(p, PCM_PARAM_RATE);
-    pcm_params_free(p);
     if (rate && (rate < min || rate > max)) {
+        pcm_params_free(p);
         ALOGE("rate %u outside %u..%u on card %u device %u", rate, min, max, card, device);
         return -EINVAL;
     }
-    return 0;
-}
-
-static int pcm_check_channels(unsigned card, unsigned device, unsigned flags, unsigned ch) {
-    struct pcm_params* p = pcm_params_get(card, device, flags);
-    unsigned min, max;
-
-    if (!p) return 0;
     min = pcm_params_get_min(p, PCM_PARAM_CHANNELS);
     max = pcm_params_get_max(p, PCM_PARAM_CHANNELS);
     pcm_params_free(p);
@@ -378,21 +472,35 @@ static int pcm_check_channels(unsigned card, unsigned device, unsigned flags, un
     return 0;
 }
 
-static int pcm_check(unsigned card, unsigned device, unsigned flags, unsigned rate, unsigned ch) {
-    if (pcm_check_rate(card, device, flags, rate)) return -EINVAL;
-    return pcm_check_channels(card, device, flags, ch);
+/*
+ * The configuration the link has to be opened with.  For speaker, earpiece and
+ * headset that is the client's own rate and channel count with 32-bit frames
+ * and two periods; the FM transmit link is different: the kernel only takes
+ * 32000, 44100 and 48000 Hz on it (soc_fm_supported_sample_rates,
+ * mt_soc_pcm_common.h:190-207) and the stock HAL opens it at 44100 Hz with two
+ * periods and resamples the client's stream (NOTES-playback.md section 10).
+ */
+static void out_link_params(const hal_stream_out* o, int dev, const struct link_caps* caps,
+                            struct pcm_config* cfg) {
+    cfg->rate = o->client_rate;
+    cfg->channels = o->client_channels;
+    cfg->format = caps->s32 ? PCM_FORMAT_S32_LE : PCM_FORMAT_S16_LE;
+    cfg->period_count = PERIOD_COUNT;
+    if (dev == AUDIO_PCM_FM_MRGTX) cfg->rate = AUDIO_PCM_FM_RATE;
+    cfg->period_size = period_frames(caps->buffer_bytes, bytes_per_frame(cfg), cfg->period_count);
 }
 
 /* Open the PCM device for the given output device and start it. */
 static int out_open_pcm(hal_stream_out* o, struct pcm_config* cfg) {
-    unsigned flags = PCM_OUT;
+    unsigned flags = PCM_OUT | PCM_MONOTONIC;
     int dev = out_pcm_device(o->hal, o->device);
+    struct link_caps caps;
     struct pcm* pcm;
 
-    /* Ask the same period every time; pcm_open() writes the clamped value back
-     * into cfg (SPEC.md section 4.1). */
-    cfg->period_size = o->period_req;
-    if (pcm_check(AUDIO_PCM_CARD, dev, flags, cfg->rate, cfg->channels)) return -EINVAL;
+    if (pcm_check(AUDIO_PCM_CARD, dev, flags, o->client_rate, o->client_channels)) return -EINVAL;
+    link_query(AUDIO_PCM_CARD, dev, flags, &caps);
+    out_link_params(o, dev, &caps, cfg);
+    /* pcm_open() writes the period the kernel settled on back into cfg. */
     pcm = pcm_open(AUDIO_PCM_CARD, dev, flags, cfg);
     if (!pcm || !pcm_is_ready(pcm)) {
         ALOGE("pcm_open(card %d, device %d) failed: %s", AUDIO_PCM_CARD, dev,
@@ -401,6 +509,7 @@ static int out_open_pcm(hal_stream_out* o, struct pcm_config* cfg) {
         return -ENODEV;
     }
     o->pcm = pcm;
+    resample_init(&o->rs, o->client_rate, cfg->rate);
     pcm_start(pcm);
     return 0;
 }
@@ -425,6 +534,20 @@ int hal_open_output_stream(audio_hal* h, audio_io_handle_t handle, audio_devices
     if (config->format == AUDIO_FORMAT_PCM_8_BIT ||
         config->format == AUDIO_FORMAT_PCM_24_BIT_PACKED)
         return -EINVAL;
+    /*
+     * BT SCO playback is not implemented: the samples go through the SCO
+     * socket that the Bluetooth stack owns, and this HAL does not open it.  The
+     * stock HAL refuses such a stream with -EINVAL on this phone too
+     * (`OPEN_OUT BT_SCO_HEADSET ... -> rc=-22`, SPEC.md section 9).
+     */
+    switch (devices) {
+        case AUDIO_DEVICE_OUT_BLUETOOTH_SCO:
+        case AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET:
+        case AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT:
+            return -EINVAL;
+        default:
+            break;
+    }
 
     o = calloc(1, sizeof(*o));
     if (!o) return -ENOMEM;
@@ -432,12 +555,14 @@ int hal_open_output_stream(audio_hal* h, audio_io_handle_t handle, audio_devices
     o->hal = h;
     o->handle = handle;
     o->device = devices;
+    o->client_channels = channels;
+    o->client_rate = config->sample_rate ? config->sample_rate : 44100;
     o->cfg.channels = channels;
-    o->cfg.rate = config->sample_rate ? config->sample_rate : 44100;
-    /* The stock HAL asks for period_size 0x0FFFFFFF and tinyalsa writes the
-     * clamped result back into the config (SPEC.md section 4.1). */
-    o->cfg.period_size = 0x0FFFFFFF;
-    o->period_req = o->cfg.period_size;
+    o->cfg.rate = o->client_rate; /* out_open_pcm() sets the link's own rate */
+    /* The period comes from the link when it is opened (out_open_pcm); nothing
+     * is fixed here, so that a route change or a standby cannot ask the kernel
+     * for a period the link cannot take. */
+    o->cfg.period_size = 0;
     o->cfg.period_count = PERIOD_COUNT;
     o->cfg.format = PCM_FORMAT_S32_LE;
     if (h->mode == AUDIO_MODE_IN_CALL) {
@@ -448,7 +573,7 @@ int hal_open_output_stream(audio_hal* h, audio_io_handle_t handle, audio_devices
         o->cfg.format = PCM_FORMAT_S16_LE;
         /* The voice link uses a 1024-frame period and two periods (SPEC.md 7). */
         o->cfg.period_size = 1024;
-        o->period_req = 1024;
+        resample_init(&o->rs, AUDIO_PCM_VOICE_RATE, o->client_rate);
     }
 
     o->stream.common.get_sample_rate = out_get_sample_rate;
@@ -494,25 +619,34 @@ int hal_open_output_stream(audio_hal* h, audio_io_handle_t handle, audio_devices
     pthread_mutex_unlock(&h->lock);
 
     *out = &o->stream;
-    ALOGI("openOutputStream devices=%#x rate=%u ch=%u", devices, o->cfg.rate, channels);
+    ALOGI("openOutputStream devices=%#x rate=%u ch=%u", devices, o->client_rate, channels);
     return 0;
 }
 
 /* Headphone impedance probe: on a route change to a headset, open, start,
- * stop and close the HP_IMPEDANCE PCM before opening playback (SPEC.md 4). */
+ * stop and close the HP_IMPEDANCE PCM before opening playback (SPEC.md 4).
+ * The stock probe divides the link's buffer by its 16-bit frames
+ * (NOTES-playback.md section 2.1); a period beyond the link's limit is refused
+ * with -EINVAL, so the probe is skipped when the link answers nothing. */
 static void hp_impedance_probe(audio_hal* h) {
     struct pcm_config cfg;
+    struct link_caps caps;
     struct pcm* pcm;
-    struct pcm_params* params;
+    unsigned period;
 
+    (void)h;
     memset(&cfg, 0, sizeof cfg);
     cfg.channels = 2;
     cfg.rate = 44100;
-    cfg.period_size = 0x1FFFFFFF;
     cfg.period_count = 2;
     cfg.format = PCM_FORMAT_S16_LE;
-    params = pcm_params_get(AUDIO_PCM_CARD, AUDIO_PCM_HP_IMPEDANCE, PCM_OUT);
-    if (params) pcm_params_free(params);
+    link_query(AUDIO_PCM_CARD, AUDIO_PCM_HP_IMPEDANCE, PCM_OUT, &caps);
+    period = period_frames(caps.buffer_bytes, bytes_per_frame(&cfg), cfg.period_count);
+    if (!period) {
+        ALOGW("headset impedance link is not there");
+        return;
+    }
+    cfg.period_size = period;
     pcm = pcm_open(AUDIO_PCM_CARD, AUDIO_PCM_HP_IMPEDANCE, PCM_OUT, &cfg);
     if (!pcm || !pcm_is_ready(pcm)) {
         ALOGW("headset impedance pcm did not open: %s", pcm ? pcm_get_error(pcm) : "no memory");
@@ -520,7 +654,6 @@ static void hp_impedance_probe(audio_hal* h) {
         return;
     }
     pcm_start(pcm);
-    (void)h;
     pcm_stop(pcm);
     pcm_close(pcm);
 }
@@ -566,8 +699,7 @@ static int out_path_on_locked(hal_stream_out* o, bool hp_probe) {
         if (!h->call_out) return -ENODEV;
         o->pcm = h->call_out;
         o->pcm_borrowed = true;
-        o->period_frames = 1024;
-        o->buffer_frames = 2048;
+        o->period_frames = stream_period_frames(o->cfg.rate);
         o->running = true;
         if (h->speech && !o->call_signalled) {
             speech_call_output_opened(h->speech);
@@ -585,8 +717,7 @@ static int out_path_on_locked(hal_stream_out* o, bool hp_probe) {
         routes_aud_clk_buf(h->mixer, false);
         return -ENODEV;
     }
-    o->period_frames = o->cfg.period_size;
-    o->buffer_frames = o->cfg.period_size * o->cfg.period_count;
+    o->period_frames = stream_period_frames(o->cfg.rate);
     routes_output_on(h, o->device);
     if (h->mode == AUDIO_MODE_IN_CALL)
         set_enum_named(h->mixer, AUDIO_CTL_SPEECH_MD_USAGE, AUDIO_ENUM_ON);
@@ -614,6 +745,7 @@ static int out_standby(struct audio_stream* s) {
 void hal_close_output_stream(audio_hal* h, struct audio_stream_out* s) {
     hal_stream_out* o = (hal_stream_out*)s;
     out_standby(&s->common);
+    free(o->rs_buf);
     pthread_mutex_lock(&h->lock);
     for (hal_stream_out** pp = &h->outs; *pp; pp = &(*pp)->next) {
         if (*pp == o) {
@@ -629,7 +761,7 @@ void hal_close_output_stream(audio_hal* h, struct audio_stream_out* s) {
 /* -------------------------------------------------------------- capture */
 
 static uint32_t in_get_sample_rate(const struct audio_stream* s) {
-    return ((const hal_stream_in*)s)->cfg.rate;
+    return ((const hal_stream_in*)s)->client_rate;
 }
 
 static int in_set_sample_rate(struct audio_stream* s, uint32_t rate) {
@@ -640,15 +772,19 @@ static int in_set_sample_rate(struct audio_stream* s, uint32_t rate) {
 }
 
 static size_t in_get_buffer_size(const struct audio_stream* s) {
-    /* Reported in the client's 16-bit frames, as the stock HAL does
-     * (SPEC.md section 4.2). */
+    /* Reported in the client's 16-bit frames, as the stock HAL does: one 20 ms
+     * period of the client's rate and channel count, which is 3840 bytes for
+     * the phone's 48 kHz stereo input (SPEC.md section 4.2). */
     const hal_stream_in* i = (const hal_stream_in*)s;
-    return i->cfg.period_size * 2 * i->cfg.channels;
+    unsigned period = i->client_rate / 50;
+
+    if (!period) period = 160;
+    return (size_t)period * 2 * i->client_channels;
 }
 
 static audio_channel_mask_t in_get_channels(const struct audio_stream* s) {
     const hal_stream_in* i = (const hal_stream_in*)s;
-    return i->cfg.channels == 1 ? AUDIO_CHANNEL_IN_MONO : AUDIO_CHANNEL_IN_STEREO;
+    return i->client_channels == 1 ? AUDIO_CHANNEL_IN_MONO : AUDIO_CHANNEL_IN_STEREO;
 }
 
 static audio_format_t in_get_format(const struct audio_stream* s) {
@@ -724,12 +860,99 @@ static int in_set_gain(struct audio_stream_in* s, float gain) {
     return -ENOSYS;
 }
 
+/*
+ * One period of the link, converted to what the client reads: the link's
+ * 32-bit frames become 16-bit samples (the high half, so the device's own
+ * full-scale is kept), two channels are averaged when the client asked for
+ * mono, and the rate is converted when the client's is not the link's.  The
+ * stock HAL does the same three steps in software after reading a period
+ * (SPEC.md section 4.2); it uses libblisrc for the rate, this uses
+ * resample.c.
+ */
+static int in_fill_locked(hal_stream_in* i) {
+    unsigned link_ch = i->cfg.channels;
+    size_t frames = i->cfg.period_size;
+    size_t in_bytes = frames * bytes_per_frame(&i->cfg);
+    size_t got;
+    size_t n, f;
+    int s32 = i->cfg.format == PCM_FORMAT_S32_LE;
+    int rc;
+
+    if (!frames) return -EIO;
+    if (i->period_bytes < in_bytes) {
+        int32_t* nb = realloc(i->period_buf, in_bytes);
+        if (!nb) return -ENOMEM;
+        i->period_buf = nb;
+        i->period_bytes = in_bytes;
+    }
+    if (i->s16_frames < frames) {
+        int16_t* nb = realloc(i->s16_buf, frames * 2 * sizeof(int16_t));
+        if (!nb) return -ENOMEM;
+        i->s16_buf = nb;
+        i->s16_frames = frames;
+    }
+    rc = pcm_read(i->pcm, i->period_buf, in_bytes);
+    if (rc) {
+        /*
+         * An underrun (EPIPE) leaves the stream stopped inside the kernel: it
+         * has to be prepared again before the next read, which is what
+         * tinyalsa's own pcm_read does for a blocking stream.  A dead
+         * descriptor or a closed device is the end of this PCM.
+         */
+        ALOGE("pcm_read failed: %s (%d)", pcm_get_error(i->pcm), rc);
+        if (rc == -EPIPE) {
+            pcm_prepare(i->pcm);
+        } else if (rc == -EBADFD || rc == -ENODEV) {
+            pthread_mutex_lock(&i->hal->lock);
+            in_path_off_locked(i);
+            pthread_mutex_unlock(&i->hal->lock);
+        }
+        return -EIO;
+    }
+    /* The period as 16-bit stereo; a mono link feeds both slots. */
+    for (f = 0; f < frames; f++) {
+        for (n = 0; n < 2; n++) {
+            int32_t v = i->period_buf[f * link_ch + (n < link_ch ? n : link_ch - 1)];
+            i->s16_buf[2 * f + n] = (int16_t)(s32 ? (v >> 16) : v);
+        }
+    }
+    /* Client-format frames: at the client's rate (resampled when the link runs
+     * at another one) and channel count. */
+    got = frames;
+    if (i->cfg.rate != i->client_rate) {
+        size_t cap = resample_capacity(&i->rs, frames);
+        if (i->pend_cap < cap * 2) {
+            int16_t* nb = realloc(i->pend, cap * 2 * sizeof(int16_t));
+            if (!nb) return -ENOMEM;
+            i->pend = nb;
+            i->pend_cap = cap * 2;
+        }
+        got = resample_run(&i->rs, i->s16_buf, frames, i->pend, cap);
+    } else {
+        if (i->pend_cap < frames * 2) {
+            int16_t* nb = realloc(i->pend, frames * 2 * sizeof(int16_t));
+            if (!nb) return -ENOMEM;
+            i->pend = nb;
+            i->pend_cap = frames * 2;
+        }
+        memcpy(i->pend, i->s16_buf, frames * 2 * sizeof(int16_t));
+    }
+    if (i->client_channels == 1) {
+        for (n = 0; n < got; n++)
+            i->pend[n] = (int16_t)(((int32_t)i->pend[2 * n] >> 1) +
+                                   ((int32_t)i->pend[2 * n + 1] >> 1));
+        i->pend_frames = got;
+    } else {
+        i->pend_frames = got * 2;
+    }
+    i->pend_pos = 0;
+    return 0;
+}
+
 static ssize_t in_read(struct audio_stream_in* s, void* buffer, size_t bytes) {
     hal_stream_in* i = (hal_stream_in*)s;
-    int32_t stackbuf[1024];
-    int32_t* conv = stackbuf;
-    size_t frames = bytes / (2 * i->cfg.channels);
-    ssize_t ret;
+    size_t frames = bytes / (2 * i->client_channels);
+    size_t done = 0;
 
     pthread_mutex_lock(&i->lock);
     if (!i->pcm) {
@@ -749,30 +972,22 @@ static ssize_t in_read(struct audio_stream_in* s, void* buffer, size_t bytes) {
         pthread_mutex_unlock(&i->lock);
         return 0;
     }
-    if (frames * 4 * i->cfg.channels > sizeof(stackbuf)) {
-        conv = malloc(frames * 4 * i->cfg.channels);
-        if (!conv) {
-            pthread_mutex_unlock(&i->lock);
-            return -ENOMEM;
+    while (done < frames) {
+        size_t avail, n;
+        if (i->pend_pos >= i->pend_frames) {
+            if (in_fill_locked(i)) {
+                pthread_mutex_unlock(&i->lock);
+                return -EIO;
+            }
+            if (!i->pend_frames) continue;
         }
+        avail = (i->pend_frames - i->pend_pos) / i->client_channels;
+        n = avail < frames - done ? avail : frames - done;
+        memcpy((int16_t*)buffer + done * i->client_channels,
+               i->pend + i->pend_pos, n * i->client_channels * sizeof(int16_t));
+        i->pend_pos += n * i->client_channels;
+        done += n;
     }
-    ret = pcm_read(i->pcm, conv, frames * 4 * i->cfg.channels);
-    if (ret) {
-        ALOGE("pcm_read failed: %s (%d)", pcm_get_error(i->pcm), ret);
-        if (ret == -EPIPE)
-            pcm_prepare(i->pcm);
-        else if (ret == -EBADFD || ret == -ENODEV) {
-            pthread_mutex_lock(&i->hal->lock);
-            in_path_off_locked(i);
-            pthread_mutex_unlock(&i->hal->lock);
-        }
-        if (conv != stackbuf) free(conv);
-        pthread_mutex_unlock(&i->lock);
-        return -EIO;
-    }
-    for (size_t n = 0; n < frames * i->cfg.channels; n++)
-        ((int16_t*)buffer)[n] = (int16_t)(conv[n] >> 16);
-    if (conv != stackbuf) free(conv);
     pthread_mutex_unlock(&i->lock);
     return (ssize_t)bytes;
 }
@@ -820,14 +1035,14 @@ int hal_open_input_stream(audio_hal* h, audio_io_handle_t handle, audio_devices_
     i->handle = handle;
     i->device = devices;
     i->source = source;
+    i->client_channels = channels;
+    i->client_rate = config->sample_rate ? config->sample_rate : AUDIO_PCM_CAPTURE_RATE;
+    /* What the link is opened with depends on the device and is worked out in
+     * in_path_on_locked(); the client's configuration is what it is converted
+     * to (SPEC.md section 4.2). */
     i->cfg.channels = channels;
-    i->cfg.rate = config->sample_rate ? config->sample_rate : 48000;
-    /* The stock HAL captures at a fixed 48 kHz stereo and resamples itself;
-     * the replacement asks the link for the client's rate and keeps a 20 ms
-     * period with four periods (SPEC.md section 4.2). */
-    i->cfg.period_size = i->cfg.rate / 50;
-    if (!i->cfg.period_size) i->cfg.period_size = 160;
-    i->cfg.period_count = 4;
+    i->cfg.rate = i->client_rate;
+    i->cfg.period_count = CAPTURE_PERIOD_COUNT;
     i->cfg.format = PCM_FORMAT_S32_LE;
 
     i->stream.common.get_sample_rate = in_get_sample_rate;
@@ -850,13 +1065,6 @@ int hal_open_input_stream(audio_hal* h, audio_io_handle_t handle, audio_devices_
     i->stream.stop = in_stop;
 
     pthread_mutex_lock(&h->lock);
-    if (h->mode != AUDIO_MODE_IN_CALL &&
-        pcm_check(AUDIO_PCM_CARD, in_pcm_device(devices), PCM_IN, i->cfg.rate, i->cfg.channels)) {
-        pthread_mutex_unlock(&h->lock);
-        pthread_mutex_destroy(&i->lock);
-        free(i);
-        return -EINVAL;
-    }
     if (in_path_on_locked(i)) {
         pthread_mutex_unlock(&h->lock);
         pthread_mutex_destroy(&i->lock);
@@ -869,8 +1077,8 @@ int hal_open_input_stream(audio_hal* h, audio_io_handle_t handle, audio_devices_
     pthread_mutex_unlock(&h->lock);
 
     *in = &i->stream;
-    ALOGI("openInputStream devices=%#x rate=%u ch=%u source=%d", devices, i->cfg.rate, channels,
-          source);
+    ALOGI("openInputStream devices=%#x rate=%u ch=%u source=%d", devices, i->client_rate,
+          channels, source);
     return 0;
 }
 
@@ -904,6 +1112,42 @@ static void in_path_off_locked(hal_stream_in* i) {
     i->running = false;
 }
 
+/*
+ * The configuration the capture link has to be opened with.  The stock capture
+ * provider records at 48 kHz stereo whatever the client asked for and hands
+ * the framework a resampled, downmixed copy (`PCM open card=0 device=1 dir=in
+ * rate=48000 ch=2 fmt=1 period=960 count=4`, SPEC.md section 4.2); the FM I2S
+ * capture link is opened at 48 kHz with sixteen-bit frames and eight periods
+ * (`device=22 ... fmt=0 period=2048 count=8`, NOTES-playback.md section 10);
+ * the BT DAI capture link takes the client's own rate and channel count.
+ */
+static void in_link_params(hal_stream_in* i, int dev, struct pcm_config* cfg) {
+    struct link_caps caps;
+
+    cfg->rate = i->client_rate;
+    cfg->channels = i->client_channels;
+    cfg->period_count = CAPTURE_PERIOD_COUNT;
+    if (dev == AUDIO_PCM_UL1) {
+        /* The client's frames come out of this one, so they are converted and
+         * not asked for at the link's own rate and format. */
+        link_query(AUDIO_PCM_CARD, dev, PCM_IN, &caps);
+        cfg->rate = AUDIO_PCM_CAPTURE_RATE;
+        cfg->channels = 2;
+        cfg->format = caps.s32 ? PCM_FORMAT_S32_LE : PCM_FORMAT_S16_LE;
+        /* A 20 ms period, as the capture provider asks for. */
+        cfg->period_size = cfg->rate / 50;
+        return;
+    }
+    if (dev == AUDIO_PCM_FM_I2S_CAPTURE) {
+        cfg->rate = AUDIO_PCM_CAPTURE_RATE;
+        cfg->channels = 2;
+        cfg->period_count = FM_CAPTURE_PERIOD_COUNT;
+    }
+    link_query(AUDIO_PCM_CARD, dev, PCM_IN, &caps);
+    cfg->format = caps.s32 ? PCM_FORMAT_S32_LE : PCM_FORMAT_S16_LE;
+    cfg->period_size = period_frames(caps.buffer_bytes, bytes_per_frame(cfg), cfg->period_count);
+}
+
 static int in_path_on_locked(hal_stream_in* i) {
     audio_hal* h = i->hal;
     struct pcm* pcm;
@@ -923,6 +1167,9 @@ static int in_path_on_locked(hal_stream_in* i) {
         return 0;
     }
     i->pcm_borrowed = false;
+    in_link_params(i, in_pcm_device(i->device), &i->cfg);
+    i->pend_pos = 0;
+    i->pend_frames = 0;
     routes_input_on(h, i->device, i->source);
     pcm = pcm_open(AUDIO_PCM_CARD, in_pcm_device(i->device), PCM_IN, &i->cfg);
     if (!pcm || !pcm_is_ready(pcm)) {
@@ -933,6 +1180,7 @@ static int in_path_on_locked(hal_stream_in* i) {
         return -ENODEV;
     }
     i->pcm = pcm;
+    resample_init(&i->rs, i->cfg.rate, i->client_rate);
     pcm_start(pcm);
     i->running = true;
     return 0;
@@ -941,6 +1189,9 @@ static int in_path_on_locked(hal_stream_in* i) {
 void hal_close_input_stream(audio_hal* h, struct audio_stream_in* s) {
     hal_stream_in* i = (hal_stream_in*)s;
     in_standby(&s->common);
+    free(i->period_buf);
+    free(i->s16_buf);
+    free(i->pend);
     pthread_mutex_lock(&h->lock);
     for (hal_stream_in** pp = &h->ins; *pp; pp = &(*pp)->next) {
         if (*pp == i) {

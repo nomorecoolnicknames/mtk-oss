@@ -201,6 +201,7 @@ case_read_fail() {
 	case_diff 17-state-paths full
 	case_diff 18-stop-start full
 	case_diff 19-init-path full
+	case_diff 20-fresh-boot full
 
 	# Replacement-only cases, labelled NON-DIFFERENTIAL on purpose: the stock
 	# blob's own journal for these sequences is in 08-dispatcher, which now
@@ -245,6 +246,30 @@ case_read_fail() {
 	check_journal "$OUT/13-timezone.mine.journal" \
 		'ioctl /dev/ccci_ipc_5 .*req=0x0*5006 ' \
 		'ioctl /dev/ccci_ipc_5 .*req=0x0*5005 '
+
+	# The modem reads this word as its time zone (modem_cldma.c:3178), so a
+	# phone with no stored value must be told 0, never the epoch. The
+	# differential comparison masks the value (the stock blob sends an
+	# uninitialised stack word here), so this case pins it on its own.
+	check_journal "$OUT/20-fresh-boot.mine.journal" \
+		'kern ipc timezone tz=0$' \
+		'ioctl /dev/ccci_ipc_5 .*req=0x0*5006 '
+
+	# The one request this kernel refuses is the mdlog boot-data request the
+	# stock blob sends too (0x4040432f, no case in port_char.c:913). Anything
+	# else in that list would mean the replacement relies on a request the
+	# phone's kernel does not implement.
+	check_journal "$OUT/01-cold-boot.mine.journal" \
+		'kern ioctl not implemented req=0x4040432f'
+	stray=$(grep -h 'kern ioctl not implemented' "$OUT"/*.mine.journal |
+		grep -v 'req=0x4040432f' | sort -u)
+	if [ -n "$stray" ]; then
+		log "FAIL a request this kernel does not implement is relied on:"
+		printf '%s\n' "$stray"
+		kfail=$((kfail + 1))
+	else
+		log "PASS no refused request besides 0x4040432f in any replacement run"
+	fi
 
 	log ""
 	log "== $((pass + fail)) cases, $pass passed, $fail failed"

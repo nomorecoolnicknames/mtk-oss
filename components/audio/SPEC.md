@@ -250,14 +250,43 @@ PCM device per link:
 | 2 | Voice_MD1 | `Voice_MD1_PLayback` | out+in | call; `.open` forces 16 kHz (`mt_soc_pcm_voice_md1.c:174`) |
 | 8 | I2S0DL1OUTPUT | `I2S0DL1_PLayback` | out | **speaker/headset playback uses this** |
 | 10 | Voice_MD1_BT | `Voice_MD1_BT_Playback` | out | BT SCO downlink |
-| 12 | VOIP_CALL_BT_CAPTURE | `VOIP_Call_BT_Capture` | in | BT SCO uplink |
-| 14 | FM_MRG_TX | `FM_MRGTX_Playback` | out | 44100 Hz only (`mt_soc_dai_stub.c:391`) |
-| 21 | FM_I2S_RX_Playback | `FM_I2S_Playback` | out+in | FM over I2S |
+| 12 | VOIP_CALL_BT_CAPTURE | `VOIP_Call_BT_Capture` | in | BT SCO uplink; **16-bit frames only** (BT DAI, `mt_soc_pcm_bt_dai.c:69`) |
+| 14 | FM_MRG_TX | `FM_MRGTX_Playback` | out | 44100 Hz only (`mt_soc_dai_stub.c:391`); **FM playback uses this**, 32-bit frames |
+| 21 | FM_I2S_RX_Playback | `FM_I2S_Playback` | out+in | FM over I2S; 16-bit frames only (`mt_soc_pcm_fm_i2s.c:137`) |
+| 22 | FM_I2S_RX_Capture | `FM_I2S_Capture` | in | **FM capture uses this**, 16-bit frames, eight periods |
 | 23 | OFFLOAD_GDMA_OUT | `OFFLOAD_GDMA_Playback` | compress | `comprC0D23`, not a PCM node |
 | 24 | MultiMedia_DL2 | `MultiMedia2_PLayback` | out | DL2 |
 
-Buffer ceiling: `buffer_bytes_max` is forced to 36864 with `periods_max = 4`
-(**kern** `mt_soc_afe_control.c:158`).
+Per-link limits (the numbers the emulated kernel in `tests/` enforces, all read
+out of the kernel by `tests/gen_pcm_limits.py`):
+
+| dev | buffer_bytes_max | period_bytes_max | periods_max | rates |
+|---|---|---|---|---|
+| 0 | 32768 while free, else 36864 (SRAM/DRAM) | 36864 | 4 | 8000..192000 |
+| 1 | 32768 while free, else 36864 | 36864 | 36864 | 8000..48000 |
+| 2 | 36864 | 36864 | 4096 | 8000, 16000, 32000 |
+| 8 | 32768 while free, else 36864 | 49152 | 4 | 8000..192000 |
+| 12 | 16384 | 16384 | 4 | 8000..48000 |
+| 14 | 32768 while free, else 36864 | 36864 | 36864 | 32000, 44100, 48000 |
+| 20 | 36864 | 36864 | 4 | 8000..192000 |
+| 22 | 65536 | 65536 | 65536 | 8000..48000 |
+
+The frame formats are the link's `snd_pcm_hardware.formats` mask:
+`SND_SOC_ADV_MT_FMTS` (16/24/32-bit) on 0, 1, 8, 14 and 20,
+`SND_SOC_STD_MT_FMTS` (16-bit only) on 2, 10, 12, 21 and 22 (**kern**
+`mt_soc_pcm_common.h:155-171`; per driver `mt_soc_pcm_fmtx.c:140`,
+`mt_soc_pcm_fm_i2s_awb.c:80`, `mt_soc_pcm_bt_dai.c:69`).  A frame format
+outside the mask is refused with `-EINVAL`, and `pcm_params_format_test()`
+answers the same mask; the HAL asks the link before opening it (`link_query()`
+in `src/streams.c`).
+
+The two dynamic entries come from `GetPLaybackSramFullSize()` /
+`GetCaptureSramSize()`, clamped to `AFE_INTERNAL_SRAM_SIZE` (**kern**
+`mt_soc_afe_control.c:279-290,307-313`, `AudDrv_Afe.h:387`); the phone's first
+stream reports `PCM_PARAM_BUFFER_BYTES : max=32768` (**[phone log]**,
+`NOTES-playback.md` §2). A period longer than `period_bytes_max` or a buffer
+longer than `buffer_bytes_max` is refused with `-EINVAL` (**kern**
+`sound/core/pcm_native.c:2099-2101,2163-2165,2173-2175,306-309`).
 
 ### 4.1 Playback, measured end to end
 
@@ -277,15 +306,17 @@ AudioALSAPlaybackHandlerBase:   +openPcmDriver(), pcm device = 8
 - pcm format `1` is tinyalsa's `PCM_FORMAT_S32_LE`: the HAL converts 16-bit
   input to 32-bit and the kernel only ever sees 32-bit frames — a 1764-byte
   `write()` reaches `pcm_write` as 3528 bytes (**[blob log]**).
-- `period_size = 0x0FFFFFFF` (268435455) is what the blob passes to
-  `pcm_open` for playback. Without the parameter records the blob falls back to
-  a zeroed config, and with them it asks for this sentinel. It cannot be a real
-  minimum (`param_set_min()` sets a minimum, and the link's `period_bytes_max`
-  is 36 KiB, `mt_soc_pcm_common.h:110`), so the blob's own copy of tinyalsa
-  must treat it specially; the phone's `libtinyalsa.so` is a blob we have no
-  source for. What is certain is the result: `get_buffer_size()` is 8192 = 1024
-  frames and the period is programmed as `Audio IRQ1 CNT = 1024`
-  (**[blob log]**).
+- `period_size` is **derived from the link**, not fixed: the handler asks
+  `pcm_params_get_max(PCM_PARAM_BUFFER_BYTES)` and splits that buffer into the
+  two periods it opens with (**[blob addr]** `AudioALSAPlaybackHandlerNormal::
+  open()` 0x9898c, the division at 0x98bb0-0x98bd8; `NOTES-playback.md` §2).
+  On this phone the link answers 32768 bytes, so the request is 2048 frames of
+  32-bit stereo — the value the phone logs
+  (`PCM_PARAM_BUFFER_BYTES : max=32768`, `mConfig: … period_size = 2048`,
+  **[phone log]**). The `period_size = 268435455` this section used to record
+  was an artefact of the test world answering `0xFFFFFFFF` for that parameter;
+  see `NOTES-playback.md` §5. The replacement computes the same value and keeps
+  the stock arithmetic for `get_buffer_size()` (`period_frames × frame bytes`).
 - The samples the blob hands the kernel are **not** `sample << 16`: a 16-bit
   sample sits in bits 8..23 of the 32-bit word (a sign-extended 24-bit value),
   and on the speaker device the blob sends the mono average of both channels in
@@ -328,10 +359,33 @@ and a second stream on `WIRED_HEADSET` adds
   (**[blob addr]** 0x58e78), and the analog switches come from the XML
   sequences `builtin_Mic_SingleMic` / `headset_mic_input`.
 
-The replacement uses the same PCM device and the same XML sequences, but asks
-the kernel for the client's rate and channel count instead of resampling
-(the link allows 8000-192000 Hz and 1-2 channels), keeping the 20 ms period and
-four periods. That is a deliberate difference, visible in the tests.
+The replacement opens the link with exactly those parameters (48 kHz, two
+channels, `PCM_FORMAT_S32_LE`, 960-frame periods, four periods) and converts
+for the client itself: the high half of each 32-bit sample becomes the 16-bit
+sample, two channels are averaged when the client asked for mono, and the rate
+is converted with `src/resample.c` when the client's is not 48 kHz.  Its
+`get_buffer_size()` stays in the client's terms — one 20 ms period of the
+client's rate and channel count, which is 320 bytes for the phone's 8 kHz mono
+stream and 3840 for 48 kHz stereo (`AudioALSAStreamIn: set() done, sampleRate =
+48000, num_channels = 2, buffer_size=3840`, **[phone log]**).
+
+Round 1 asked the kernel for the client's rate and channel count instead.  The
+link does accept those (nine "normal" rates 8000-48000 Hz, 1-2 channels,
+**kern** `mt_soc_pcm_capture.c:351-355`), but `ConfigAdcI2S()` programs the ADC
+I2S rate from `runtime->rate` (`mt_soc_pcm_capture.c:119-135`) and the stock HAL
+never asks it to run at 8 kHz.  `NOTES-playback.md` section 10.2 has the
+evidence for both.
+
+### 4.3 Rate conversion
+
+`src/resample.c` is a linear interpolator over stereo 16-bit frames with its
+phase carried across calls.  It runs wherever the client's rate is not the
+link's: FM playback (a 44100 Hz link), capture (a 48 kHz link) and the voice
+link.  The stock HAL uses libblisrc, a polyphase converter; the two produce
+different sample values and, occasionally, frame counts that differ by one
+frame (the FM write lengths in the tests).  Nothing that decides what the
+kernel is asked for depends on the converter, and those parts are compared
+exactly.
 
 ---
 
@@ -641,7 +695,8 @@ harness clamp to 1024 are a model, not a kernel answer (see §10).
 | question | how to settle it |
 |---|---|
 | ~~`get_latency()` = 185 for a 23 ms period~~ — settled: the blob divides the byte count `get_buffer_size()` returns by the frame rate, `8192·1000/44100 = 185`; the replacement does the same | n/a (a 48000 Hz stream gives 170 on both sides) |
-| what the phone's `libtinyalsa.so` does with `period_size = 0x0FFFFFFF` | the blob's copy of tinyalsa is a binary; a `pcm_open` trace on a phone, or `strings`/disassembly of `/system/lib/libtinyalsa.so` |
+| ~~what the phone's `libtinyalsa.so` does with `period_size = 0x0FFFFFFF`~~ — settled: nothing asks it. The stock handler computes the period from the link's `buffer_bytes_max` and the phone logs `period_size = 2048`; `0x0FFFFFFF` was the test world's unmodelled `PCM_PARAM_BUFFER_BYTES` divided by 16 (`NOTES-playback.md` §5) | n/a |
+| what `ChooseTargetSampleRate()` does with a client rate the link cannot take (it maps 192000/96000 when `DeviceSupportHifi()` agrees and 44100 above 48000 otherwise, **[blob addr]** 0x988bc-0x98930; the replacement passes the client rate and lets the kernel refuse it) | a phone log of a 96 kHz stream, or `dumpsys media.audio_flinger` with a 96 kHz client |
 | ~~the contents of the speech parameter blocks `0x2f71` (NB), `0x2f73` (WB), `0x2f77` (HAC)~~ — settled: they are the `Audio_Sph`, `Audio_Wb_Sph` and `Audio_HAC_Param` NVRAM records, read through `NVM_GetFileDesc` and framed as `SpeechDriverLAD::SendMessage` frames them; the bytes are the default record `libnvram` creates, and all three frames hash like the blob's | n/a on a unit with the defaults; on another unit the payloads are that unit's records, which is why they are read rather than compiled in |
 | the meaning of `0x2f3c` (the blob sends it when a capture stream opens in a call) and why `0x2f01` carries `0x38` | `0x2f3c` is sent where the blob sends it and with its parameter, but the *name* of the operation is unknown; `0x38` is the uplink gain `ApplyMdUlGain degradeDb = 14` from the NVRAM microphone table, which this HAL does not read — a unit with a different table sets `speech_md_ul_gain` in its `audio.conf` |
 | which `micmode` number belongs to which `audio_source_t` beyond DEFAULT (2) and MIC (6) | sweep `setParameters("input_source=…")` against the blob, as scenario `capture` does for two sources |
@@ -689,25 +744,31 @@ behaviour or declare the bounded difference in `tests/run.sh`.
    `MODE_IN_CALL` is accepted and forced to the voice configuration (16 kHz,
    stereo, S16).  The stock HAL answers `-EINVAL`.  Reason: ask for what the
    framework may send rather than leave a call with no audio.
-6. **Capture rate.** Capture asks the kernel for the client's rate and channel
-   count instead of capturing fixed 48 kHz stereo and resampling in the HAL.
-   Reason: the kernel link supports the range and the client gets the samples
-   directly; the sample values and PCM operations differ from the stock HAL
-   (SPEC.md section 4.2).
-7. **Per-device client counting.** Two output streams on different devices keep
+6. **Rate conversion.** Where the client's rate is not the link's (FM playback
+   at 44100 Hz, capture at 48 kHz, the voice link) the replacement converts
+   with a linear interpolator (`src/resample.c`) where the stock HAL uses
+   libblisrc.  Reason: an open, readable converter; the samples and, by one
+   frame, some write lengths differ from the stock HAL's (section 4.3).
+7. **A modem in EXCEPTION ends signalling.** When the CCCI port answers
+   `ETXTBSY` (the modem crashed, `port_char.c:405-411`) or `ENODEV` (it is
+   booting), the replacement stops writing speech messages for the rest of the
+   call instead of retrying each one.  Reason: nothing can succeed until the
+   modem resets, and the call's audio path is local (`NOTES-playback.md`
+   section 11.1).
+8. **Per-device client counting.** Two output streams on different devices keep
    both paths enabled; the stock HAL tears the first device's path down when a
    second device opens.  Reason: both routes stay usable and no muted-path state
    is left behind.
-8. **Not implemented paths.** FM chip control, BT SCO audio transport,
+9. **Not implemented paths.** FM chip control, BT SCO audio transport,
    compressed offload, voice wake-up, factory test, speech enhancement and
    two-way/BGS recording are not implemented.  Reason: their protocols or
    NVRAM parameters are unknown/absent on this ROM (SPEC.md section 9).
-9. **Stream members.** `start`/`stop` are populated and `get_capture_position`
+10. **Stream members.** `start`/`stop` are populated and `get_capture_position`
    returns `-ENOSYS`; the stock module's old layout has different slots there
    (calling `start`/`stop` crashes it).  Reason: Android 11 stream ABI safety;
    the framework only calls `start`/`stop` for mmap streams, which this HAL
    never advertises.
-10. **Presentation position.** `get_presentation_position` returns `-ENOSYS`
+11. **Presentation position.** `get_presentation_position` returns `-ENOSYS`
     before playback, as the stock HAL does; after playback starts the stock
     value is unknown and not guessed (SPEC.md section 10).
 

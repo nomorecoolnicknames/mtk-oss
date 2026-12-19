@@ -38,6 +38,7 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | gps | the GPS HAL (the position engine mnld/libmnl stays stock) | tested in emulation |
 | fm | libfmcust, libfmjni | tested in emulation |
 | media | libm4u, libbwc | tested in emulation |
+| camera | sensor control and the ISP device of the camera path; the ISP register programs and tuning tables stay closed | first step: tested in emulation, stock-side comparison does not run on this host (its NOTES.md) |
 | lights, sensors | the two HALs | tested in emulation |
 | fgauge, thermal | daemons that have nothing to do on this kernel; they are dropped or replaced by a no-op | tested in emulation |
 | stubs | libaed, libmrdump, libperfservicenative: libraries other blobs import, as stubs | tested in emulation |
@@ -46,8 +47,8 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 phone. All components together build in a LineageOS 18.1 tree. This table will say which phones each
 part has been confirmed on.
 
-Still closed: the Mali GPU driver, camera image processing, the GPS position engine and the
-hardware video codecs. Work on them is going on elsewhere (Panfrost for the Mali-T720, the codec
+Still closed: the Mali GPU driver, camera image processing (see `components/camera/NOTES.md` for what
+is open and what is not), the GPS position engine and the hardware video codecs. Work on them is going on elsewhere (Panfrost for the Mali-T720, the codec
 driver layer) and will land here when it is tested.
 
 ## Using it

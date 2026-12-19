@@ -208,7 +208,62 @@ int main(void) {
     cfg.tigger_mode = TRIGGER_NORMAL;
     ret = ioctl_ret(fd, DISP_IOCTL_TRIGGER_SESSION, &cfg, &err);
     kv("trigger_awake.ret", ret);
+    /* The trigger only records the index (mtk_disp_mgr.c:527-531 ->
+     * gPresentFenceIndex, primary_display.c:6194).  The fence is advanced by
+     * the interface vsync (primary_display.c:4816-4822), and only while
+     * pgc->session_id is set (:4800).  Nothing has set it yet. */
     kv("trigger_awake.present_signalled", fence_signalled(present_fd));
+
+    /* a vsync, with the driver still not knowing which session owns the path */
+    memset(&vs, 0, sizeof(vs));
+    vs.session_id = cfg.session_id;
+    ret = ioctl_ret(fd, DISP_IOCTL_WAIT_FOR_VSYNC, &vs, &err);
+    kv("present_nomode.vsync_ret", ret);
+    kv("present_nomode.vsync_signalled", fence_signalled(present_fd));
+    if (present_fd >= 0) close(present_fd);
+
+    /* say which session the primary display belongs to: set_session_mode() runs
+     * the request through select_session_mode() and then
+     * primary_display_switch_mode(), whose exit assigns pgc->session_id
+     * (mtk_disp_mgr.c:1916-1926, primary_display.c:7188) */
+    {
+        disp_session_config sc;
+
+        memset(&sc, 0, sizeof(sc));
+        sc.type = DISP_SESSION_PRIMARY;
+        sc.device_id = 0;
+        sc.mode = DISP_SESSION_DIRECT_LINK_MODE;
+        sc.session_id = MAKE_DISP_SESSION(DISP_SESSION_PRIMARY, 0);
+        sc.user = SESSION_USER_HWC;
+        ret = ioctl_ret(fd, DISP_IOCTL_SET_SESSION_MODE, &sc, &err);
+        kv("set_session_mode.ret", ret);
+        kv("set_session_mode.errno", err);
+    }
+
+    /* the same two steps again, now that the session is known */
+    memset(&pf, 0, sizeof(pf));
+    pf.session_id = MAKE_DISP_SESSION(DISP_SESSION_PRIMARY, 0);
+    pf.present_fence_fd = (unsigned)-1;
+    ret = ioctl_ret(fd, DISP_IOCTL_GET_PRESENT_FENCE, &pf, &err);
+    kv("present_mode.ret", ret);
+    present_fd = (int)pf.present_fence_fd;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.type = DISP_SESSION_PRIMARY;
+    cfg.session_id = MAKE_DISP_SESSION(DISP_SESSION_PRIMARY, 0);
+    cfg.mode = DISP_SESSION_DIRECT_LINK_MODE;
+    cfg.present_fence_idx = pf.present_fence_index;
+    cfg.dc_type = DISP_OUTPUT_UNKNOWN;
+    cfg.tigger_mode = TRIGGER_NORMAL;
+    ret = ioctl_ret(fd, DISP_IOCTL_TRIGGER_SESSION, &cfg, &err);
+    kv("present_mode.trigger_ret", ret);
+    kv("present_mode.trigger_signalled", fence_signalled(present_fd));
+    memset(&vs, 0, sizeof(vs));
+    vs.session_id = cfg.session_id;
+    ret = ioctl_ret(fd, DISP_IOCTL_WAIT_FOR_VSYNC, &vs, &err);
+    kv("present_mode.vsync_ret", ret);
+    /* primary_display.c:4816-4822: the present timeline is advanced to
+     * gPresentFenceIndex at the vsync */
+    kv("present_mode.vsync_signalled", fence_signalled(present_fd));
     if (present_fd >= 0) close(present_fd);
 
     /* --- blank ---------------------------------------------------------- */

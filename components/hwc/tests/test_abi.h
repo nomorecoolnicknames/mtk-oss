@@ -58,3 +58,6 @@ void hwctap_fence_stats(int* created, int* open_unsignalled, int* open_signalled
 int hwctap_is_ion_fd(int fd);
 int hwctap_fence_id(int fd);
 int hwctap_fence_is_open(int id);
+/* one panel vertical sync: the kernel releases the frame's present fence there
+ * (tests/tap/tap.c, primary_display.c:4790-4822) */
+void hwctap_vsync_tick(void);

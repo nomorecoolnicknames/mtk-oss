@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -55,6 +56,7 @@
 extern "C" {
 #endif
 int property_get(const char* key, char* value, const char* default_value);
+int property_set(const char* key, const char* value);
 #ifdef __cplusplus
 }
 #endif
@@ -90,31 +92,69 @@ static char* ucs2be_hex_to_utf8(const char* hex, int strip_first_word);
 static char* bytes_hex_to_latin1_utf8(const char* hex);
 struct cell_entry;
 static int parse_cell_line(const char* line, int urc_mode, struct cell_entry*** out_pp, int* out_n);
+static int parse_ecsq(const char* line, int ss[16]);
+static int note_ps_capability(const char* line);
 static void free_cell_list(struct cell_entry** pp, int n);
 
 /* ------------------------------------------------------------------ */
 static const struct RIL_EnvSocket* s_env;
 static struct ril_config s_config;
 static ATChannel* s_chan[MAXCHAN];
-static RIL_RadioState s_radioState = RADIO_STATE_UNAVAILABLE;
 static pthread_mutex_t s_requestLock = PTHREAD_MUTEX_INITIALIZER;
 static int s_started;
-static int s_simReady;
-static char s_oper_numeric[16];
-static int s_bandGsm, s_bandUmts, s_bandLte1, s_bandLte2;
-static int s_dial_index;
-static int s_restrictedValid;
-static int s_restrictedState;
-static RIL_CardStatus_v6 s_cachedCard;
-static char s_imsiCache[64];
+
+/* Everything the framework can ask about belongs to one SIM slot: the radio
+ * state, the card, the IMSI, the operator, the restricted state and the
+ * pending STK/broadcast/SMS state.  The stock library keeps the same split
+ * (SPEC.md section 10): one RIL socket per slot, each with its own state. */
+struct slot {
+    RIL_RadioState radioState;
+    int simReady;
+    char operNumeric[16];
+    int restrictedValid;
+    int restrictedState;
+    RIL_CardStatus_v6 card;
+    char imsi[64];
+    int stkRunning;
+    char* stkPendingPayload;
+    int bcastLen;
+};
+static struct slot s_slot[RIL_SOCKET_NUM];
+
+/* The incoming SMS is modem-wide: one message arrives for the modem and
+ * whichever socket acknowledges it consumes the state (stock:
+ * showCurrIncomingSmsType, read at 0x2f29c in requestSMSAcknowledge, is a
+ * single global, so a message that arrived on the first slot's channel is
+ * acknowledged from the second slot's socket as well). */
+static int s_smsIncomingType;
+static int s_pendingSmsPdu;
+
+/* Which slots the modem currently serves, as the AT+EFUN bit mask the stock
+ * sends: bit 0 the first slot, bit 1 the second (SPEC.md section 4). */
+static int s_slotOnMask;
+
+/* The slot whose request is being served.  onRequest holds s_requestLock for
+ * the whole request, and libril gives every socket its own request thread, so
+ * a plain global is stable here. */
+static RIL_SOCKET_ID s_sock = RIL_SOCKET_1;
+
+/* Device-wide caches: one modem, so one IMEI, one IMEISV, one baseband
+ * version, whatever the slot. */
 static char s_imeiCache[64];
 static char s_imeisvCache[64];
 static char s_basebandCache[128];
-static int s_stkRunning;
-static char* s_stkPendingPayload;
-static int s_bcastLen;
-static int s_smsIncomingType;
-static int s_pendingSmsPdu;
+static int s_bandGsm, s_bandUmts, s_bandLte1, s_bandLte2;
+static int s_dial_index;
+
+/* The slot of the request being served. */
+static struct slot* cur_slot(void) {
+    return &s_slot[s_sock];
+}
+
+/* The slot a channel belongs to: each set holds six channels (ril_types.h). */
+static RIL_SOCKET_ID slot_of_channel(RILChannelId id) {
+    return id >= RIL_CHANNEL_OFFSET ? RIL_SOCKET_2 : RIL_SOCKET_1;
+}
 
 /* channel helpers ---------------------------------------------------- */
 static ATChannel* chan_by_id(RILChannelId id) {
@@ -134,13 +174,18 @@ static RILChannelId token_channel(RIL_Token t, RIL_SOCKET_ID sock) {
     return id;
 }
 
+/* a channel of one slot's set: the sets are six channels apart */
+static ATChannel* chan_sel(RIL_SOCKET_ID sock, RILChannelId base) {
+    return chan_by_id((RILChannelId)(base + (sock == RIL_SOCKET_2 ? RIL_CHANNEL_OFFSET : 0)));
+}
+
 /* the channel a request uses: its own if it has one, else CMD_3 of the set */
 static ATChannel* req_channel(RIL_Token t, RIL_SOCKET_ID sock) {
     ATChannel* c = chan_by_id(token_channel(t, sock));
     if (c) return c;
-    c = chan_by_id(sock == RIL_SOCKET_2 ? RIL_CMD2_3 : RIL_CMD_3);
+    c = chan_sel(sock, RIL_CMD_3);
     if (c) return c;
-    return chan_by_id(RIL_CMD_1);
+    return chan_sel(sock, RIL_CMD_1);
 }
 
 static void complete(RIL_Token t, RIL_Errno e, void* data, size_t len) {
@@ -156,20 +201,21 @@ static void unsol(int id, const void* data, size_t len, RIL_SOCKET_ID sock) {
 }
 
 static void emit_restricted_state(int state, RIL_SOCKET_ID sock) {
-    if (s_restrictedValid && s_restrictedState == state) return;
-    s_restrictedValid = 1;
-    s_restrictedState = state;
+    struct slot* sl = &s_slot[sock];
+    if (sl->restrictedValid && sl->restrictedState == state) return;
+    sl->restrictedValid = 1;
+    sl->restrictedState = state;
     unsol(RIL_UNSOL_RESTRICTED_STATE_CHANGED, &state, sizeof(state), sock);
 }
 
-static void emit_sim_status_changed(void) {
-    unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+static void emit_sim_status_changed(RIL_SOCKET_ID sock) {
+    unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, sock);
 }
 
 /* getPINretryCount 0x1f89c: AT+EPINC, +EPINC: four ints (missing fields stay
  * -1), filled into pin1, pin2, puk1, puk2 in that order. */
 static void fetch_pin_retries(RIL_Token t, int out[4]) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     char buf[128];
     char* q;
@@ -302,7 +348,7 @@ static char* stk_decode_ef(const char* r5) {
     return o ? strdup(tmp) : NULL;
 }
 
-static void handle_stk_proactive(const char* payload) {
+static void handle_stk_proactive(const char* payload, RIL_SOCKET_ID sock) {
     int off_cmd, off_r5, cmdtype;
     if (!payload || strlen(payload) < 12) return;
     off_cmd = payload[2] < '8' ? 10 : 12;
@@ -388,14 +434,14 @@ static void handle_stk_proactive(const char* payload) {
             rsp.result = result;
             rsp.ef_id = ef;
             rsp.aid = (char*)(aid ? aid : NULL);
-            unsol(RIL_UNSOL_SIM_REFRESH, &rsp, sizeof(rsp), RIL_SOCKET_1);
+            unsol(RIL_UNSOL_SIM_REFRESH, &rsp, sizeof(rsp), sock);
             free(aidcopy);
             free(ef);
         }
     }
     /* Every +STKPCI: 0 proactive command is also forwarded as the raw payload
      * string to RIL_UNSOL_STK_PROACTIVE_COMMAND (1013). */
-    unsol(RIL_UNSOL_STK_PROACTIVE_COMMAND, payload, strlen(payload), RIL_SOCKET_1);
+    unsol(RIL_UNSOL_STK_PROACTIVE_COMMAND, payload, strlen(payload), sock);
 }
 
 static int hex_nibble(int c) {
@@ -406,7 +452,10 @@ static int hex_nibble(int c) {
 }
 
 static void on_unsol_line(const char* line, void* ctx) {
-    (void)ctx;
+    /* The line arrived on one slot's notification channel; that slot gets the
+     * unsolicited response (SPEC.md section 3). */
+    RIL_SOCKET_ID sock = slot_of_channel((RILChannelId)(intptr_t)ctx);
+    struct slot* sl = &s_slot[sock];
 
     if (!strncmp(line, "+CIEV: 7", 8)) {
         char buf[128], *p;
@@ -415,7 +464,7 @@ static void on_unsol_line(const char* line, void* ctx) {
         p = buf;
         if (at_tok_start(&p) == 0 && at_tok_nextint(&p, &f1) >= 0 && at_tok_nextint(&p, &f2) >= 0 &&
             f2 >= 1 && f2 <= 3) {
-            unsol(RIL_UNSOL_SIM_SMS_STORAGE_FULL, NULL, 0, RIL_SOCKET_1);
+            unsol(RIL_UNSOL_SIM_SMS_STORAGE_FULL, NULL, 0, sock);
         }
         return;
     }
@@ -440,7 +489,7 @@ static void on_unsol_line(const char* line, void* ctx) {
                     out[l + r] = 0;
                 }
             }
-            if (out[0] && (l > 0)) unsol(RIL_UNSOL_NITZ_TIME_RECEIVED, out, 4, RIL_SOCKET_1);
+            if (out[0] && (l > 0)) unsol(RIL_UNSOL_NITZ_TIME_RECEIVED, out, 4, sock);
         }
         return;
     }
@@ -460,7 +509,7 @@ static void on_unsol_line(const char* line, void* ctx) {
                 snprintf(out, sizeof(out), "%02d/%02d/%02d,%02d:%02d:%02d%s", tmv->tm_year % 100,
                          tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour, tmv->tm_min, tmv->tm_sec,
                          rest);
-                unsol(RIL_UNSOL_NITZ_TIME_RECEIVED, out, 4, RIL_SOCKET_1);
+                unsol(RIL_UNSOL_NITZ_TIME_RECEIVED, out, 4, sock);
             }
         }
         return;
@@ -488,7 +537,7 @@ static void on_unsol_line(const char* line, void* ctx) {
             n.number = num;
             if (at_tok_hasmore(&p)) at_tok_nextint(&p, &n.type);
         }
-        unsol(RIL_UNSOL_SUPP_SVC_NOTIFICATION, &n, sizeof(n), RIL_SOCKET_1);
+        unsol(RIL_UNSOL_SUPP_SVC_NOTIFICATION, &n, sizeof(n), sock);
         return;
     }
     if (!strncmp(line, "+CBM:", 5)) {
@@ -497,14 +546,14 @@ static void on_unsol_line(const char* line, void* ctx) {
         snprintf(buf, sizeof(buf), "%s", line);
         p = buf;
         if (at_tok_start(&p) == 0 && at_tok_nextint(&p, &len) >= 0 && len > 0 && len <= 512)
-            s_bcastLen = len;
+            sl->bcastLen = len;
         return;
     }
-    if (s_bcastLen > 0) {
-        int len = s_bcastLen;
-        size_t sl = strlen(line);
-        s_bcastLen = 0;
-        if ((int)sl == 2 * len) {
+    if (sl->bcastLen > 0) {
+        int len = sl->bcastLen;
+        size_t lineLen = strlen(line);
+        sl->bcastLen = 0;
+        if ((int)lineLen == 2 * len) {
             unsigned char* raw = malloc(len);
             int ok = raw != NULL, i;
             for (i = 0; i < len && ok; i++) {
@@ -514,7 +563,7 @@ static void on_unsol_line(const char* line, void* ctx) {
                 else
                     raw[i] = (unsigned char)((h << 4) | l);
             }
-            if (ok) unsol(RIL_UNSOL_RESPONSE_NEW_BROADCAST_SMS, raw, (size_t)len, RIL_SOCKET_1);
+            if (ok) unsol(RIL_UNSOL_RESPONSE_NEW_BROADCAST_SMS, raw, (size_t)len, sock);
             free(raw);
         }
         return;
@@ -528,11 +577,11 @@ static void on_unsol_line(const char* line, void* ctx) {
         p = buf;
         if (at_tok_start(&p) == 0 && at_tok_nextint(&p, &n) >= 0 &&
             at_tok_nextstr(&p, &payload) >= 0 && payload) {
-            if (!s_stkRunning) {
-                free(s_stkPendingPayload);
-                s_stkPendingPayload = strdup(payload);
+            if (!sl->stkRunning) {
+                free(sl->stkPendingPayload);
+                sl->stkPendingPayload = strdup(payload);
             } else {
-                handle_stk_proactive(payload);
+                handle_stk_proactive(payload, sock);
             }
         }
         return;
@@ -541,7 +590,7 @@ static void on_unsol_line(const char* line, void* ctx) {
         struct cell_entry** pp = NULL;
         int n = 0;
         if (parse_cell_line(line, 1, &pp, &n) == 0) {
-            unsol(RIL_UNSOL_CELL_INFO_LIST, pp, (size_t)n * 72, RIL_SOCKET_1);
+            unsol(RIL_UNSOL_CELL_INFO_LIST, pp, (size_t)n * 72, sock);
             free_cell_list(pp, n);
         }
         return;
@@ -565,7 +614,7 @@ static void on_unsol_line(const char* line, void* ctx) {
                     arr[0] = m;
                     arr[1] = decoded;
                     arr[2] = m;
-                    unsol(RIL_UNSOL_ON_USSD, arr, sizeof(arr), RIL_SOCKET_1);
+                    unsol(RIL_UNSOL_ON_USSD, arr, sizeof(arr), sock);
                 }
                 free(decoded);
             }
@@ -596,47 +645,26 @@ static void on_unsol_line(const char* line, void* ctx) {
         arr[2] = s2;
         arr[3] = s3;
         arr[4] = "-1";
-        unsol(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED, arr, sizeof(arr), RIL_SOCKET_1);
-        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+        unsol(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED, arr, sizeof(arr), sock);
+        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, sock);
         return;
     }
     if (!strncmp(line, "+CGREG:", 7) || !strncmp(line, "+CEREG:", 7)) {
-        unsol(RIL_UNSOL_DATA_CALL_LIST_CHANGED, NULL, 0, RIL_SOCKET_1);
+        unsol(RIL_UNSOL_DATA_CALL_LIST_CHANGED, NULL, 0, sock);
         return;
     }
     if (!strncmp(line, "+ECSQ:", 6)) {
-        /* shape of +ECSQ: rssi,ber,rxlev,... - the modem sends 4+ values; the
-         * Only the first two are used for the RIL_SignalStrength_v10 that
-         * libril forwards (GW signalStrength/bitErrorRate). */
-        char buf[128];
-        char* p;
-        int rssi = 99, ber = 99;
-        snprintf(buf, sizeof(buf), "%s", line);
-        p = buf;
-        if (at_tok_start(&p) == 0) {
-            at_tok_nextint(&p, &rssi);
-            at_tok_nextint(&p, &ber);
-        }
-        {
-            RIL_SignalStrength_v10 ss;
-            memset(&ss, 0, sizeof(ss));
-            ss.GW_SignalStrength.signalStrength = rssi;
-            ss.GW_SignalStrength.bitErrorRate = ber;
-            ss.LTE_SignalStrength.rsrp = 0x7fffffff;
-            ss.LTE_SignalStrength.rsrq = 0x7fffffff;
-            ss.LTE_SignalStrength.rssnr = 0x7fffffff;
-            ss.LTE_SignalStrength.cqi = 0x7fffffff;
-            ss.LTE_SignalStrength.timingAdvance = 0x7fffffff;
-            ss.CDMA_SignalStrength.signalStrength = -1;
-            ss.EVDO_SignalStrength.signalStrength = -1;
-            ss.TD_SCDMA_SignalStrength.rscp = 0x7fffffff;
-            unsol(RIL_UNSOL_SIGNAL_STRENGTH, &ss, sizeof(ss), RIL_SOCKET_1);
-        }
+        /* The unsolicited signal strength carries the same 16-int array the
+         * request answers (SPEC.md §16: the blob's 1009 payload is 64 bytes,
+         * built by the same getSingnalStrength 0x26774). */
+        int ss[16];
+        if (parse_ecsq(line, ss) == 0)
+            unsol(RIL_UNSOL_SIGNAL_STRENGTH, ss, sizeof(ss), sock);
         return;
     }
     if (!strncmp(line, "+CPIN:", 6)) {
-        s_simReady = 0;
-        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+        sl->simReady = 0;
+        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, sock);
         return;
     }
     if (!strncmp(line, "+CMT:", 5) || !strncmp(line, "+EIMSCMT:", 9)) {
@@ -647,15 +675,15 @@ static void on_unsol_line(const char* line, void* ctx) {
         return;
     }
     if (!strncmp(line, "+CMTI:", 6)) {
-        unsol(RIL_UNSOL_RESPONSE_NEW_SMS_ON_SIM, NULL, 0, RIL_SOCKET_1);
+        unsol(RIL_UNSOL_RESPONSE_NEW_SMS_ON_SIM, NULL, 0, sock);
         return;
     }
     if (!strncmp(line, "+CDS:", 5)) {
-        unsol(RIL_UNSOL_RESPONSE_NEW_SMS_STATUS_REPORT, NULL, 0, RIL_SOCKET_1);
+        unsol(RIL_UNSOL_RESPONSE_NEW_SMS_STATUS_REPORT, NULL, 0, sock);
         return;
     }
     if (!strncmp(line, "+CIEV:", 6) || !strncmp(line, "+CLIP:", 6) || !strncmp(line, "+CRING", 6)) {
-        unsol(RIL_UNSOL_RESPONSE_CALL_STATE_CHANGED, NULL, 0, RIL_SOCKET_1);
+        unsol(RIL_UNSOL_RESPONSE_CALL_STATE_CHANGED, NULL, 0, sock);
         return;
     }
     if (!strncmp(line, "+CBM:", 5)) {
@@ -672,7 +700,7 @@ static void on_unsol_line(const char* line, void* ctx) {
         if (n >= 4 && n <= 400 && n % 2 == 0) {
             char pdu[412];
             snprintf(pdu, sizeof(pdu), "%s", line);
-            unsol(RIL_UNSOL_RESPONSE_NEW_SMS, pdu, strlen(pdu) + 1, RIL_SOCKET_1);
+            unsol(RIL_UNSOL_RESPONSE_NEW_SMS, pdu, strlen(pdu) + 1, sock);
             s_pendingSmsPdu = 0;
         }
     }
@@ -686,6 +714,12 @@ static void on_unsol_line(const char* line, void* ctx) {
 static const char* s_init_probe[] = {
         "AT+CGDATA=?", "AT+CGDCONT=?", "AT+EGPCAP=?", "AT+EGMR=0,16", "ATE0Q0V1",
 };
+/* The command channel's own list ends at the radio-state query.  The card and
+ * SMS commands the phone trace shows after it (AT+CPIN?, AT+ICCID?,
+ * AT+CSMS=1, AT+CNMI, AT+CPMS) are not part of this list: the blob sends them
+ * from exported hooks that librilmtk calls (bootupGetIccid 0x32699 and
+ * onSmsReady 0x2e589, NOTES-phone.md section 4), so they live in those hooks
+ * here too. */
 static const char* s_init_cmd3[] = {
         "AT+ES3G?", "AT+ES3G?", "AT+CFUN?", "AT+CFUN?", "AT+CFUN?", "AT+EFUN=0", "AT+CFUN?",
 };
@@ -722,7 +756,6 @@ static const char* s_init_urc1[] = {
         "AT+CMER=1,0,0,2,0",
         "AT+ECCP=1",
         "AT+ECSRA?",
-        "AT+CSRA?",
         "AT+EFD=?",
         "AT+EFD=2,0,50",
         "AT+EFD=2,2,50",
@@ -823,21 +856,30 @@ static void send_probe_commands(void) {
     send_list(chan_by_id(RIL_URC), s_init_probe, sizeof(s_init_probe) / sizeof(s_init_probe[0]));
 }
 
-static void send_init_commands(void) {
+/* The logical modem of one slot: the stock library reports one
+ * RIL_RadioCapability per socket, with the slot's own technology mask and
+ * uuid (SPEC.md section 10). */
+static void emit_radio_capability(RIL_SOCKET_ID sock) {
     RIL_RadioCapability rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.version = 1;
+    rc.session = -1;
+    rc.phase = 3;
+    rc.rat = sock == RIL_SOCKET_2 ? s_config.radio_capability_rat_sim2
+                                  : s_config.radio_capability_rat;
+    snprintf(rc.logicalModemUuid, sizeof(rc.logicalModemUuid), "%s",
+             sock == RIL_SOCKET_2 ? s_config.logical_modem_uuid_sim2
+                                  : s_config.logical_modem_uuid);
+    rc.status = 1;
+    unsol(RIL_UNSOL_RADIO_CAPABILITY, &rc, sizeof(rc), sock);
+}
+
+static void send_init_commands(void) {
     ATChannel* u = chan_by_id(RIL_URC);
     unsigned i;
     send_list(chan_by_id(RIL_CMD_3), s_init_cmd3, sizeof(s_init_cmd3) / sizeof(s_init_cmd3[0]));
     if (u) {
-        memset(&rc, 0, sizeof(rc));
-        rc.version = 1;
-        rc.session = -1;
-        rc.phase = 3;
-        rc.rat = s_config.radio_capability_rat;
-        snprintf(rc.logicalModemUuid, sizeof(rc.logicalModemUuid), "%s",
-                 s_config.logical_modem_uuid);
-        rc.status = 1;
-        unsol(RIL_UNSOL_RADIO_CAPABILITY, &rc, sizeof(rc), RIL_SOCKET_1);
+        emit_radio_capability(RIL_SOCKET_1);
         for (i = 0; i < sizeof(s_init_urc1) / sizeof(s_init_urc1[0]); i++) {
             const char* cmd = s_init_urc1[i];
             int rc;
@@ -865,6 +907,22 @@ static void send_init_commands(void) {
                         snprintf(s_imeisvCache, sizeof(s_imeisvCache), "%s", v);
                 }
                 at_response_free(ip);
+            } else if (!strcmp(cmd, "AT+EPSB?")) {
+                ATResponse* ip = NULL;
+                rc = at_send_command_singleline(u, cmd, "+EPSB:", &ip);
+                if (rc >= 0 && at_response_count(ip) > 0)
+                    note_ps_capability(at_response_line(ip, 0));
+                at_response_free(ip);
+            } else if (!strcmp(cmd, "AT+ECSRA?")) {
+                ATResponse* ip = NULL;
+                rc = at_send_command_singleline(u, cmd, "+ECSRA:", &ip);
+                if (rc >= 0 && at_response_count(ip) > 0) {
+                    at_response_free(ip);
+                    ip = NULL;
+                    rc = at_send_command(u, "AT+CSRA?");
+                    if (rc < 0) LOGI("startup: AT+CSRA? failed");
+                }
+                at_response_free(ip);
             } else if (!strcmp(cmd, "AT+CGMR")) {
                 ATResponse* ip = NULL;
                 rc = at_send_command_singleline(u, cmd, "+CGMR:", &ip);
@@ -889,9 +947,17 @@ static void send_init_commands(void) {
         }
     }
     send_list(chan_by_id(RIL_URC2), s_init_urc2, sizeof(s_init_urc2) / sizeof(s_init_urc2[0]));
+    /* Both slots come up on the same modem: the capability of the second one
+     * and then the radio state of each, which libril turns into one
+     * RIL_CONNECTED (1019) per socket. */
+    emit_radio_capability(RIL_SOCKET_2);
+    /* Only the first slot is taken to OFF here.  The second one stays
+     * UNAVAILABLE until the framework powers it, which is what the stock
+     * transcript shows (socket 2: one radio-state change at start-up, then
+     * one per power request). */
     {
         RIL_RadioState st = RADIO_STATE_OFF;
-        s_radioState = RADIO_STATE_OFF;
+        s_slot[RIL_SOCKET_1].radioState = RADIO_STATE_OFF;
         unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st), RIL_SOCKET_1);
         unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
     }
@@ -928,10 +994,22 @@ static void* startup_thread(void* arg) {
 /* ------------------------------------------------------------------ */
 /* request handlers                                                   */
 
-static int fetch_card_status(RIL_CardStatus_v6* cs);
+static int fetch_card_status(RIL_SOCKET_ID sock, RIL_CardStatus_v6* cs);
 static void requestRadioPower(int request, void* data, size_t datalen, RIL_Token t) {
+    struct slot* sl = cur_slot();
+    static const char* ctx_cmds[] = {
+            "AT+EGMR=0,16",
+            "AT+CGPRCO=0,\"\",\"\",\"\",\"\",2,1,1,0,1",
+            "AT+CGDCONT=0,\"IP\",\"\",,0,0",
+    };
+    const int bit = (s_sock == RIL_SOCKET_2) ? 2 : 1;
     int on = 0;
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    unsigned i;
+    /* The modem is one, so its power and SIM state are set on the first
+     * slot's command channel whatever socket asked. */
+    ATChannel* c = chan_sel(RIL_SOCKET_1, RIL_CMD_3);
+    ATChannel* poll;
+    char cmd[32];
     (void)request;
 
     if (datalen >= sizeof(int) && data) on = *(int*)data;
@@ -939,49 +1017,80 @@ static void requestRadioPower(int request, void* data, size_t datalen, RIL_Token
         complete(t, RIL_E_RADIO_NOT_AVAILABLE, NULL, 0);
         return;
     }
-    /* Power-on brings the modem up and rescans the SIM on the request's
-     * channel (SPEC.md §4). */
+    if (at_send_command(c, "AT+EGFB=0,1") < 0) {
+        complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+        return;
+    }
     if (on) {
-        static const char* on_cmds[] = {
-                "AT+EGFB=0,1",
-                "AT+EGTYPE=2",
-                "AT+EGMR=0,16",
-                "AT+CGPRCO=0,\"\",\"\",\"\",\"\",2,1,1,0,1",
-                "AT+CGDCONT=0,\"IP\",\"\",,0,0",
-                "AT+EFUN=1",
-                "AT+CPIN?",
-                "AT+EPINC",
-        };
-        unsigned i;
-        for (i = 0; i < sizeof(on_cmds) / sizeof(on_cmds[0]); i++) {
-            if (at_send_command(c, on_cmds[i]) < 0) {
+        s_slotOnMask |= bit;
+        if (s_sock == RIL_SOCKET_1) {
+            /* The data-capable slot also prepares the default PDP context. */
+            if (at_send_command(c, "AT+EGTYPE=2") < 0) {
                 complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
                 return;
             }
-            if (!strcmp(on_cmds[i], "AT+EGTYPE=2")) unsol(3046, NULL, 0, RIL_SOCKET_1);
-            if (!strcmp(on_cmds[i], "AT+EFUN=1")) {
-                RIL_RadioState st = RADIO_STATE_ON;
-                s_radioState = RADIO_STATE_ON;
-                unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st), RIL_SOCKET_1);
-                unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+            unsol(3046, NULL, 0, s_sock);
+        }
+        if (s_sock == RIL_SOCKET_1) {
+            for (i = 0; i < sizeof(ctx_cmds) / sizeof(ctx_cmds[0]); i++) {
+                if (at_send_command(c, ctx_cmds[i]) < 0) {
+                    complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+                    return;
+                }
             }
         }
     } else {
-        RIL_RadioState st = RADIO_STATE_OFF;
-        emit_restricted_state(0, RIL_SOCKET_1);
-        if (at_send_command(c, "AT+EFUN=0") < 0) {
-            complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
-            return;
+        s_slotOnMask &= ~bit;
+        if (s_slotOnMask) {
+            /* The modem stays up for the other slot: clear this slot's
+             * context before switching it off (SPEC.md section 4). */
+            for (i = 0; i < sizeof(ctx_cmds) / sizeof(ctx_cmds[0]); i++) {
+                if (at_send_command(c, ctx_cmds[i]) < 0) {
+                    complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+                    return;
+                }
+            }
         }
-        s_radioState = RADIO_STATE_OFF;
-        unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st), RIL_SOCKET_1);
-        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+    }
+    snprintf(cmd, sizeof(cmd), "AT+EFUN=%d", s_slotOnMask);
+    if (at_send_command(c, cmd) < 0) {
+        complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+        return;
+    }
+    {
+        RIL_RadioState st = on ? RADIO_STATE_ON : RADIO_STATE_OFF;
+        sl->radioState = st;
+        if (!on) emit_restricted_state(0, s_sock);
+        unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st), s_sock);
+        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, s_sock);
+    }
+    if (on) {
+        if (s_sock == RIL_SOCKET_2) {
+            /* Switching the modem to the second SIM makes the stock send
+             * RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED (1019) twice to that
+             * socket: the transcript has two 1019 back to back right after
+             * AT+EFUN=3, one of them from the radio-state change below and
+             * one more from the card the modem has just been switched to. */
+            unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, s_sock);
+        }
+        /* Rescan the card on the slot's own channel: the second slot's card
+         * is read on its notification channel, the first slot's on the
+         * request's channel (SPEC.md section 4).  The stock follows a card
+         * query that found a card with AT+EPINC (the card type) and leaves it
+         * out when the query failed, which is what a card-less phone shows. */
+        poll = s_sock == RIL_SOCKET_2 ? chan_sel(RIL_SOCKET_2, RIL_URC) : c;
+        if (poll) {
+            ATResponse* cp = NULL;
+            if (at_send_command_singleline(poll, "AT+CPIN?", "+CPIN:", &cp) == 0)
+                at_send_command(poll, "AT+EPINC");
+            at_response_free(cp);
+        }
     }
     complete(t, RIL_E_SUCCESS, NULL, 0);
 }
 
-static int fetch_card_status(RIL_CardStatus_v6* cs) {
-    ATChannel* c = s_chan[RIL_CMD_3];
+static int fetch_card_status(RIL_SOCKET_ID sock, RIL_CardStatus_v6* cs) {
+    ATChannel* c = chan_sel(sock, RIL_CMD_3);
     ATResponse* p = NULL;
     int err;
     memset(cs, 0, sizeof(*cs));
@@ -1012,7 +1121,7 @@ static int fetch_card_status(RIL_CardStatus_v6* cs) {
                 cs->applications[0].pin1 = RIL_PINSTATE_UNKNOWN;
                 cs->applications[0].pin2 = RIL_PINSTATE_UNKNOWN;
                 cs->num_applications = 1;
-                s_simReady = 1;
+                s_slot[sock].simReady = 1;
             } else if (state && (!strcmp(state, "SIM PIN") || !strcmp(state, "SIM PIN2"))) {
                 cs->card_state = RIL_CARDSTATE_PRESENT;
                 cs->universal_pin_state = RIL_PINSTATE_ENABLED_NOT_VERIFIED;
@@ -1043,7 +1152,8 @@ static int fetch_card_status(RIL_CardStatus_v6* cs) {
 }
 
 static void requestGetSimStatus(RIL_Token t) {
-    ATChannel* c = chan_by_id(RIL_CMD_3);
+    struct slot* sl = cur_slot();
+    ATChannel* c = chan_sel(s_sock, RIL_CMD_3);
     static const char* sim_cmds[] = {
             "AT+ETESTSIM?", "AT+CRSM=192,12032,0,0,0", "AT+CLCK=\"SC\",2", "AT+CLCK=\"FD\",2",
             "AT+EPINC",     "AT+ESIMAPP=0, 0",
@@ -1051,8 +1161,15 @@ static void requestGetSimStatus(RIL_Token t) {
     unsigned i;
     int sc_lock = -1, fd_lock = -1;
     int retries[4] = {-1, -1, -1, -1};
-    emit_restricted_state(0, RIL_SOCKET_1);
-    fetch_card_status(&s_cachedCard);
+    emit_restricted_state(0, s_sock);
+    fetch_card_status(s_sock, &sl->card);
+    /* Nothing but the AT+CPIN? above goes to the modem while the slot has no
+     * card: the stock transcript for a card-less phone has no AT+CRSM, no
+     * AT+CLCK, no AT+EPINC and no AT+ESIMAPP (NOTES-phone.md). */
+    if (sl->card.card_state != RIL_CARDSTATE_PRESENT) {
+        complete(t, RIL_E_SUCCESS, &sl->card, sizeof(sl->card));
+        return;
+    }
     for (i = 0; i < sizeof(sim_cmds) / sizeof(sim_cmds[0]); i++) {
         if (!c) break;
         if (i == 2 || i == 3) {
@@ -1077,9 +1194,9 @@ static void requestGetSimStatus(RIL_Token t) {
             at_send_command(c, sim_cmds[i]);
         }
     }
-    if (s_cachedCard.card_state == RIL_CARDSTATE_PRESENT && s_cachedCard.num_applications > 0 &&
-        s_cachedCard.applications[0].app_state == RIL_APPSTATE_READY) {
-        RIL_AppStatus* app = &s_cachedCard.applications[0];
+    if (sl->card.card_state == RIL_CARDSTATE_PRESENT && sl->card.num_applications > 0 &&
+        sl->card.applications[0].app_state == RIL_APPSTATE_READY) {
+        RIL_AppStatus* app = &sl->card.applications[0];
         /* correctPinStatus 0x20888 on READY: value 0 -> disabled, value 1
          * -> verified (2 for SC/pin1, 1 for FD/pin2), anything else unknown. */
         if (sc_lock == 0)
@@ -1095,10 +1212,10 @@ static void requestGetSimStatus(RIL_Token t) {
         else
             app->pin2 = RIL_PINSTATE_UNKNOWN;
     }
-    if (retries[1] == 0 && s_cachedCard.num_applications > 0)
-        s_cachedCard.applications[0].pin2 =
+    if (retries[1] == 0 && sl->card.num_applications > 0)
+        sl->card.applications[0].pin2 =
                 retries[3] == 0 ? RIL_PINSTATE_ENABLED_PERM_BLOCKED : RIL_PINSTATE_ENABLED_BLOCKED;
-    complete(t, RIL_E_SUCCESS, &s_cachedCard, sizeof(s_cachedCard));
+    complete(t, RIL_E_SUCCESS, &sl->card, sizeof(sl->card));
 }
 
 static void requestGetImei(RIL_Token t) {
@@ -1138,7 +1255,7 @@ static void requestGetRadioCapability(RIL_Token t) {
 /* TTY mode 80 sends AT+CTMCALL=<mode>; 81 has no stock handler and stays
  * unsupported (SPEC.md §19). */
 static void requestSetTtyMode(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[32];
     int mode = data ? *(int*)data : 0;
 
@@ -1153,7 +1270,7 @@ static void requestSetTtyMode(RIL_Token t, void* data) {
 /* STK envelope 69 / terminal response 70: one hex string, no response data
  * (SPEC.md §19). */
 static void requestStkSendEnvelope(RIL_Token t, void* data, int terminal) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char* hex = data;
     char cmd[640];
     int rc;
@@ -1170,7 +1287,7 @@ static void requestStkSendEnvelope(RIL_Token t, void* data, int terminal) {
 /* STK call setup 71 maps the accept/reject value to the stock AT+STKCALL
  * commands, including the no-cached-TR branch (SPEC.md §19). */
 static void requestStkCallSetup(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int cmd = data ? *(int*)data : -1;
     char buf[64];
     int rc;
@@ -1203,7 +1320,7 @@ static void requestStkCallSetup(RIL_Token t, void* data) {
 /* STK envelope with status 107 sends AT+CUSATE and expects a data line and an
  * optional SW line (SPEC.md §19). */
 static void requestStkSendEnvelopeWithStatus(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char* hex = data;
     ATResponse* p = NULL;
     char cmd[640];
@@ -1249,11 +1366,12 @@ static void requestStkSendEnvelopeWithStatus(RIL_Token t, void* data) {
 }
 
 static void requestReportStkServiceIsRunning(RIL_Token t) {
-    s_stkRunning = 1;
-    if (s_stkPendingPayload) {
-        char* payload = s_stkPendingPayload;
-        s_stkPendingPayload = NULL;
-        handle_stk_proactive(payload);
+    struct slot* sl = cur_slot();
+    sl->stkRunning = 1;
+    if (sl->stkPendingPayload) {
+        char* payload = sl->stkPendingPayload;
+        sl->stkPendingPayload = NULL;
+        handle_stk_proactive(payload, s_sock);
         free(payload);
     }
     complete(t, RIL_E_SUCCESS, NULL, 0);
@@ -1264,7 +1382,8 @@ static void requestReportStkServiceIsRunning(RIL_Token t) {
  * responses carry one int, the remaining attempts for the credential the
  * operation touched (or -1 from AT+EPINC when the modem did not send it). */
 static void requestSimSecurity(RIL_Token t, void* data, size_t datalen, int op) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    struct slot* sl = cur_slot();
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[128];
     const char** p = data;
     int nstr = (int)(datalen / sizeof(char*));
@@ -1361,7 +1480,7 @@ static void requestSimSecurity(RIL_Token t, void* data, size_t datalen, int op) 
         at_response_free(q);
     }
     if (op == 0 || op == 2) {
-        emit_sim_status_changed();
+        emit_sim_status_changed(s_sock);
         (void)query_cpin_state(c);
         {
             ATResponse* q = NULL;
@@ -1373,12 +1492,12 @@ static void requestSimSecurity(RIL_Token t, void* data, size_t datalen, int op) 
     } else if (op == 4 || op == 5) {
         /* no unsolicited status change for these types */
     }
-    s_simReady = 1;
+    sl->simReady = 1;
     complete_int(t, RIL_E_SUCCESS, ret);
 }
 
 static void requestEnterNetworkDepersonalization(RIL_Token t, void* data, size_t datalen) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char** p = data;
     char cmd[128];
     int st;
@@ -1390,16 +1509,16 @@ static void requestEnterNetworkDepersonalization(RIL_Token t, void* data, size_t
     }
     st = query_cpin_state(c);
     if (!((st >= 0xa && st <= 0xe) || (st >= 0x17 && st <= 0x1b))) {
-        emit_sim_status_changed();
+        emit_sim_status_changed(s_sock);
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
     snprintf(cmd, sizeof(cmd), "AT+CPIN=\"%s\"", p[0] ? p[0] : "");
     ok = at_send_command(c, cmd) == 0;
     if (ok) {
-        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, s_sock);
     }
-    emit_sim_status_changed();
+    emit_sim_status_changed(s_sock);
     if (ok)
         complete_int(t, RIL_E_SUCCESS, 0);
     else
@@ -1410,7 +1529,7 @@ static void requestEnterNetworkDepersonalization(RIL_Token t, void* data, size_t
  * 5 strings).  callBarFacToServiceCodeStrings maps the 3GPP facility word to
  * the service code table; the common SC/FD/PN/... facilities use AT+CLCK. */
 static void requestFacilityLock(RIL_Token t, void* data, size_t datalen, int set) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char** p = data;
     int nstr = (int)(datalen / sizeof(char*));
     char cmd[160];
@@ -1469,7 +1588,7 @@ static void requestFacilityLock(RIL_Token t, void* data, size_t datalen, int set
 }
 
 static void requestChangeBarringPassword(RIL_Token t, void* data, size_t datalen) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char** p = data;
     int nstr = (int)(datalen / sizeof(char*));
     char cmd[192];
@@ -1502,7 +1621,8 @@ static void requestChangeBarringPassword(RIL_Token t, void* data, size_t datalen
 }
 
 static void requestGetImsi(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    struct slot* sl = cur_slot();
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     char buf[64];
     char *q, *imsi;
@@ -1519,62 +1639,185 @@ static void requestGetImsi(RIL_Token t) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    snprintf(s_imsiCache, sizeof(s_imsiCache), "%s", imsi);
-    complete(t, RIL_E_SUCCESS, s_imsiCache, strlen(s_imsiCache) + 1);
+    snprintf(sl->imsi, sizeof(sl->imsi), "%s", imsi);
+    complete(t, RIL_E_SUCCESS, sl->imsi, strlen(sl->imsi) + 1);
     at_response_free(p);
 }
 
+/* Request 19's answer and the unsolicited shape share this parser; the helper
+ * below publishes the modem's PS baseband capability, which convert_3g_rssi
+ * reads back exactly as the stock library does. */
+static int note_ps_capability(const char* line) {
+    char buf[64], *q;
+    int v = 0;
+
+    snprintf(buf, sizeof(buf), "%s", line ? line : "");
+    q = buf;
+    if (at_tok_start(&q) < 0 || at_tok_nextint(&q, &v) < 0) return -1;
+    {
+        char value[16];
+        snprintf(value, sizeof(value), "%d", v);
+        property_set("gsm.baseband.capability", value);
+    }
+    return v;
+}
+
+/* convert3GRssiValue 0x26630: a 3G RSCP/ECNO pair becomes the 0..31 "rssi"
+ * the framework reads.  Which of the two mappings applies depends on
+ * `gsm.baseband.capability`, a bit mask the stock library itself publishes
+ * from the modem's AT+EPSB? answer (it writes the property in its AT+EPSB?
+ * handler; the value on this phone is 503 = 0x1f7). */
+static int convert_3g_rssi(int rscp, int ecno) {
+    char value[PROPERTY_VALUE_MAX];
+    int cap, has_ecno, has_rscp;
+
+    value[0] = 0;
+    property_get("gsm.baseband.capability", value, "0");
+    cap = atoi(value);
+    has_ecno = (cap & 4) ? 1 : 0;
+    has_rscp = has_ecno ? 0 : ((cap >> 3) & 1);
+    if (has_rscp) {
+        int v = rscp / 4;
+        if (v >= -51) return 31;
+        if (v >= -75) return ((v + 75) * 15) / 24 + 16;
+        if (v >= -85) return ((v + 85) * 7) / 9 + 8;
+        if (v >= -95) return (v + 95) / 3 + 4;
+        if (v >= -108) return (v + 108) / 6 + 1;
+        return 0;
+    }
+    if (!has_ecno) return 0;
+    {
+        int rscp4 = rscp / 4;
+        int ecno4 = ecno / 4;
+        int level = (ecno4 + 25) + ((rscp4 + 120) / 8);
+
+        if (level > 31) level = 31;
+        if (level <= 8) return level;
+        if (rscp4 < -104) return 8;
+        if (rscp4 < -88) return level < 15 ? 8 : 11;
+        if (rscp4 + 72 >= 0) return level;
+        if (level <= 11) return 8;
+        return level < 15 ? 11 : 14;
+    }
+}
+
+/* getSingnalStrength 0x26774: the 16-int RIL_SignalStrength array the stock
+ * library answers and the shape of its RIL_UNSOL_SIGNAL_STRENGTH.
+ *
+ * `+ECSQ: <rssi>,<ber>,<rscp/rsrq>,<ecio/rsrp>,<act>,...`; the first three
+ * integers are required, the fourth and fifth default to 0, and the extended
+ * form (the one this modem sends) carries four more.  Field 8 says which radio
+ * the values belong to and selects the validation and the conversion. */
 static int parse_ecsq(const char* line, int ss[16]) {
-    char buf[160];
+    char buf[192];
     char* q;
-    int rssi = 99, ber = 99, v3 = 0, v4 = 0, v5 = 0;
+    int have_more;
+
     memset(ss, 0, 16 * sizeof(int));
     snprintf(buf, sizeof(buf), "%s", line ? line : "");
     q = buf;
     if (at_tok_start(&q) < 0) return -1;
-    at_tok_nextint(&q, &rssi);
-    at_tok_nextint(&q, &ber);
-    at_tok_nextint(&q, &v3);
-    at_tok_nextint(&q, &v4);
-    at_tok_nextint(&q, &v5);
-    ss[0] = rssi;
-    ss[1] = ber;
-    ss[0x34 / 4] = v3;
-    ss[0x38 / 4] = v4;
-    ss[0x3c / 4] = v5;
-    ss[0x1c / 4] = 99;
-    ss[0x20 / 4] = 0x7fffffff;
-    ss[0x24 / 4] = 0x7fffffff;
-    ss[0x28 / 4] = 0;
-    ss[0x2c / 4] = 0x7fffffff;
-    if (at_tok_hasmore(&q)) {
-        int a, b, c2, d;
-        if (at_tok_nextint(&q, &a) >= 0) ss[0x24 / 4] = -(a / 4);
-        if (at_tok_nextint(&q, &b) >= 0) ss[0x20 / 4] = -(b / 4);
-        if (at_tok_nextint(&q, &c2) >= 0) ss[0x10 / 4] = c2;
-        if (at_tok_nextint(&q, &d) >= 0) {
-            int val = d;
-            if (val == 0x7fff)
-                val = 0x7fffffff;
-            else if (val > 120)
-                val = 120;
-            else if (val < -120)
-                val = -120;
-            if (val != 0x7fffffff) val = -val * 10 / 4;
-            ss[0x28 / 4] = val;
+    if (at_tok_nextint(&q, &ss[0]) < 0) return -1;   /* rssi / rsrq / rscp */
+    if (at_tok_nextint(&q, &ss[1]) < 0) return -1;   /* ber / rsrp / ecno */
+    if (at_tok_nextint(&q, &ss[13]) < 0) return -1;
+    if (at_tok_nextint(&q, &ss[14]) < 0) ss[14] = 0;
+    if (at_tok_nextint(&q, &ss[15]) < 0) ss[15] = 0;
+    ss[11] = 0x7fffffff;
+    ss[7] = 99;
+
+    have_more = at_tok_hasmore(&q) ? 1 : 0;
+    if (have_more) {
+        if (at_tok_nextint(&q, &ss[9]) < 0) return -1;
+        ss[9] = -(ss[9] / 4);
+        if (at_tok_nextint(&q, &ss[8]) < 0) return -1;
+        ss[8] = -(ss[8] / 4);
+        if (at_tok_nextint(&q, &ss[4]) < 0) return -1;  /* act */
+        if (at_tok_nextint(&q, &ss[10]) < 0) {
+            ss[10] = 0x7fffffff;
+        } else if (ss[10] == 0x7fff) {
+            ss[10] = 0x7fffffff;
+        } else {
+            int v = ss[10];
+            if (v > 120) v = 120;
+            if (v < -80) v = -80;
+            ss[10] = (v * 10) / 4;
         }
     }
-    ss[0x30 / 4] = 1;
-    return 0;
+
+    if (!have_more) {
+        if (ss[0] > 31 && ss[0] != 99) {
+            LOGI("Recevice an invalid value from modem for <rssi>");
+            return -1;
+        }
+        if (ss[1] > 7 && ss[1] != 99) {
+            LOGI("Recevice an invalid value from modem for <ber>");
+            return -1;
+        }
+        ss[9] = 0x7fffffff;
+        ss[8] = 0x7fffffff;
+        ss[12] = 1;
+        return 0;
+    }
+    if (ss[4] == 1 || ss[4] == 3) {
+        /* 2G/GPRS: the first field is the RX level in dBm. */
+        if (ss[0] > 63) {
+            LOGI("Recevice an invalid value from modem for <rxlevel>");
+            return -1;
+        }
+        if (ss[1] > 7 && ss[1] != 99) {
+            LOGI("Recevice an invalid value from modem for <ber>");
+            return -1;
+        }
+        ss[0] = (ss[0] >> 1) + 1;
+        ss[12] = 1;
+        return 0;
+    }
+    if (ss[4] == 2 || (ss[4] >= 4 && ss[4] <= 6)) {
+        /* WCDMA: RSCP and ECNO become the 0..31 rssi, and the RSCP the
+         * framework later reads back is derived from the raw level. */
+        int raw;
+        if (ss[0] > 0x60) {
+            LOGI("Recevice an invalid value from modem for <rscp>");
+            return -1;
+        }
+        if (ss[1] > 0x31 && ss[1] != 0xff) {
+            LOGI("Recevice an invalid value from modem for <ecno>");
+            return -1;
+        }
+        raw = ss[0];
+        ss[0] = convert_3g_rssi(ss[14], ss[15]);
+        ss[14] = (raw - 0x79) * 4;
+        ss[9] = 0x7fffffff;
+        ss[8] = 0x7fffffff;
+        ss[12] = 1;
+        return 0;
+    }
+    if (ss[4] == 7) {
+        /* LTE: the first two fields are rsrq and rsrp. */
+        if (ss[0] > 0x22 && ss[0] != 0xff) {
+            LOGI("Recevice an invalid value from modem for <rsrq>");
+            return -1;
+        }
+        ss[7] = ss[1] - 0x8d;
+        if (ss[1] > 0x61) {
+            LOGI("Recevice an invalid value from modem for <rsrp>");
+            return -1;
+        }
+        ss[12] = 1;
+        return 0;
+    }
+    LOGI("Recevice an invalid value from modem for <act>");
+    return -1;
 }
 
 static void requestSignalStrength(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int ss[16];
 
     /* Signal strength response is 16 ints; SPEC.md §16. */
-    if (!c || at_send_command_singleline(c, "AT+ECSQ", "+ECSQ:", &p) < 0) {
+    if (!c || at_send_command_singleline(c, "AT+ECSQ", "+ECSQ:", &p) < 0 ||
+        at_response_count(p) < 1) {
         at_response_free(p);
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -1588,112 +1831,280 @@ static void requestSignalStrength(RIL_Token t) {
     complete(t, RIL_E_SUCCESS, ss, sizeof(ss));
 }
 
-/* RIL_REQUEST_VOICE_REGISTRATION_STATE / DATA_REGISTRATION_STATE.
- * Registration state answers 4 strings for voice and 6 for data: stat, lac,
- * cid, mapped AcT, and for data cause_type/reject_cause (SPEC.md §16). */
+/* RIL_REQUEST_VOICE_REGISTRATION_STATE / RIL_REQUEST_DATA_REGISTRATION_STATE
+ * (requestRegistrationState 0x29ac4 and requestGprsRegistrationState 0x295d0).
+ *
+ * The reply is "+CREG: <n>,<stat>[,<lac>,<cid>,<act>,...]".  With reporting
+ * mode 3 the modem echoes the mode as the first integer, and the stock only
+ * reads the cell fields when the state it derived is one of the two "the
+ * modem has a cell" values (1 or 5, i.e. (stat & ~4) == 1); otherwise the
+ * answer is the state alone with "-1" for the location and 0 for the radio
+ * technology.  The observed answers for "+CREG: 3,<stat>" are in
+ * NOTES-phone.md.
+ *
+ * The voice answer also has a vendor tail: after the four standard fields the
+ * blob sends nine empty strings and a "0" (14 strings in all), which is what
+ * the framework's 1.x radio HAL expects from this vendor library.
+ *
+ * Unlike the earlier round the data path asks AT+PSBEARER? after AT+CGREG?
+ * again, but only when the modem reports a cell, which is the condition the
+ * blob uses (0x2985e); with no cell the phone sends neither command.
+ */
 static const int s_act_map[8] = {1, 1, 3, 2, 9, 10, 11, 14};
 
+/* convertRegState 0x265d8: the modem's registration state becomes the one the
+ * framework knows, with the emergency-only bit set for every state in which
+ * the phone can still place an emergency call.  The table was read off the
+ * blob by answering one stat at a time (NOTES-phone.md). */
+static int convert_reg_state(int stat) {
+    switch (stat) {
+        case 0: return 10;
+        case 2: return 12;
+        case 3: return 13;
+        case 4: return 14;
+        case 6: return 1;
+        case 7: return 5;
+        case 8: return 10;
+        case 9: return 1;
+        case 10: return 5;
+        default: return stat;
+    }
+}
+
 static void requestRegistrationState(RIL_Token t, int data_reg) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     const char* cmd = data_reg ? "AT+CGREG?" : "AT+CREG?";
     const char* prefix = data_reg ? "+CGREG:" : "+CREG:";
-    char n[6][32];
-    char* res[6];
-    int i, count = data_reg ? 6 : 4;
+    char f[14][32];
+    char* res[14];
+    int i, count = data_reg ? 6 : 14;
+    int nreg = 0, stat = -1, lac = -1, cid = -1, act = -1, cause = 0, reject = 0;
+    int extended = 0;
 
-    if (!c || at_send_command_singleline(c, cmd, prefix, &p) < 0) {
+    if (!c || at_send_command_singleline(c, cmd, prefix, &p) < 0 ||
+        at_response_count(p) < 1) {
         at_response_free(p);
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    if (data_reg) at_send_command(c, "AT+PSBEARER?");
-    memset(n, 0, sizeof(n));
     {
         char buf[160];
         char* q;
-        int nreg = 0, stat = 0, lac = 0, cid = 0, act = -1;
-        int cause_type = 0, reject_cause = 0;
         snprintf(buf, sizeof(buf), "%s", at_response_line(p, 0));
         q = buf;
-        if (at_tok_start(&q) == 0 && at_tok_nextint(&q, &nreg) >= 0 &&
-            at_tok_nextint(&q, &stat) >= 0) {
-            if (at_tok_hasmore(&q)) at_tok_nexthexint(&q, &lac);
-            if (at_tok_hasmore(&q)) at_tok_nexthexint(&q, &cid);
-            if (at_tok_hasmore(&q)) at_tok_nextint(&q, &act);
-            if (at_tok_hasmore(&q)) at_tok_nextint(&q, &cause_type);
-            if (at_tok_hasmore(&q)) at_tok_nextint(&q, &reject_cause);
+        if (at_tok_start(&q) < 0 || at_tok_nextint(&q, &nreg) < 0 ||
+            at_tok_nextint(&q, &stat) < 0 || stat > 10) {
+            LOGI("The value in the field <stat> is not valid: %d", stat);
+            at_response_free(p);
+            complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+            return;
         }
-        snprintf(n[0], sizeof(n[0]), "%d", stat);
-        snprintf(n[1], sizeof(n[1]), "%x", lac);
-        snprintf(n[2], sizeof(n[2]), "%x", cid);
-        if (act >= 0 && act < 8)
-            snprintf(n[3], sizeof(n[3]), "%d", s_act_map[act]);
-        else
-            snprintf(n[3], sizeof(n[3]), "%d", act < 0 ? 0 : act);
-        snprintf(n[4], sizeof(n[4]), "%d", cause_type);
-        snprintf(n[5], sizeof(n[5]), "%d", reject_cause);
+        if (!data_reg) stat = convert_reg_state(stat);
+        /* Mode 3 echoes the mode; the stock only looks at the location when
+         * the converted state says there is a cell. */
+        if (nreg == 3) {
+            extended = (stat & ~4) == 1;
+            if (!extended) LOGI("dontChangeFormat=0");
+        } else {
+            extended = 1;
+        }
+        if (extended && at_tok_hasmore(&q)) {
+            int ok = 1;
+            if (at_tok_nexthexint(&q, &lac) < 0 || lac > 0xffff || lac < 0) ok = 0;
+            if (ok && at_tok_nexthexint(&q, &cid) < 0) ok = 0;
+            if (ok && at_tok_hasmore(&q)) at_tok_nextint(&q, &act);
+            if (ok && at_tok_hasmore(&q)) at_tok_nextint(&q, &cause);
+            if (ok && at_tok_hasmore(&q)) at_tok_nextint(&q, &reject);
+            if (!ok) {
+                LOGI("The value in the field <lac> or <stat> is not valid. <stat>:%d", stat);
+                at_response_free(p);
+                complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+                return;
+            }
+        }
     }
     at_response_free(p);
-    for (i = 0; i < count; i++) res[i] = n[i];
+    p = NULL;
+    if (data_reg && extended) {
+        /* Once the modem reports a cell the stock's data path frees the
+         * AT+CGREG? answer and asks AT+PSBEARER? (blob 0x2985e-0x29888,
+         * requestGprsRegistrationState).  When that reply carries a line the
+         * stock takes the radio technology from it through a table lookup at
+         * 0x298de; that table is not decoded, so the CGREG <act> is kept and
+         * the reply is only logged.  A modem that answers OK alone - the
+         * phone and the emulated one - leaves the CGREG value in place, which
+         * is what the blob does with no <line>. */
+        ATResponse* pb = NULL;
+        if (at_send_command_singleline(c, "AT+PSBEARER?", "+PSBEARER:", &pb) == 0 &&
+            at_response_count(pb) >= 1)
+            LOGI("+PSBEARER: %s", at_response_line(pb, 0));
+        at_response_free(pb);
+    }
+
+    /* The answer's state also updates the restricted state of the slot and
+     * the stock sends RIL_UNSOL_RESTRICTED_STATE_CHANGED when the value
+     * changes (voice: blob 0x29d90-0x29daa clears the three CS bits when the
+     * modem reports a cell and sets CS_EMERGENCY when it does not; data: the
+     * same with PS_ALL, 0x2998c-0x299ac). */
+    {
+        int rs = s_slot[s_sock].restrictedState & ~(data_reg ? 0x10 : 7);
+        if (!extended) rs |= data_reg ? 0x10 : 2;
+        emit_restricted_state(rs, s_sock);
+    }
+
+    memset(f, 0, sizeof(f));
+    snprintf(f[0], sizeof(f[0]), "%d", stat);
+    if (!extended) {
+        /* No location: the stock answers stat, -1, -1, 0 and stops. */
+        snprintf(f[1], sizeof(f[1]), "-1");
+        snprintf(f[2], sizeof(f[2]), "-1");
+        snprintf(f[3], sizeof(f[3]), "0");
+        count = 4;
+    } else {
+        snprintf(f[1], sizeof(f[1]), "%x", lac);
+        snprintf(f[2], sizeof(f[2]), "%x", cid);
+        if (act >= 0 && act < 8)
+            snprintf(f[3], sizeof(f[3]), "%d", s_act_map[act]);
+        else
+            snprintf(f[3], sizeof(f[3]), "%d", act < 0 ? 0 : act);
+        if (data_reg) {
+            snprintf(f[4], sizeof(f[4]), "%d", cause);
+            snprintf(f[5], sizeof(f[5]), "%d", reject);
+        } else {
+            /* Nine empty vendor fields, then "0". */
+            for (i = 4; i < 13; i++) f[i][0] = 0;
+            snprintf(f[13], sizeof(f[13]), "0");
+        }
+    }
+    for (i = 0; i < count; i++) res[i] = f[i];
     complete(t, RIL_E_SUCCESS, res, count * sizeof(char*));
 }
 
 static void requestOperator(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    struct slot* sl = cur_slot();
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
-    char* res[3];
-    char longname[64] = "", shortname[64] = "", numeric[16] = "";
+    char* res[3] = {NULL, NULL, NULL};
+    char name[64] = "";
+    int mode = 0, format = 0;
+    int have_more = 0;
 
-    /* AT+COPS? supplies the operator names and numeric code; SPEC.md §7. */
-    if (!c || at_send_command_singleline(c, "AT+COPS?", "+COPS:", &p) < 0) {
+    if (!c || at_send_command_singleline(c, "AT+COPS?", "+COPS:", &p) < 0 ||
+        at_response_count(p) < 1) {
         at_response_free(p);
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
     {
-        /* +COPS: <mode>,<format>,"<oper>"[,,<act>] - format 0 is a long
-         * alphanumeric name, 2 is the numeric MCC/MNC */
         char buf[160];
         char* q;
-        int mode = 0, format = 0;
         snprintf(buf, sizeof(buf), "%s", at_response_line(p, 0));
         q = buf;
-        if (at_tok_start(&q) == 0 && at_tok_nextint(&q, &mode) == 0 && at_tok_hasmore(&q) &&
-            at_tok_nextint(&q, &format) == 0 && at_tok_hasmore(&q)) {
-            char* name = NULL;
-            if (at_tok_nextstr(&q, &name) == 0 && name) {
-                if (format == 2)
-                    snprintf(numeric, sizeof(numeric), "%s", name);
-                else
-                    snprintf(longname, sizeof(longname), "%s", name);
-            }
-            if (format != 2 && at_tok_hasmore(&q)) {
-                char* num = NULL;
-                if (at_tok_nextstr(&q, &num) == 0 && num)
-                    snprintf(numeric, sizeof(numeric), "%s", num);
+        if (at_tok_start(&q) < 0 || at_tok_nextint(&q, &mode) < 0) {
+            at_response_free(p);
+            complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+            return;
+        }
+        if (mode > 4) {
+            LOGI("The <mode> is an invalid value!!!");
+            at_response_free(p);
+            complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+            return;
+        }
+        have_more = at_tok_hasmore(&q) ? 1 : 0;
+        if (mode == 2) {
+            /* AT+COPS: 2 deregisters; the stock ignores the rest. */
+            if (have_more) at_tok_nextint(&q, &format);
+        } else if (have_more) {
+            if (at_tok_nextint(&q, &format) < 0) {
+                at_response_free(p);
+                complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+                return;
             }
         }
     }
-    if (!numeric[0]) {
+    if (mode == 2) {
         at_response_free(p);
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    /* getOperatorNamesFromNumericCode (0x269d4) copies the numeric code into
-     * both name buffers when no NITZ name matches it */
-    if (!longname[0]) snprintf(longname, sizeof(longname), "%s", numeric);
-    snprintf(shortname, sizeof(shortname), "%s", longname);
-    res[0] = longname;
-    res[1] = shortname;
-    res[2] = numeric;
-    snprintf(s_oper_numeric, sizeof(s_oper_numeric), "%s", numeric);
+    if (!have_more) {
+        /* The modem answered only the mode: ask MTK's extended form. */
+        char buf[128];
+        char* q;
+        at_response_free(p);
+        p = NULL;
+        if (at_send_command_singleline(c, "AT+EOPS?", "+EOPS:", &p) < 0 ||
+            at_response_count(p) < 1) {
+            LOGI("EOPS got error response");
+            at_response_free(p);
+            /* The stock answers the three empty strings here, not an error. */
+            complete(t, RIL_E_SUCCESS, res, sizeof(res));
+            return;
+        }
+        snprintf(buf, sizeof(buf), "%s", at_response_line(p, 0));
+        q = buf;
+        if (at_tok_start(&q) < 0 || at_tok_nextint(&q, &mode) < 0 || mode > 4 || mode == 2 ||
+            at_tok_nextint(&q, &format) < 0 || format != 2 || !at_tok_hasmore(&q)) {
+            at_response_free(p);
+            complete(t, RIL_E_SUCCESS, res, sizeof(res));
+            return;
+        }
+        {
+            char* oper = NULL;
+            if (at_tok_nextstr(&q, &oper) < 0 || !oper) {
+                at_response_free(p);
+                complete(t, RIL_E_SUCCESS, res, sizeof(res));
+                return;
+            }
+            snprintf(name, sizeof(name), "%s", oper);
+        }
+        if (name[0] < '0' || name[0] > '9') {
+            LOGI("EOPS got invalid plmn response");
+            snprintf(name, sizeof(name), "000000");
+        }
+        LOGI("EOPS Get operator code %s", name);
+        snprintf(sl->operNumeric, sizeof(sl->operNumeric), "%s", name);
+        res[0] = name;
+        at_response_free(p);
+        complete(t, RIL_E_SUCCESS, res, sizeof(char*));
+        return;
+    }
+    if (format != 2) {
+        LOGI("The <format> is incorrect: expect 2, receive %d", format);
+        at_response_free(p);
+        complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+        return;
+    }
+    {
+        char buf[160];
+        char* q;
+        char* oper = NULL;
+        snprintf(buf, sizeof(buf), "%s", at_response_line(p, 0));
+        q = buf;
+        if (at_tok_start(&q) < 0 || at_tok_nextint(&q, &mode) < 0 ||
+            at_tok_nextint(&q, &format) < 0 || !at_tok_hasmore(&q) ||
+            at_tok_nextstr(&q, &oper) < 0 || !oper) {
+            at_response_free(p);
+            complete(t, RIL_E_SUCCESS, res, sizeof(res));
+            return;
+        }
+        snprintf(name, sizeof(name), "%s", oper);
+    }
+    snprintf(sl->operNumeric, sizeof(sl->operNumeric), "%s", name);
+    LOGI("Get operator code %s", name);
+    /* No NITZ notification has filled the name cache, so both names are the
+     * code itself (getOperatorNamesFromNumericCode 0x269d4). */
+    res[0] = name;
+    res[1] = name;
+    res[2] = name;
     at_response_free(p);
     complete(t, RIL_E_SUCCESS, res, sizeof(res));
 }
 
 static void requestQueryNetworkSelectionMode(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int mode = 0;
 
@@ -1714,7 +2125,7 @@ static void requestQueryNetworkSelectionMode(RIL_Token t) {
 }
 
 static void requestSetNetworkSelectionAutomatic(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     /* Automatic network selection sends AT+COPS=0. */
     if (!c || at_send_command(c, "AT+COPS=0") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
@@ -1724,7 +2135,7 @@ static void requestSetNetworkSelectionAutomatic(RIL_Token t) {
 }
 
 static void requestSetNetworkSelectionManual(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[64];
     const char* mccmnc = data;
 
@@ -1742,7 +2153,7 @@ static void requestSetNetworkSelectionManual(RIL_Token t, void* data) {
 }
 
 static void requestQueryAvailableNetworks(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     char** res = NULL;
     int n = 0;
@@ -1805,7 +2216,7 @@ static void requestQueryAvailableNetworks(RIL_Token t) {
 
 /* Band mode 65 and available-band query 66 use MTK AT+EPBSE (SPEC.md §19). */
 static void requestQueryCurrentBandMode(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     char buf[128], *q;
 
@@ -1826,7 +2237,7 @@ static void requestQueryCurrentBandMode(RIL_Token t) {
 }
 
 static void requestSetBandMode(RIL_Token t, void* data, size_t datalen) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     static const unsigned char modeByte[6] = {255, 10, 144, 0, 10, 10};
     static const unsigned short modeHalf[6] = {65535, 1, 18, 33, 17, 16};
     const int* in = data;
@@ -1852,7 +2263,7 @@ static void requestSetBandMode(RIL_Token t, void* data, size_t datalen) {
 }
 
 static void requestQueryAvailableBandMode(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     char buf[128], *q;
     int g = 0, u = 0, l1 = 0, l2 = 0;
@@ -1941,7 +2352,7 @@ store:
 }
 
 static void requestGetPreferredNetworkType(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int rat = -1;
 
@@ -1998,7 +2409,7 @@ static void requestGetPreferredNetworkType(RIL_Token t) {
 }
 
 static void requestSetPreferredNetworkType(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[32];
     int rat, code = -1, extra = 0;
 
@@ -2054,7 +2465,7 @@ static void requestSetPreferredNetworkType(RIL_Token t, void* data) {
 }
 
 static void requestSetLocationUpdates(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[32];
     int enable;
     /* enable 0 -> AT+CREG=1, 1 -> AT+CREG=2; other values are invalid. */
@@ -2076,7 +2487,10 @@ static void requestSetLocationUpdates(RIL_Token t, void* data) {
 }
 
 static void requestVoiceRadioTech(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    /* The modem answers on the first slot's first reader whatever socket
+     * asked (stock transcript: AT+EPSB? on pttycmd1 for a socket-2
+     * request). */
+    ATChannel* c = chan_sel(RIL_SOCKET_1, RIL_CMD_1);
     ATResponse* p = NULL;
     int rat = 3;
     /* AT+EPSB? value maps 1 -> 1, 2 -> 2, anything else -> 3. */
@@ -2086,29 +2500,25 @@ static void requestVoiceRadioTech(RIL_Token t) {
         return;
     }
     {
-        char buf[64], *q;
-        int v = 0;
-        snprintf(buf, sizeof(buf), "%s", at_response_line(p, 0));
-        q = buf;
-        if (at_tok_start(&q) == 0 && at_tok_nextint(&q, &v) == 0) {
-            if (v == 1)
-                rat = 1;
-            else if (v == 2)
-                rat = 2;
-            else
-                rat = 3;
-        } else {
+        int v = note_ps_capability(at_response_line(p, 0));
+        if (v < 0) {
             at_response_free(p);
             complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
             return;
         }
+        if (v == 1)
+            rat = 1;
+        else if (v == 2)
+            rat = 2;
+        else
+            rat = 3;
     }
     at_response_free(p);
     complete_int(t, RIL_E_SUCCESS, rat);
 }
 
 static void requestSetCellInfoListRate(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int rate;
     /* The stock RIL maps rate 0 to AT+ECELL=1 and any other rate to 0. */
     if (!c || !data) {
@@ -2124,7 +2534,7 @@ static void requestSetCellInfoListRate(RIL_Token t, void* data) {
 }
 
 static void requestGetNeighboringCellIds(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     struct ncell {
         char* cid;
@@ -2174,7 +2584,7 @@ static void requestGetNeighboringCellIds(RIL_Token t) {
 }
 
 static void requestSwitchWaitingAndActive(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     if (!c || at_send_command(c, "AT+CHLD=2") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -2183,7 +2593,7 @@ static void requestSwitchWaitingAndActive(RIL_Token t) {
 }
 
 static void requestConference(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     if (!c || at_send_command(c, "AT+CHLD=3") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -2192,13 +2602,13 @@ static void requestConference(RIL_Token t) {
 }
 
 static void requestUdub(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     at_send_command(c, "ATH");
     complete(t, RIL_E_SUCCESS, NULL, 0);
 }
 
 static void requestLastCallFailCause(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     struct {
         int cause;
@@ -2244,7 +2654,7 @@ static void requestLastCallFailCause(RIL_Token t) {
 }
 
 static void requestSeparateConnection(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int idx = data ? *(int*)data : 0;
     char cmd[32];
     if (idx < 1 || idx > 9 || !c) {
@@ -2260,7 +2670,7 @@ static void requestSeparateConnection(RIL_Token t, void* data) {
 }
 
 static void requestSetMute(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[32];
     int muted = data ? *(int*)data : 0;
     snprintf(cmd, sizeof(cmd), "AT+CMUT=%d", muted ? 1 : 0);
@@ -2272,7 +2682,7 @@ static void requestSetMute(RIL_Token t, void* data) {
 }
 
 static void requestGetMute(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int muted = 0;
     if (!c || at_send_command_singleline(c, "AT+CMUT?", "+CMUT:", &p) < 0) {
@@ -2292,7 +2702,7 @@ static void requestGetMute(RIL_Token t) {
 }
 
 static void requestExplicitCallTransfer(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     if (!c || at_send_command(c, "AT+CHLD=4") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -2301,7 +2711,7 @@ static void requestExplicitCallTransfer(RIL_Token t) {
 }
 
 static void requestSetSuppSvcNotification(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[32];
     int enable = data ? *(int*)data : 0;
     snprintf(cmd, sizeof(cmd), "AT+CSSN=%d,%d", enable, enable);
@@ -2313,7 +2723,7 @@ static void requestSetSuppSvcNotification(RIL_Token t, void* data) {
 }
 
 static void requestScreenState(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int state = data ? *(int*)data : 1;
 
     /* Screen-on restores full registration reporting and refreshes signal;
@@ -2327,7 +2737,7 @@ static void requestScreenState(RIL_Token t, void* data) {
                 "AT+ECREG=1", "AT+ECGREG=1", "AT+ECSQ=0", "AT+PSBEARER=0", "AT+ECEREG=1",
         };
         unsigned i;
-        emit_restricted_state(0, RIL_SOCKET_1);
+        emit_restricted_state(0, s_sock);
         for (i = 0; i < sizeof(off) / sizeof(off[0]); i++)
             if (at_send_command(c, off[i]) < 0) {
                 complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
@@ -2350,7 +2760,7 @@ static void requestScreenState(RIL_Token t, void* data) {
             }
         if (at_send_command_singleline(c, "AT+ECSQ", "+ECSQ:", &p) == 0 &&
             parse_ecsq(at_response_line(p, 0), ss) == 0)
-            unsol(RIL_UNSOL_SIGNAL_STRENGTH, ss, sizeof(ss), RIL_SOCKET_1);
+            unsol(RIL_UNSOL_SIGNAL_STRENGTH, ss, sizeof(ss), s_sock);
         at_response_free(p);
         at_send_command(c, "AT+PSBEARER=1");
         at_send_command(c, "AT+ECEREG=0");
@@ -2360,7 +2770,7 @@ static void requestScreenState(RIL_Token t, void* data) {
 }
 
 static void requestGetCurrentCalls(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     RIL_Call* calls;
     RIL_Call** pp_calls;
@@ -2425,7 +2835,7 @@ static void requestGetCurrentCalls(RIL_Token t) {
 }
 
 static void requestDial(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[128];
     const RIL_Dial* dial = data;
     const char* number;
@@ -2456,7 +2866,7 @@ static void requestDial(RIL_Token t, void* data) {
 }
 
 static void requestAnswer(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     /* Answer with ATA. */
     if (!c || at_send_command(c, "ATA") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
@@ -2466,7 +2876,7 @@ static void requestAnswer(RIL_Token t) {
 }
 
 static void requestHangup(RIL_Token t, void* data, int all) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char cmd[32];
 
     if (!c) {
@@ -2498,7 +2908,7 @@ static void requestDtmf(RIL_Token t, void* data) {
 }
 
 static void requestSendSms(RIL_Token t, void* data, size_t datalen, int request) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     RIL_SMS_Response resp;
     char* strings;
@@ -2559,19 +2969,42 @@ static void requestSendSms(RIL_Token t, void* data, size_t datalen, int request)
     complete(t, RIL_E_SUCCESS, &resp, sizeof(resp));
 }
 
+/* SMS_ACKNOWLEDGE 37 (requestSMSAcknowledge 0x2f28d).  Without a pending
+ * incoming SMS the stock answers GENERIC_FAILURE and sends nothing; with one
+ * it acknowledges to the modem, GSM and IMS paths differing only in the
+ * command name:
+ *   accepted  AT+CNMA=1, 2, "0000"   / AT+EIMSCNMA=1, 2, "0000"
+ *   rejected  AT+CNMA=2, 3, "00%02X00" with the failure cause, likewise for
+ *             the IMS variant (strings at 0x68f00-0x68f58). */
 static void requestSmsAcknowledge(RIL_Token t, void* data) {
-    /* Without an incoming SMS type the request answers GENERIC_FAILURE and
-     * sends no AT. */
+    ATChannel* c = req_channel(t, s_sock);
     int* v = data;
-    if (!v || (v[0] != 0 && v[0] != 1)) {
+    int success = (v && v[0] == 1) ? 1 : 0;
+    int cause = (v && v[1] >= 0) ? (v[1] & 0xff) : 0;
+    int ims = s_smsIncomingType == 1;
+    char cmd[64];
+
+    if (s_smsIncomingType != 1 && s_smsIncomingType != 2) {
+        LOGI("requestSMSAcknowledge: SMS type is SMS_NONE");
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+    if (success)
+        snprintf(cmd, sizeof(cmd), "%s=1, 2, \"0000\"", ims ? "AT+EIMSCNMA" : "AT+CNMA");
+    else
+        snprintf(cmd, sizeof(cmd), "%s=2, 3, \"00%02X00\"", ims ? "AT+EIMSCNMA" : "AT+CNMA",
+                 cause);
+    if (!c || at_send_command(c, cmd) < 0) {
+        s_smsIncomingType = 0;
+        complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+        return;
+    }
+    s_smsIncomingType = 0;
+    complete(t, RIL_E_SUCCESS, NULL, 0);
 }
 
 static void requestWriteSmsToSim(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     struct {
         int status;
@@ -2615,7 +3048,7 @@ static void requestWriteSmsToSim(RIL_Token t, void* data) {
 }
 
 static void requestDeleteSmsOnSim(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int idx = data ? *(int*)data : 0;
     char cmd[32];
     if (!c) {
@@ -2635,6 +3068,44 @@ static void requestDeleteSmsOnSim(RIL_Token t, void* data) {
         return;
     }
     complete(t, RIL_E_SUCCESS, NULL, 0);
+}
+
+/* Request 90 (GSM_SET_BROADCAST_SMS_CONFIG) and 93 (CDMA_SET_BROADCAST_SMS_
+ * CONFIG).  The stock handler requestGSMSetBroadcastSMSConfigEx 0x56b41 first
+ * reads the modem's current configuration (one AT+CSCB?, rild_sms_queryCBInfo)
+ * and then answers an error: the phone's framework log has
+ * "RIL_REQUEST_GSM_SET_BROADCAST_CONFIG error 2" (GENERIC_FAILURE) for every
+ * one of the 40 requests, and the trace has exactly one AT+CSCB? per request
+ * and no AT+CSCB= write.  Answering REQUEST_NOT_SUPPORTED instead (what the
+ * replacement did until round 7) is visible to the framework as error 6.
+ *
+ * No CDMA half exists in the stock library: id 93 answers
+ * RIL_E_REQUEST_NOT_SUPPORTED there too (the phone log shows error 6 for it).
+ */
+static int query_cb_info(ATChannel* c, int* mode, char* channels, size_t chcap, char* dcs,
+                         size_t dcscap);
+
+static void requestGsmSetBroadcastConfig(RIL_Token t) {
+    ATChannel* c = req_channel(t, s_sock);
+    int mode = 0;
+    char channels[256], dcs[64];
+
+    /* Read the current configuration; the answer does not depend on it. */
+    if (c) (void)query_cb_info(c, &mode, channels, sizeof(channels), dcs, sizeof(dcs));
+    complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
+}
+
+/* Request 112 (IMS_REGISTRATION_STATE): the stock library answers success with
+ * two ints, 0 and 1, without any AT traffic (probed against the stock blob;
+ * the framework reads them as unregistered with no radio technology).  IMS
+ * itself stays with the stock IMS stack - only this one answer is reproduced,
+ * because the framework asks for it on every boot and logs an error when the
+ * RIL refuses. */
+static void requestImsRegistrationState(RIL_Token t) {
+    int rsp[2];
+    rsp[0] = 0;
+    rsp[1] = 1;
+    complete(t, RIL_E_SUCCESS, rsp, sizeof(rsp));
 }
 
 /* GSM cell broadcast activation 91: 1 sends AT+CSCB=1; 0 reads the current
@@ -2666,7 +3137,7 @@ static int query_cb_info(ATChannel* c, int* mode, char* channels, size_t chcap, 
 }
 
 static void requestGsmSmsBroadcastActivation(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int act = data ? *(int*)data : -1;
     char cmd[512], channels[256], dcs[256];
     int mode = 0, rc;
@@ -2692,7 +3163,7 @@ static void requestGsmSmsBroadcastActivation(RIL_Token t, void* data) {
 }
 
 static void requestGetSmscAddress(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     char buf[128], out[160];
     char *q, *num = NULL;
@@ -2719,7 +3190,7 @@ static void requestGetSmscAddress(RIL_Token t) {
 }
 
 static void requestSetSmscAddress(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char* addr = data;
     const char* p;
     char cmd[128];
@@ -2752,7 +3223,7 @@ static void requestSetSmscAddress(RIL_Token t, void* data) {
 }
 
 static void requestReportSmsMemoryStatus(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int avail = data ? *(int*)data : 0;
     char cmd[32];
     if (avail != 0 && avail != 1) {
@@ -2769,13 +3240,34 @@ static void requestReportSmsMemoryStatus(RIL_Token t, void* data) {
 
 static int s_dataCid = -1;
 
+/* AT context ids in use, modem-wide: one modem, one cid space, so a data call
+ * on the second slot cannot reuse the first slot's context (stock transcript:
+ * cid 1 for the first setup, cid 2 for the second). */
+#define RIL_MAX_AT_CID 8
+static int s_cidInUse[RIL_MAX_AT_CID];
+
+static int alloc_at_cid(int want) {
+    int i;
+    if (want >= 1 && want < RIL_MAX_AT_CID && !s_cidInUse[want]) return want;
+    for (i = 1; i < RIL_MAX_AT_CID; i++)
+        if (!s_cidInUse[i]) return i;
+    return -1;
+}
+
+static int any_cid_in_use(void) {
+    int i;
+    for (i = 1; i < RIL_MAX_AT_CID; i++)
+        if (s_cidInUse[i]) return 1;
+    return 0;
+}
+
 static void requestLastDataCallFailCause(RIL_Token t) {
     /* Stored data-call fail cause; with no data call the response is 14. */
     complete_int(t, RIL_E_SUCCESS, 14);
 }
 
 static void requestAllowData(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int allow = data ? *(int*)data : 0;
     /* AT+EGTYPE=4 when allow == 1. */
     if (!c) {
@@ -2792,7 +3284,7 @@ static void requestAllowData(RIL_Token t, void* data) {
 }
 
 static void requestSetInitialAttachApn(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int supported = 0;
     (void)data;
@@ -2822,7 +3314,7 @@ static void requestSetInitialAttachApn(RIL_Token t, void* data) {
 }
 
 static void requestSetupDataCall(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char** strs = data;
     RIL_Data_Call_Response_v11* resp;
     ATResponse* p = NULL;
@@ -2831,7 +3323,8 @@ static void requestSetupDataCall(RIL_Token t, void* data) {
     const char* protocol;
     char addr[64] = "";
     char ifname[16];
-    int at_cid = 1;
+    int at_cid;
+    int first_pdn;
 
     (void)apn;
     if (!c || !strs) {
@@ -2840,11 +3333,15 @@ static void requestSetupDataCall(RIL_Token t, void* data) {
     }
     apn = strs[2] ? strs[2] : "";
     protocol = (strs[6] && strs[6][0]) ? strs[6] : "IP";
+    at_cid = alloc_at_cid(strs[7] ? atoi(strs[7]) : 1);
+    if (at_cid < 0) goto fail;
+    first_pdn = !any_cid_in_use();
     /* First free PDN: internal cid index 0 is AT context 1 and ccmni0. */
     if (at_send_command(c, "AT+EGFB=0,1") < 0) goto fail;
     at_send_command(c, "AT+CGCONTRDP");
     at_send_command(c, "AT+CGCONTRDP");
-    at_send_command(c, "AT+CGPRCO=1,\"\",\"\",\"\",\"\",2,1,1,0,1");
+    snprintf(cmd, sizeof(cmd), "AT+CGPRCO=%d,\"\",\"\",\"\",\"\",2,1,1,0,1", at_cid);
+    at_send_command(c, cmd);
     snprintf(cmd, sizeof(cmd), "AT+CGDCONT=%d,\"%s\",\"%s\",,0,0", at_cid, protocol, apn);
     if (at_send_command(c, cmd) < 0) goto fail;
     at_send_command(c, "AT+CGEREP=1,0");
@@ -2857,7 +3354,9 @@ static void requestSetupDataCall(RIL_Token t, void* data) {
     }
     at_response_free(p);
     p = NULL;
-    snprintf(cmd, sizeof(cmd), "AT+CGPADDR=%d", at_cid);
+    /* The stock reads the address of the modem's first context whatever cid
+     * it activated (transcript: AT+CGPADDR=1 after AT+CGACT=1,2). */
+    snprintf(cmd, sizeof(cmd), "AT+CGPADDR=1");
     if (at_send_command_singleline(c, cmd, "+CGPADDR:", &p) == 0) {
         char line[160];
         char* q;
@@ -2875,10 +3374,14 @@ static void requestSetupDataCall(RIL_Token t, void* data) {
         at_response_free(p);
         p = NULL;
     }
-    snprintf(cmd, sizeof(cmd), "AT+EGLD=%d", at_cid);
-    at_send_command(c, cmd);
-    snprintf(cmd, sizeof(cmd), "AT+CGDATA=\"M-UPS\",%d,%d", at_cid, at_cid);
-    at_send_command(c, cmd);
+    /* The modem's data path is brought up once: later contexts only get
+     * activated (stock transcript: no EGLD/CGDATA for the second PDN). */
+    if (first_pdn) {
+        snprintf(cmd, sizeof(cmd), "AT+EGLD=%d", at_cid);
+        at_send_command(c, cmd);
+        snprintf(cmd, sizeof(cmd), "AT+CGDATA=\"M-UPS\",%d,%d", at_cid, at_cid);
+        at_send_command(c, cmd);
+    }
     at_send_command(c, "AT+CGCONTRDP");
     at_send_command(c, "AT+CGSCONTRDP");
     at_send_command(c, "AT+CGEQOSRDP");
@@ -2904,6 +3407,7 @@ static void requestSetupDataCall(RIL_Token t, void* data) {
     resp->mtu = 0;
     resp->eran_type = 1;
     ccmni_configure(ifname, addr, "");
+    s_cidInUse[at_cid] = 1;
     s_dataCid = 0;
     complete(t, RIL_E_SUCCESS, resp, sizeof(*resp));
     free(resp->type);
@@ -2920,7 +3424,7 @@ fail:
 }
 
 static void requestDeactivateDataCall(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     char** strs = data;
     char cmd[32];
     int cid = 1;
@@ -2941,7 +3445,7 @@ static void requestDeactivateDataCall(RIL_Token t, void* data) {
 }
 
 static void requestDataCallList(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
 
     /* AT+EGTYPE?; with no parsed PDN table entry the list is empty. */
     if (!c || at_send_command(c, "AT+EGTYPE?") < 0) {
@@ -2952,7 +3456,7 @@ static void requestDataCallList(RIL_Token t) {
 }
 
 static void requestQueryClip(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int v = 0;
     int ok = 0;
@@ -3087,22 +3591,41 @@ static void free_cell_list(struct cell_entry** pp, int n) {
     }
 }
 
+/* The modem is one for both slots: a power-off or a reset reaches every
+ * socket.  The stock emits 3028 once per socket id in resetRadio
+ * (0x3361e-0x33636); the transcript has both ids on both sockets. */
+static void emit_modem_off_urcs(int idx) {
+    int sock;
+    for (sock = RIL_SOCKET_1; sock <= RIL_SOCKET_2; sock++) {
+        RIL_RadioState st = RADIO_STATE_OFF;
+        if (s_slot[sock].radioState != RADIO_STATE_OFF) {
+            s_slot[sock].radioState = RADIO_STATE_OFF;
+            unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st),
+                  (RIL_SOCKET_ID)sock);
+            unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, (RIL_SOCKET_ID)sock);
+        }
+        unsol(3002, &idx, sizeof(idx), (RIL_SOCKET_ID)sock);
+        unsol(3028, NULL, 0, (RIL_SOCKET_ID)sock);
+    }
+    s_slotOnMask = 0;
+}
+
 static void requestModemPowerOff(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    struct slot* sl = cur_slot();
+    ATChannel* c = req_channel(t, s_sock);
     RIL_RadioState st = RADIO_STATE_OFF;
     int idx = 0;
     if (!c || at_send_command(c, "AT+EPOF") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    if (s_radioState != RADIO_STATE_OFF) {
-        s_radioState = RADIO_STATE_OFF;
-        unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st), RIL_SOCKET_1);
-        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, RIL_SOCKET_1);
+    if (sl->radioState != RADIO_STATE_OFF) {
+        sl->radioState = RADIO_STATE_OFF;
+        unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, &st, sizeof(st), s_sock);
+        unsol(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED, NULL, 0, s_sock);
     }
-    emit_restricted_state(0x14, RIL_SOCKET_1);
-    unsol(3002, &idx, sizeof(idx), RIL_SOCKET_1);
-    unsol(3028, NULL, 0, RIL_SOCKET_1);
+    emit_restricted_state(0x14, s_sock);
+    emit_modem_off_urcs(idx);
     complete(t, RIL_E_SUCCESS, NULL, 0);
 }
 
@@ -3110,7 +3633,8 @@ static void requestModemPowerOff(RIL_Token t) {
  * then power the modem off with AT+EPOF; always emit 3002/3028 and succeed
  * (SPEC.md §19). */
 static void requestResetRadio(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    struct slot* sl = cur_slot();
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* p = NULL;
     int zero = 0;
 
@@ -3118,7 +3642,7 @@ static void requestResetRadio(RIL_Token t) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    if (s_radioState == RADIO_STATE_ON) {
+    if (sl->radioState == RADIO_STATE_ON) {
         at_send_command_singleline(c, "AT+ES3G?", "+ES3G:", &p);
         at_response_free(p);
         if (at_send_command(c, "AT+EPOF") < 0) {
@@ -3126,8 +3650,7 @@ static void requestResetRadio(RIL_Token t) {
             return;
         }
     }
-    unsol(3002, &zero, sizeof(zero), RIL_SOCKET_1);
-    unsol(3028, NULL, 0, RIL_SOCKET_1);
+    emit_modem_off_urcs(zero);
     complete(t, RIL_E_SUCCESS, NULL, 0);
 }
 
@@ -3138,7 +3661,7 @@ static void requestModemPowerOn(RIL_Token t) {
 }
 
 static void requestGetCellInfoList(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* q = NULL;
     struct cell_entry** pp = NULL;
     int n = 0;
@@ -3155,7 +3678,7 @@ static void requestGetCellInfoList(RIL_Token t) {
 }
 
 static void requestSetRadioCapability(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     RIL_RadioCapability rc;
     int phase;
 
@@ -3188,7 +3711,7 @@ static void requestSetRadioCapability(RIL_Token t, void* data) {
  * command; without one the request fails. */
 static void requestAckSmsWithPdu(RIL_Token t, void* data) {
     char** ss = data;
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char* success = (ss && ss[0]) ? ss[0] : "";
     const char* pdu = (ss && ss[1]) ? ss[1] : "";
     char cmd[900];
@@ -3403,7 +3926,7 @@ static char* utf8_to_ucs2_hex(const char* s) {
 }
 
 static void requestSendUssd(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char* str = data;
     char* hex;
     char cmd[900];
@@ -3427,7 +3950,7 @@ static void requestSendUssd(RIL_Token t, void* data) {
 }
 
 static void requestCancelUssd(RIL_Token t) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     if (!c || at_send_command(c, "AT+ECUSD=2,2") < 0) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -3436,7 +3959,7 @@ static void requestCancelUssd(RIL_Token t) {
 }
 
 static void requestClir(RIL_Token t, void* data, size_t datalen) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     if (!c) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -3468,7 +3991,7 @@ static void requestClir(RIL_Token t, void* data, size_t datalen) {
 }
 
 static void requestSetCallForward(RIL_Token t, void* data, int is_set) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const struct cf_info* in = data;
     int status, reason, serviceClass, toa;
     const char* number;
@@ -3570,7 +4093,7 @@ static void requestSetCallForward(RIL_Token t, void* data, int is_set) {
 }
 
 static void requestCallWaiting(RIL_Token t, void* data, size_t datalen) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     if (!c) {
         complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
@@ -3746,7 +4269,7 @@ static int format_cgla(char* cmd, size_t cap, int session, const RIL_SIM_APDU* a
 }
 
 static void requestSimTransmitApdu(RIL_Token t, const RIL_SIM_APDU* a, int channel_mode) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     ATResponse* q = NULL;
     char cmd[768], data[512];
     int sw1, sw2;
@@ -3775,7 +4298,7 @@ static void requestSimTransmitApdu(RIL_Token t, const RIL_SIM_APDU* a, int chann
 }
 
 static void requestSimOpenChannel(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const char* aid = data;
     ATResponse* q = NULL;
     char cmd[768], rsp[512];
@@ -3859,7 +4382,7 @@ static void requestSimOpenChannel(RIL_Token t, void* data) {
 }
 
 static void requestSimCloseChannel(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     int channel = data ? *(int*)data : 0;
     char cmd[32];
     if (!c) {
@@ -3875,7 +4398,7 @@ static void requestSimCloseChannel(RIL_Token t, void* data) {
 }
 
 static void requestSimAuthentication(RIL_Token t, void* data) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const RIL_SimAuthentication* a = data;
     ATResponse* q = NULL;
     char cmd[768], rsp[512];
@@ -3948,7 +4471,7 @@ static void requestSimAuthentication(RIL_Token t, void* data) {
 }
 
 static void requestSimIo(RIL_Token t, void* data, size_t datalen) {
-    ATChannel* c = req_channel(t, RIL_SOCKET_1);
+    ATChannel* c = req_channel(t, s_sock);
     const RIL_SIM_IO_v6* io = data;
     char cmd[256];
     ATResponse* p = NULL;
@@ -4016,12 +4539,13 @@ static void requestSimIo(RIL_Token t, void* data, size_t datalen) {
 
 static void onRequest(int request, void* data, size_t datalen, RIL_Token t,
                       RIL_SOCKET_ID socket_id) {
-    LOGI("onRequest: %d", request);
+    LOGI("onRequest: %d (socket %d)", request, socket_id);
     pthread_mutex_lock(&s_requestLock);
+    s_sock = socket_id;
 
     /* Radio-state gate: requests other than the allowed set answer
      * RIL_E_RADIO_NOT_AVAILABLE while the radio is off (SPEC.md §6). */
-    if (s_radioState != RADIO_STATE_ON && request != RIL_REQUEST_RADIO_POWER &&
+    if (s_slot[socket_id].radioState != RADIO_STATE_ON && request != RIL_REQUEST_RADIO_POWER &&
         request != RIL_REQUEST_RESET_RADIO && request != RIL_REQUEST_GET_SIM_STATUS &&
         request != RIL_REQUEST_ENTER_SIM_PIN && request != RIL_REQUEST_MODEM_POWEROFF &&
         request != RIL_REQUEST_MODEM_POWERON && request != RIL_REQUEST_SIM_IO) {
@@ -4167,15 +4691,15 @@ static void onRequest(int request, void* data, size_t datalen, RIL_Token t,
             requestHangup(t, data, 0);
             break;
         case RIL_REQUEST_HANGUP_WAITING_OR_BACKGROUND:
-            if (req_channel(t, RIL_SOCKET_1) &&
-                at_send_command(req_channel(t, RIL_SOCKET_1), "AT+CHLD=0") >= 0)
+            if (req_channel(t, s_sock) &&
+                at_send_command(req_channel(t, s_sock), "AT+CHLD=0") >= 0)
                 complete(t, RIL_E_SUCCESS, NULL, 0);
             else
                 complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
             break;
         case RIL_REQUEST_HANGUP_FOREGROUND_RESUME_BACKGROUND:
-            if (req_channel(t, RIL_SOCKET_1) &&
-                at_send_command(req_channel(t, RIL_SOCKET_1), "AT+CHLD=1") >= 0)
+            if (req_channel(t, s_sock) &&
+                at_send_command(req_channel(t, s_sock), "AT+CHLD=1") >= 0)
                 complete(t, RIL_E_SUCCESS, NULL, 0);
             else
                 complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
@@ -4246,6 +4770,12 @@ static void onRequest(int request, void* data, size_t datalen, RIL_Token t,
             break;
         case RIL_REQUEST_GSM_SMS_BROADCAST_ACTIVATION:
             requestGsmSmsBroadcastActivation(t, data);
+            break;
+        case RIL_REQUEST_GSM_SET_BROADCAST_SMS_CONFIG:
+            requestGsmSetBroadcastConfig(t);
+            break;
+        case RIL_REQUEST_IMS_REGISTRATION_STATE:
+            requestImsRegistrationState(t);
             break;
         case RIL_REQUEST_SETUP_DATA_CALL:
             requestSetupDataCall(t, data);
@@ -4329,8 +4859,7 @@ static void onRequest(int request, void* data, size_t datalen, RIL_Token t,
 }
 
 static RIL_RadioState onStateRequest(RIL_SOCKET_ID socket_id) {
-    (void)socket_id;
-    return s_radioState;
+    return s_slot[socket_id].radioState;
 }
 
 /* Every request this RIL answers; everything else is NOT_SUPPORTED. */
@@ -4463,6 +4992,7 @@ const struct RIL_RadioFunctionsSocket* RIL_InitSocket(const struct RIL_EnvSocket
     s_env = env;
     ril_config_load(&s_config);
     for (i = 0; i < MAXCHAN; i++) s_chan[i] = NULL;
+    for (i = 0; i < RIL_SOCKET_NUM; i++) s_slot[i].radioState = RADIO_STATE_UNAVAILABLE;
 
     LOGI("RIL_InitSocket argc=%d", argc);
     for (i = 0; i < argc; i++) LOGI("  argv[%d] = %s", i, argv[i] ? argv[i] : "(null)");
@@ -4516,3 +5046,67 @@ void getIaCache(char* cache) {
     else
         cache[0] = '\0';
 }
+
+/* ------------------------------------------------------------------ */
+/* hooks the daemon side calls                                        */
+/* ------------------------------------------------------------------ */
+
+/* librilmtk (the phone's libril.so) looks these two up with dlsym and calls
+ * them during start-up; the blob keeps the card and SMS commands there rather
+ * than in its own start-up lists, which is why the phone trace shows
+ * AT+CSMS=1 / AT+CNMI / AT+CPMS / AT+ICCID? after the list on pttycmd3
+ * (NOTES-phone.md section 4).  Both are silent no-ops before the channels are
+ * up, exactly as the blob's at_send_command_* would be. */
+
+/* onSmsReady 0x2e589: r0 points at the socket id.  The blob logs
+ * "On Sms Ready rid: %d", sends unsolicited 0xbbe (3006, MTK's SMS-ready
+ * indication) to that socket and then asks the modem for message service 1,
+ * new-message indications and SM storage, on the notification channel of that
+ * socket (getChannelCtxbyProxy 0x14068; the emulated run shows pttynoti and
+ * ptty2noti).  The phone trace has the same three commands on pttycmd3, so the
+ * channel comes from the caller's thread context there; this library has no
+ * way to see that (NOTES-phone.md section 4). */
+void onSmsReady(void* arg) {
+    int rid = arg ? *(int*)arg : 0;
+    RIL_SOCKET_ID sock = (rid == 1) ? RIL_SOCKET_2 : RIL_SOCKET_1;
+    ATChannel* c;
+
+    LOGI("On Sms Ready rid: %d", rid);
+    unsol(3006, NULL, 0, sock);
+    c = chan_sel(sock, RIL_URC);
+    if (!c) return;
+    at_send_command_singleline(c, "AT+CSMS=1", "+CSMS:", NULL);
+    at_send_command(c, "AT+CNMI=1,2,2,1,1");
+    at_send_command(c, "AT+CPMS=\"SM\", \"SM\", \"SM\"");
+}
+
+/* bootupGetIccid 0x32699: r0 is the socket id.  AT+ICCID? with the "+ICCID:"
+ * prefix on the module's default channel (getDefaultChannelCtx, the
+ * notification channel: pttynoti / ptty2noti in the emulated run).  The blob
+ * stores the answer in ril.iccid.sim1/sim2 through
+ * upadteSystemPropertyByCurrentModeGemini; this library reads the answer and
+ * drops it, because that property is the card's identity data and copying it
+ * around is not something an open replacement does (NOTES-phone.md section 4).
+ */
+void bootupGetIccid(int rid) {
+    RIL_SOCKET_ID sock = (rid == 1) ? RIL_SOCKET_2 : RIL_SOCKET_1;
+    ATResponse* p = NULL;
+    ATChannel* c = chan_sel(sock, RIL_URC);
+
+    if (!c) return;
+    if (at_send_command_singleline(c, "AT+ICCID?", "+ICCID:", &p) < 0) {
+        at_response_free(p);
+        return;
+    }
+    if (at_response_count(p) >= 1) {
+        char buf[64];
+        char* q;
+        char* iccid = NULL;
+        snprintf(buf, sizeof(buf), "%s", at_response_line(p, 0));
+        q = buf;
+        if (at_tok_start(&q) == 0 && at_tok_nextstr(&q, &iccid) == 0 && iccid)
+            LOGI("bootupGetIccid[%d]: iccid read", rid);
+    }
+    at_response_free(p);
+}
+

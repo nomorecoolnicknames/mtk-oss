@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!--
+  The component list of the mtkoss Codec2 store.  The framework merges every
+  media_codecs_*.xml it finds, so this file only adds what the open stack
+  replaces; the platform's software codecs stay listed by their own files.
+
+  The name must match what MtkossStore::listComponents() reports
+  (src/c2/MtkossStore.cpp), and the type is the only one the open driver
+  decodes (SPEC.md section 8).
+-->
+<MediaCodecs>
+    <Include href="media_codecs_google_video.xml" />
+    <Decoders>
+        <MediaCodec name="c2.mtkoss.avc.decoder" type="video/avc">
+            <!-- The hardware decodes one picture per call and the component
+                 takes the next call to collect it, so the output delay is 1
+                 (src/c2/C2MtkossAvcDec.cpp). -->
+            <Limit name="size" min="32x32" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-244800" />
+            <Limit name="bitrate" range="1-20000000" />
+            <!-- YV12: what the gralloc of this device accepts for a decoded
+                 frame that the display has to read (components/graphics). -->
+            <Limit name="frame-rate" range="1-960" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+    </Decoders>
+</MediaCodecs>

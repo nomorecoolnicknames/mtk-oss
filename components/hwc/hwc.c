@@ -204,6 +204,55 @@ static unsigned int query_max_layer(int fd, unsigned int session) {
     return max;
 }
 
+/*
+ * Tell the driver which session the primary display belongs to.
+ *
+ * The kernel releases a frame's present fence from a thread that advances the
+ * present timeline at every vertical sync, and that thread gives up while
+ * pgc->session_id is still 0: "if session not created, do not release present
+ * fence" (primary_display.c:4799-4805), then timeline_inc() to the index the
+ * trigger carried (:4816-4822).  The only code that writes that field is the
+ * exit of primary_display_switch_mode() (:7188, and :7268 in the unlocked
+ * variant), which is reached from set_session_mode() and so only from this
+ * ioctl (mtk_disp_mgr.c:1916-1939).  Creating a session does not set it
+ * (:380-446), and neither does a trigger.
+ *
+ * A present fence the driver never signals is a retire fence SurfaceFlinger
+ * never sees signalled: it treats the previous frame as pending
+ * (SurfaceFlinger.cpp:1826-1836) and, with backpressure on by default, returns
+ * without compositing (:1954-1959).  That is the frozen panel and the
+ * "setTransactionState timed out waiting for previous animation frame"
+ * warning; NOTES-stall.md has the whole chain.
+ *
+ * The mode requested is the one the path is already in
+ * (primary_display.c:5152-5155), so the switch is a no-op and only the session
+ * id is assigned.  With one session the kernel keeps direct link
+ * (select_session_mode(), mtk_disp_mgr.c:1856-1914; the OVL_TIME_SHARING
+ * branch at :1889-1895 needs a second session to force decouple).
+ *
+ * A failure is reported and survives: this kernel implements the ioctl, and the
+ * stock module also keeps going when it does not get an answer (blob
+ * 0x1a2aa-0x1a2d6 errors out of setOverlaySessionMode; HWCMediator::prepare at
+ * 0x159e2 ignores the result).  Refusing to open would leave the phone with no
+ * composer at all, where a wrong answer leaves it with a frozen image and an
+ * error in the log.
+ */
+static void disp_set_session_mode(struct hwc_display* d) {
+    disp_session_config cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.type = DISP_SESSION_PRIMARY;
+    cfg.device_id = 0;
+    cfg.mode = DISP_SESSION_DIRECT_LINK_MODE;
+    cfg.session_id = d->session;
+    cfg.user = SESSION_USER_HWC;
+    if (ioctl(d->fd, DISP_IOCTL_SET_SESSION_MODE, &cfg) != 0)
+        ALOGE("DISP_IOCTL_SET_SESSION_MODE failed: %s; the driver will not release "
+              "present fences for this session, so the display will stop after "
+              "the first frame",
+              strerror(errno));
+}
+
 static int disp_open_display(struct hwc_display* d) {
     disp_session_config cfg;
     disp_session_info info;
@@ -237,6 +286,10 @@ static int disp_open_display(struct hwc_display* d) {
         return -EIO;
     }
     d->session = cfg.session_id;
+
+    /* the session the driver attributes the primary path to; see
+     * disp_set_session_mode() for why this call exists */
+    disp_set_session_mode(d);
 
     memset(&info, 0, sizeof(info));
     info.session_id = d->session;
@@ -284,7 +337,11 @@ static void disp_close_display(struct hwc_display* d) {
 /*
  * The blank path the stock module uses: HWC_FB_DEVICE + FBIOBLANK
  * (drivers/misc/mediatek/video/common/mtkfb.c:2024-2044 fb_blank ->
- * mtkfb_blank_suspend/resume).  The session stays open across it.
+ * mtkfb_blank_suspend/resume).  The session stays open across it, and so does
+ * the session id the driver attributed to the primary path: nothing in the
+ * suspend or resume paths writes pgc->session_id (primary_display.c assigns it
+ * only at :7188 and :7268, both at the end of a mode switch), so there is
+ * nothing to re-assert here.
  */
 static void disp_set_power(int on) {
     int fd = open(HWC_FB_DEVICE, O_RDWR);

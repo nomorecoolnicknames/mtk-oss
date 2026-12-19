@@ -6,15 +6,27 @@ The PCM names come from the phone's kernel source, where the card's dai_link
 list fixes the PCM device number (soc-pcm.c: snd_pcm_new(card, new_name, num,
 ...) with num the link index) and AudDrv_Def.h fixes the stream name.
 
-usage: gen_fakefs.py <kernel audio dir> <test world config> <out dir>
+usage: gen_fakefs.py <kernel audio dir> <test world config> <out dir> [<pcm_links.txt>]
+
+<pcm_links.txt> is the device/direction table tests/gen_pcm_limits.py reads out
+of the same kernel sources; with it /proc/asound/pcm carries the direction each
+link really has, which the stock HAL parses.
 """
 import os
 import re
 import sys
 
-if len(sys.argv) != 4:
-    raise SystemExit('usage: gen_fakefs.py <kernel audio dir> <test world config> <out dir>')
+if len(sys.argv) not in (4, 5):
+    raise SystemExit('usage: gen_fakefs.py <kernel audio dir> <test world config> <out dir> '
+                     '[<pcm_links.txt>]')
 kdir, conf, out = sys.argv[1], sys.argv[2], sys.argv[3]
+dirs = {}
+if len(sys.argv) == 5:
+    with open(sys.argv[4], errors='replace') as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) == 3:
+                dirs[int(parts[0])] = (int(parts[1]), parts[2])
 world = {}
 with open(conf, errors='replace') as fh:
     for line in fh:
@@ -60,7 +72,19 @@ for i, (name, rest) in enumerate(links):
     # HAL's 100-byte fgets buffer; feed the id alone, which contains the device
     # number the stock HAL looks up.
     pcmid = stream
-    lines.append('%02d-%02d: %s : playback 1 : capture 1' % (0, i, pcmid))
+    if i in dirs:
+        # One PCM device per link, and a link has the directions its DAIs give
+        # it (sound/soc/soc-pcm.c:2464-2480); the phone prints the same.
+        mask = dirs[i][0]
+        name = dirs[i][1]
+    else:
+        mask, name = 3, pcmid
+    caps = ''
+    if mask & 1:
+        caps += ' : playback 1'
+    if mask & 2:
+        caps += ' : capture 1'
+    lines.append('%02d-%02d: %s :%s' % (0, i, name, caps))
     print('%2d %-22s %-30s' % (i, name, stream))
 
 os.makedirs(os.path.join(out, 'proc/asound'), exist_ok=True)

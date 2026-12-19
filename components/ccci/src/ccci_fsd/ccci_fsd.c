@@ -36,11 +36,11 @@
 #define FS_FRAME_READ (CCCI_MTU + 4)
 #define FS_FRAME_MAX CCCI_MTU
 #define FS_HDR sizeof(struct ccci_header)
-#define FS_PROLOGUE (FS_HDR + 4) /* + the op word */
+#define FS_OP_AT FS_HDR          /* the op word, repeated in every frame */
+#define FS_PAYLOAD (FS_HDR + 4)  /* first payload byte of a frame */
 #define FS_BODY_MAX 16432        /* largest reassembled body, PROTOCOL.md */
 #define FS_PATH_MAX 512
 #define FS_HANDLES 160
-#define FS_SLOTS 5
 
 #define FS_MORE 0x80000000u
 #define FS_OP_FLAG 0xffff0000u /* the reply carries this in the op */
@@ -90,6 +90,7 @@ enum fs_op {
     FS_OP_OTP_QUERY = 0x101f,
     FS_OP_OTP_LOCK = 0x1020,
     FS_OP_RESTORE = 0x1021,
+    FS_OP_ITEM = 0x1022,
 };
 
 static const char* const fs_op_name[] = {
@@ -126,11 +127,13 @@ static const char* const fs_op_name[] = {
         [0x101f] = "otp-query",
         [0x1020] = "otp-lock",
         [0x1021] = "restore",
+        [0x1022] = "item",
 };
 
 struct fs_handle {
     bool used;
     bool dir;
+    bool sync; /* opened with create or truncate: the blob flushes it on close */
     int fd;
     DIR* dp;
     char path[FS_PATH_MAX];
@@ -155,6 +158,7 @@ static char md_suffixes[FS_MAX_SUFFIXES][8];
 static size_t md_suffix_count;
 static char startup_dirs[FS_MAX_STARTUP_DIRS][PATH_MAX];
 static size_t startup_dir_count;
+static char conf_dsp_fallback[PATH_MAX];
 
 static void config_load(void) {
     char buf[FS_CONFIG_MAX];
@@ -191,6 +195,9 @@ static void config_load(void) {
         md_suffix_count++;
     }
 
+    value = mtkoss_config_str(cfg, "fsd_dsp_fallback", CCCI_DEFAULT_FSD_DSP_FALLBACK);
+    snprintf(conf_dsp_fallback, sizeof(conf_dsp_fallback), "%s", value);
+
     value = mtkoss_config_str(cfg, "fsd_startup_dirs", CCCI_DEFAULT_FSD_STARTUP_DIRS);
     snprintf(buf, sizeof(buf), "%s", value);
     save = NULL;
@@ -210,13 +217,6 @@ static bool conf_verbose;
 static int conf_md;
 
 static struct fs_handle handles[FS_HANDLES];
-
-/* per-slot reassembly of a message that arrives in several frames */
-static struct {
-    uint32_t hdr[4];
-    uint32_t len;
-    uint8_t body[FS_BODY_MAX];
-} slots[FS_SLOTS];
 
 static volatile sig_atomic_t stop_requested;
 
@@ -275,14 +275,30 @@ static void wake_unlock(const char* name) {
 
 /* ---- properties ---- */
 
-/* Wait until the modem status property is ready. */
-static void wait_md_ready(void) {
-    char value[PROP_VALUE_MAX];
-    unsigned int i;
+/* Current value of mtk.md<N>.status, or false when it has none. */
+static bool md_status(char* value, size_t len) {
+    char v[PROP_VALUE_MAX];
 
-    for (i = 0; !stop_requested; i++) {
-        if (__system_property_get(conf_status_prop, value) > 0 &&
-            !strncmp(value, CCCI_FSD_STATUS_READY, strlen(CCCI_FSD_STATUS_READY)))
+    if (__system_property_get(conf_status_prop, v) <= 0) return false;
+    snprintf(value, len, "%s", v);
+    return true;
+}
+
+/*
+ * Wait until the monitor daemon has moved the modem status off "init".
+ *
+ * The stock daemon polls for that and nothing else (FUN_00001334..0x1388:
+ * property_get, then strcmp with "init", 100 ms between tries).  It must not
+ * wait for "ready": mtk.md<N>.status only becomes "ready" after the modem's
+ * boot handshake, and the modem's boot needs this daemon to answer its file
+ * requests, so waiting for "ready" here deadlocks the modem.  ccci_mdinit
+ * publishes init -> init_done -> bootup -> ready (SPEC.md section 7).
+ */
+static void wait_md_status_leaves_init(void) {
+    char value[PROP_VALUE_MAX];
+
+    while (!stop_requested) {
+        if (__system_property_get(conf_status_prop, value) > 0 && strcmp(value, CCCI_STATUS_INIT))
             return;
         usleep(100000);
     }
@@ -310,6 +326,35 @@ static int fs_decode_path(const uint8_t* seg, uint32_t len, char* out, size_t ou
     out[o] = '\0';
     if (o == 0) return -EINVAL;
     return 0;
+}
+
+/* ---- the MD image postfix, which names the DSP firmware ---- */
+
+/*
+ * The kernel knows which modem image this phone runs and reports its postfix
+ * string: CCCI_IOC_GET_EXT_MD_POST_FIX copies IMG_POSTFIX_LEN bytes of
+ * md->post_fix (port_char.c:771-777, mt_ccci_common.h:363 and :780), which
+ * ccci_util_lib_load_img.c:936 builds as "<md>_<type>_n" -- "1_lwg_n" on the
+ * phone.  The stock daemon asks for it on every DSP request and ignores the
+ * name the modem sends (phone trace: request W:\dsp_5_wl_n.bin, open
+ * /system/etc/firmware/dsp_1_lwg_n.bin).  An empty answer means this kernel
+ * cannot tell us; see fs_open_translate() for what happens then.
+ */
+static int conf_dev_fd = -1;
+
+static const char* md_post_fix(void) {
+    static char post[CCCI_IMG_POSTFIX_LEN + 1];
+    int ret;
+
+    memset(post, 0, sizeof(post));
+    if (conf_dev_fd < 0) return post;
+    ret = ioctl(conf_dev_fd, CCCI_IOC_GET_EXT_MD_POST_FIX, post);
+    if (ret < 0) {
+        trace("fsd: CCCI_IOC_GET_EXT_MD_POST_FIX failed: %d\n", errno);
+        post[0] = '\0';
+    }
+    post[CCCI_IMG_POSTFIX_LEN] = '\0';
+    return post;
 }
 
 /*
@@ -341,29 +386,79 @@ static bool fs_contains_symlink(const char* root, const char* full) {
     return false;
 }
 
+static int fs_translate(const uint8_t* seg, uint32_t len, char* out, size_t outsz);
+
+/* Partition root configured for a drive letter, or NULL. */
+static const char* fs_drive_root(char letter) {
+    size_t i;
+
+    for (i = 0; i < fs_partition_count; i++)
+        if (letter == fs_partitions[i].drive[0]) return conf_roots[i];
+    return NULL;
+}
+
+/*
+ * Translation for the two operations that open a file: open and item access.
+ *
+ * A W: path (the DSP firmware drive) does not use the name the modem sent.
+ * The stock daemon asks the kernel for the modem image postfix and opens
+ * "<W: root>/dsp_<postfix>.bin" (phone trace: request W:\dsp_5_wl_n.bin, open
+ * /system/etc/firmware/dsp_1_lwg_n.bin), then the same name below
+ * /custom/etc/firmware ("DSP image %s not exist, try CIP path %s", rodata
+ * 0x12ef0).  Other operations -- attributes, find, create -- use the plain
+ * translation, which is what the stock daemon does there.
+ *
+ * When the kernel reports no postfix there is no name to build; serving the
+ * path the modem sent is the only answer left, where the blob would format
+ * leftover stack bytes into the name.
+ */
+static int fs_open_translate(const uint8_t* seg, uint32_t len, char* out, size_t outsz) {
+    char dos[FS_PATH_MAX];
+    const char* root;
+    const char* post;
+    char dsp[FS_PATH_MAX];
+
+    if (fs_decode_path(seg, len, dos, sizeof(dos))) return fs_translate(seg, len, out, outsz);
+    if (dos[0] != 'W' || dos[1] != ':') return fs_translate(seg, len, out, outsz);
+    root = fs_drive_root('W');
+    if (!root) return fs_translate(seg, len, out, outsz);
+    if (strstr(dos, "..")) return FS_ERR_INVALID_PATH;
+    post = md_post_fix();
+    if (!post[0]) return fs_translate(seg, len, out, outsz);
+
+    if (snprintf(dsp, sizeof(dsp), "%s/dsp_%s.bin", root, post) >= (int)sizeof(dsp))
+        return FS_ERR_INVALID_PATH;
+    if (access(dsp, F_OK)) {
+        /* "DSP image %s not exist, try CIP path %s" */
+        if (!conf_dsp_fallback[0]) return FS_ERR_NOT_FOUND;
+        if (snprintf(dsp, sizeof(dsp), "%s/dsp_%s.bin", conf_dsp_fallback, post) >=
+            (int)sizeof(dsp))
+            return FS_ERR_INVALID_PATH;
+        root = conf_dsp_fallback;
+    }
+    if (snprintf(out, outsz, "%s", dsp) >= (int)outsz) return FS_ERR_INVALID_PATH;
+    if (fs_contains_symlink(root, out)) return FS_ERR_FAIL;
+    return 0;
+}
+
 /*
  * Translate a DOS-style path to its partition root.  Drive letters map to one
  * partition each with no fallback; an unknown drive is FS_ERR_INVALID_DRIVE
  * and ".." is FS_ERR_INVALID_PATH.  See SPEC.md, ccci_fsd section 7.
+ *
+ * A doubled separator is left in place instead of being refused: the modem
+ * asks for "X:\\ST33A004" and the stock daemon opens "/protect_f/md//ST33A004"
+ * (phone trace), which the kernel resolves like the single-separator name.
  */
 static int fs_translate(const uint8_t* seg, uint32_t len, char* out, size_t outsz) {
     char dos[FS_PATH_MAX];
     const char* root;
     const char* p;
     size_t o;
-    size_t i;
 
     if (fs_decode_path(seg, len, dos, sizeof(dos))) return FS_ERR_INVALID_DRIVE;
 
-    root = NULL;
-    if (dos[1] == ':') {
-        for (i = 0; i < fs_partition_count; i++) {
-            if (dos[0] == fs_partitions[i].drive[0]) {
-                root = conf_roots[i];
-                break;
-            }
-        }
-    }
+    root = (dos[1] == ':') ? fs_drive_root(dos[0]) : NULL;
     if (!root) return FS_ERR_INVALID_DRIVE;
 
     if (strstr(dos, "..")) return FS_ERR_INVALID_PATH;
@@ -381,7 +476,6 @@ static int fs_translate(const uint8_t* seg, uint32_t len, char* out, size_t outs
     for (; *p; p++) {
         char c = (*p == '\\') ? '/' : *p;
 
-        if (c == '/' && o && out[o - 1] == '/') return FS_ERR_INVALID_PATH;
         if (o + 1 >= outsz) return FS_ERR_INVALID_PATH;
         out[o++] = c;
     }
@@ -450,7 +544,7 @@ struct fs_reply {
 static void reply_init(struct fs_reply* r, uint8_t* buf, size_t cap) {
     r->buf = buf;
     r->cap = cap;
-    r->len = FS_PROLOGUE + 4; /* header + count */
+    r->len = FS_PAYLOAD + 4; /* header, op, count */
     r->count = 0;
     r->seg_open = false;
 }
@@ -537,6 +631,19 @@ static bool req_path(struct fs_req* q, char* out, size_t outsz, int* err) {
     return *err == 0;
 }
 
+/* req_path() for the operations that open a file (see fs_open_translate). */
+static bool req_path_open(struct fs_req* q, char* out, size_t outsz, int* err) {
+    const uint8_t* data;
+    uint32_t len;
+
+    if (!req_seg(q, &data, &len)) {
+        *err = FS_ERR_INVALID_PATH;
+        return false;
+    }
+    *err = fs_open_translate(data, len, out, outsz);
+    return *err == 0;
+}
+
 static int32_t path_attr(const char* path) {
     struct stat st;
 
@@ -600,7 +707,7 @@ static void op_open(struct fs_req* q, struct fs_reply* r, bool with_out) {
     int flags;
     uint8_t tail[8] = {0};
 
-    if (!req_path(q, path, sizeof(path), &err) || !req_u32(q, &mode) ||
+    if (!req_path_open(q, path, sizeof(path), &err) || !req_u32(q, &mode) ||
         (with_out && !req_u32(q, &dummy))) {
         if (!err) err = FS_ERR_INVALID_DRIVE;
         trace("fsd: open: bad arguments (%d)\n", err);
@@ -657,6 +764,13 @@ static void op_open(struct fs_req* q, struct fs_reply* r, bool with_out) {
         return;
     }
     snprintf(h->path, sizeof(h->path), "%s", path);
+    /*
+     * The stock daemon flushes the file on close only when the handle was
+     * opened with the create or the truncate bit; a handle opened read/write
+     * with mode 0 is not flushed even after a write (test case `flush`, and
+     * the phone trace's 29 fsyncs out of 31 closes).
+     */
+    h->sync = (mode & (0x10000 | 0x20000)) != 0;
     reply_u32(r, idx);
     if (with_out) reply_seg(r, tail, sizeof(tail));
 }
@@ -770,7 +884,7 @@ static void op_close(struct fs_req* q, struct fs_reply* r) {
         reply_u32(r, FS_ERR_INVALID_HANDLE);
         return;
     }
-    if (!h->dir && h->fd >= 0) fsync(h->fd);
+    if (!h->dir && h->fd >= 0 && h->sync) fsync(h->fd);
     handle_close(h);
     reply_u32(r, FS_OK);
 }
@@ -968,6 +1082,120 @@ static void op_disk_info(struct fs_reply* r) {
     reply_seg(r, b, sizeof(b));
 }
 
+/*
+ * 0x1022, the modem's item access ("cmpt_Read" in the stock daemon, rodata
+ * 0x13f64).  Its request is the DOS path plus a 40-byte descriptor that the
+ * blob copies to its stack whole (0x312c..0x317c copies 40 bytes) and then
+ * interprets word by word:
+ *
+ *   +0   operation flags, one bit per step of the sequence the blob logs
+ *        ("cmpt_Read, miss read flag" 0x13ffc, "miss close flag" 0x13fe0):
+ *        1 open, 2 fstat, 4 seek, 8 read, 16 close.  The modem sends 0x1f
+ *        (open, size, seek, read, close) and 0x13 (open, size, close).
+ *   +20  byte offset for the seek
+ *   +32  byte count for the read
+ *   +4, +8, +12, +24, +28, +36 hold modem-side values (0x700/0x100, pointers
+ *        into the modem's own memory) that the daemon never looks at; they
+ *        change from request to request with no effect on the reply, which the
+ *        differential test checks by varying them.
+ *
+ * The reply is four segments: 8 bytes of { flags, 0 } (all zero when the
+ * request failed), the file size, the byte count actually read, then those
+ * bytes.  The stock daemon opens the file read-only for every request and
+ * closes it again, so the modem's offset and length are absolute and need no
+ * handle.  A descriptor without the close bit, or one that names a directory,
+ * is refused with -18; a missing file answers -9 and an unknown drive -19.
+ *
+ * See SPEC.md, ccci_fsd section 8.
+ */
+#define FS_ITEM_DESC 40
+#define FS_ITEM_SZ 2      /* the descriptor asks for the file size */
+#define FS_ITEM_READ 8    /* the descriptor asks for data */
+#define FS_ITEM_CLOSE 16  /* the descriptor asks for the close */
+#define FS_ITEM_MAX_DATA (FS_FRAME_MAX - 64)
+
+/*
+ * A failed item request answers four segments too: { 0, code } in place of
+ * { flags, 0 }, then 0, 0 and an empty data segment.
+ */
+static void item_reply_error(struct fs_reply* r, int32_t code) {
+    uint8_t head[8];
+
+    put_le32(head, 0);
+    put_le32(head + 4, (uint32_t)code);
+    reply_seg(r, head, sizeof(head));
+    reply_u32(r, 0);
+    reply_u32(r, 0);
+    reply_seg(r, NULL, 0);
+}
+
+static void op_item(struct fs_req* q, struct fs_reply* r, uint8_t* scratch, size_t scratch_sz) {
+    char path[FS_PATH_MAX];
+    const uint8_t* desc;
+    uint32_t desc_len;
+    int err = 0;
+    uint32_t flags, offset, want;
+    uint8_t head[8];
+    struct stat st;
+    int fd;
+    ssize_t got = 0;
+    int32_t size = 0;
+
+    if (!req_path_open(q, path, sizeof(path), &err)) {
+        item_reply_error(r, err ? err : FS_ERR_INVALID_PATH);
+        return;
+    }
+    if (!req_seg(q, &desc, &desc_len) || desc_len < FS_ITEM_DESC) {
+        /* The blob reads 40 bytes out of the segment without checking. */
+        item_reply_error(r, FS_ERR_FAIL);
+        return;
+    }
+    flags = get_le32(desc);
+    offset = get_le32(desc + 20);
+    want = get_le32(desc + 32);
+
+    if (!(flags & FS_ITEM_CLOSE)) {
+        trace("cmpt_Read: [error]miss close flag: %#x\n", flags);
+        item_reply_error(r, FS_ERR_FAIL);
+        return;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        trace("cmpt_Read: [error]fail open %s: %d\n", path, errno);
+        item_reply_error(r, (errno == ENOENT) ? FS_ERR_NOT_FOUND : FS_ERR_FAIL);
+        return;
+    }
+    if (fstat(fd, &st) || S_ISDIR(st.st_mode)) {
+        trace("cmpt_Read: [error]not a file %s\n", path);
+        close(fd);
+        item_reply_error(r, FS_ERR_FAIL);
+        return;
+    }
+    if (flags & FS_ITEM_SZ) size = (int32_t)st.st_size;
+
+    if (flags & FS_ITEM_READ) {
+        if (want > scratch_sz) want = scratch_sz;
+        if (want > FS_ITEM_MAX_DATA) want = FS_ITEM_MAX_DATA;
+        if (offset > (uint32_t)st.st_size) offset = (uint32_t)st.st_size;
+        got = -1;
+        if (lseek(fd, (off_t)offset, SEEK_SET) >= 0) got = want ? read(fd, scratch, want) : 0;
+        if (got < 0) {
+            trace("cmpt_Read: [error]fail read %s: %d\n", path, errno);
+            close(fd);
+            item_reply_error(r, FS_ERR_FAIL);
+            return;
+        }
+    }
+    close(fd);
+
+    put_le32(head, flags);
+    put_le32(head + 4, 0);
+    reply_seg(r, head, sizeof(head));
+    reply_u32(r, size);
+    reply_u32(r, (int32_t)got);
+    reply_seg(r, got > 0 ? scratch : NULL, got > 0 ? (size_t)got : 0);
+}
+
 static void op_cluster_size(struct fs_req* q, struct fs_reply* r) {
     char path[FS_PATH_MAX];
     int err = 0;
@@ -1072,6 +1300,8 @@ static void op_find_first(struct fs_req* q, struct fs_reply* r) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) >= (int)sizeof(full)) continue;
         if (stat(full, &st)) continue;
+        /* The stock daemon never lists a directory (see SPEC.md, find record). */
+        if (S_ISDIR(st.st_mode)) continue;
         find_record(rec, &st);
         memcpy(h->last_record, rec, sizeof(rec));
         /* find-first answers 1 and find-next 0 in their result segment. */
@@ -1113,6 +1343,7 @@ static void op_find_next(struct fs_req* q, struct fs_reply* r) {
         if (snprintf(full, sizeof(full), "%s/%s", h->path, de->d_name) >= (int)sizeof(full))
             continue;
         if (stat(full, &st)) continue;
+        if (S_ISDIR(st.st_mode)) continue;
         find_record(rec, &st);
         /* find-next answers 0 in its result segment. */
         reply_u32(r, 0);
@@ -1228,6 +1459,9 @@ static void dispatch(const uint8_t* body, uint32_t body_len, uint32_t op, struct
             trace("fsd: restore refused\n");
             reply_u32(r, FS_ERR_FAIL);
             break;
+        case FS_OP_ITEM:
+            op_item(&q, r, scratch, sizeof(scratch));
+            break;
         case FS_OP_OTP_1D:
         case FS_OP_OTP_WRITE:
         case FS_OP_OTP_QUERY:
@@ -1254,56 +1488,66 @@ static void dispatch(const uint8_t* body, uint32_t body_len, uint32_t op, struct
     }
 }
 
-/* Copy one frame's body into its slot and return the body to parse, or NULL
- * while the message is still incomplete. */
+/*
+ * Reassemble one message from the frames the kernel hands over.
+ *
+ * A frame is 16 header bytes, the op word, then payload; a message longer than
+ * one frame is split so that every frame but the last has bit 31 of hdr0 set.
+ * Every frame repeats the 16-byte header *and* the op word, so the payload
+ * starts at offset 20 (FS_PAYLOAD) in each of them, and the reassembled body is
+ * the count word followed by the segments.  The stock daemon copies the same
+ * way: on the phone the modem's 16256-byte write of CALIBRAT/EL08_000 arrives
+ * as five frames, and the bytes the blob wrote to the file are frame[20:] of
+ * each frame one after the other (tests/ccci_fsd, case `write`).
+ *
+ * Only one message is in flight at a time: the daemon reads a frame, answers,
+ * and reads the next one.
+ */
+static uint8_t msg_body[FS_BODY_MAX];
+static uint32_t msg_len;
+static bool msg_open;
+
 static const uint8_t* assemble(const uint8_t* frame_buf, size_t n, uint32_t* body_len, uint32_t* op,
                                uint32_t hdr[4]) {
-    uint32_t slot;
-    uint32_t need;
-    const uint8_t* body;
-    uint32_t body_n;
+    const uint8_t* payload;
+    uint32_t payload_n;
 
-    if (n < FS_PROLOGUE) return NULL;
+    if (n < FS_PAYLOAD) return NULL;
 
     hdr[0] = get_le32(frame_buf + 0);
     hdr[1] = get_le32(frame_buf + 4);
     hdr[2] = get_le32(frame_buf + 8);
     hdr[3] = get_le32(frame_buf + 12);
-    slot = hdr[2];
-    if (slot >= FS_SLOTS) slot = 0;
 
     *body_len = 0;
-    *op = 0;
+    *op = get_le32(frame_buf + FS_OP_AT);
 
-    if (hdr[1] < FS_PROLOGUE || hdr[1] > n) return NULL;
-    body = frame_buf + FS_HDR;
-    body_n = hdr[1] - FS_HDR;
-
-    if (hdr[0] & FS_MORE) {
-        if (slots[slot].len + body_n > FS_BODY_MAX) slots[slot].len = 0;
-        memcpy(slots[slot].body + slots[slot].len, body, body_n);
-        slots[slot].len += body_n;
+    if (hdr[1] < FS_PAYLOAD || hdr[1] > n) {
+        msg_open = false;
+        msg_len = 0;
         return NULL;
     }
-    if (slots[slot].len) {
-        need = slots[slot].len;
-        if (need + body_n > FS_BODY_MAX) {
-            slots[slot].len = 0;
-            return NULL;
-        }
-        memcpy(slots[slot].body + need, body, body_n);
-        slots[slot].len += body_n;
-        *body_len = slots[slot].len;
-        slots[slot].len = 0;
-        *op = get_le32(slots[slot].body);
-        return slots[slot].body;
+    payload = frame_buf + FS_PAYLOAD;
+    payload_n = hdr[1] - FS_PAYLOAD;
+
+    if (!msg_open) {
+        msg_open = true;
+        msg_len = 0;
     }
-    if (body_n > FS_BODY_MAX) return NULL;
-    *body_len = body_n;
-    *op = (body_n >= 4) ? get_le32(body) : 0;
-    memcpy(slots[slot].body, body, body_n);
-    slots[slot].len = 0;
-    return slots[slot].body;
+    if (msg_len + payload_n > FS_BODY_MAX) {
+        trace("fsd: message longer than %d bytes, dropped\n", FS_BODY_MAX);
+        msg_open = false;
+        msg_len = 0;
+        return NULL;
+    }
+    memcpy(msg_body + msg_len, payload, payload_n);
+    msg_len += payload_n;
+
+    if (hdr[0] & FS_MORE) return NULL;
+
+    msg_open = false;
+    *body_len = msg_len;
+    return msg_body;
 }
 
 static void serve(int fd) {
@@ -1325,9 +1569,11 @@ static void serve(int fd) {
         body = assemble(in, (size_t)n, &body_len, &op, hdr);
         if (!body) continue;
 
+        /* The DSP file name comes from an ioctl on this descriptor. */
+        conf_dev_fd = fd;
         wake_lock(CCCI_FSD_WAKE_LOCK);
         reply_init(&r, out, sizeof(out));
-        dispatch(body + 4, body_len >= 4 ? body_len - 4 : 0, op, &r);
+        dispatch(body, body_len, op, &r);
         reply_finish(&r, hdr, op);
         total = r.len;
         if (write(fd, out, total) != (ssize_t)total)
@@ -1355,6 +1601,11 @@ static void mkdir_p(const char* path, mode_t mode) {
 /*
  * Set up the partition roots for the modem index in argv[1] (0 MD1, 1 MD2,
  * 2 MD3) and create the NVRAM directories.  See SPEC.md, ccci_fsd.
+ *
+ * The MD suffix only belongs on the NVRAM trees, whose configured root is
+ * ".../md": the stock daemon's per-MD tables (.data 0x18280 for MD1, 0x18320
+ * for MD2, 0x183c0 for MD3) differ only in those three entries, while the DSP
+ * firmware root and the common tree stay the same for every MD.
  */
 static int setup_roots(int md) {
     size_t i;
@@ -1365,9 +1616,14 @@ static int setup_roots(int md) {
     }
     conf_md = md;
     snprintf(conf_status_prop, sizeof(conf_status_prop), CCCI_FSD_STATUS_PROP_FMT, md + 1);
-    for (i = 0; i < fs_partition_count; i++)
-        snprintf(conf_roots[i], sizeof(conf_roots[i]), "%s%s", fs_partitions[i].root,
-                 md_suffixes[md]);
+    for (i = 0; i < fs_partition_count; i++) {
+        const char* root = fs_partitions[i].root;
+        size_t len = strlen(root);
+        bool suffixed = len >= 3 && !strcmp(root + len - 3, "/md");
+
+        snprintf(conf_roots[i], sizeof(conf_roots[i]), "%s%s", root,
+                 suffixed ? md_suffixes[md] : "");
+    }
 
     for (i = 0; i < startup_dir_count; i++) mkdir_p(startup_dirs[i], 0770);
     return 0;
@@ -1408,15 +1664,23 @@ int main(int argc, char** argv) {
         log_msg("md_fsd Ver:v2.02, CCCI Ver:1\n");
     }
 
-    wait_md_ready();
-
-    /* The device comes and goes with the modem; retry every 10 ms. */
+    /*
+     * Open the port first, then wait for the monitor daemon.  The stock blob
+     * does it in this order (open at FUN_00001270..0x1294, the status wait
+     * after it at 0x1360..0x1388) and the kernel logs that open two seconds
+     * before ccci_mdinit starts the modem.  Reversing it deadlocks: see
+     * wait_md_status_leaves_init().  The device comes and goes with the modem,
+     * so both opens retry every 10 ms, 600 times.
+     */
     for (i = 0; i < 600 && !stop_requested; i++) {
         fd = open(conf_dev, O_RDWR | O_CLOEXEC);
         if (fd >= 0) break;
         usleep(10000);
     }
+    wait_md_status_leaves_init();
     while (!stop_requested) {
+        char status[PROP_VALUE_MAX];
+
         if (fd < 0) {
             for (i = 0; i < 600 && !stop_requested; i++) {
                 fd = open(conf_dev, O_RDWR | O_CLOEXEC);
@@ -1424,7 +1688,11 @@ int main(int argc, char** argv) {
                 usleep(10000);
             }
             if (fd < 0) break;
+            wait_md_status_leaves_init();
         }
+        /* The modem is up: whatever it had open belongs to the old session. */
+        if (md_status(status, sizeof(status)) && !strcmp(status, CCCI_FSD_STATUS_READY))
+            handle_close_all();
         serve(fd);
         handle_close_all();
         close(fd);

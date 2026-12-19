@@ -478,6 +478,75 @@ def check_fences(logdir, scenarios, rep):
                       "%s: no fence left open at close" % sc)
 
 
+# -------------------------------------------------------------- the frame loop
+
+def check_frame_loop(logdir, scenarios, rep):
+    """SurfaceFlinger's side of the fence/timeline contract.
+
+    The scenario composes one frame per panel vsync and, like SurfaceFlinger,
+    refuses to compose while the previous frame's retire fence has not
+    signalled (SurfaceFlinger.cpp:1826-1836, 1954-1959).  On this kernel that
+    fence is the present fence GET_PRESENT_FENCE created, and it only signals
+    because the composer told the driver which session owns the primary path
+    (DISP_IOCTL_SET_SESSION_MODE -> primary_display.c:7188 -> :4800-4822);
+    a composer that skips that call freezes the display after one frame.
+    """
+    _g = need(rep, 10, logdir, "stall", scenarios)
+    if _g is None:
+        return
+    lines = read(os.path.join(logdir, "stall.repl.log"))
+    got = None
+    for line in lines:
+        m = re.match(r"^present_loop: frames=(\d+) presented=(\d+) missed=(\d+)$", line)
+        if m:
+            got = tuple(int(x) for x in m.groups())
+    rep.check(10, got is not None, "stall: the frame loop ran to its end",
+              str([l for l in lines if l.startswith("present_loop")]))
+    if got is None:
+        return
+    frames, presented, missed = got
+    rep.check(10, presented == frames and missed == 0,
+              "stall: every frame reached the panel, none was skipped for an "
+              "unsignalled retire fence",
+              "frames=%d presented=%d missed=%d" % got)
+    # the same run powers the panel off and on in the middle
+    modes = re.findall(r"setPowerMode (\w+) -> (-?\d+)", "\n".join(lines))
+    rep.check(10, [m[0] for m in modes] == ["OFF", "NORMAL"] and all(int(v) == 0 for _, v in modes),
+              "stall: the off/on in the middle succeeded and frames kept coming",
+              str(modes))
+    fds = fd_lines(os.path.join(logdir, "stall.repl.log"))
+    rep.check(10, fds.get("after close", {}).get("unsignalled") == 0,
+              "stall: no fence is left unsignalled at close",
+              str(fds.get("after close")))
+
+    # The same loop with the tap refusing DISP_IOCTL_SET_SESSION_MODE
+    # (HWC_TAP_FAIL): the driver never learns which session owns the primary
+    # path, so the first frame's retire fence stays unsignalled and every later
+    # frame is skipped.  That is the phone's symptom, and it is what makes the
+    # run above a test of this ioctl rather than of the harness.
+    if "stall-nomode" not in scenarios:
+        return
+    lines = read(os.path.join(logdir, "stall-nomode.repl.log"))
+    got = None
+    for line in lines:
+        m = re.match(r"^present_loop: frames=(\d+) presented=(\d+) missed=(\d+)$", line)
+        if m:
+            got = tuple(int(x) for x in m.groups())
+    rep.check(10, got is not None, "stall-nomode: the frame loop ran to its end",
+              str([l for l in lines if l.startswith("present_loop")]))
+    if got is None:
+        return
+    frames, presented, missed = got
+    rep.check(10, presented == 1 and missed == frames - 1,
+              "stall-nomode: without SET_SESSION_MODE the display stops after the "
+              "first frame, exactly as on the phone",
+              "frames=%d presented=%d missed=%d" % got)
+    tap = "\n".join(read(os.path.join(logdir, "stall-nomode.repl.tap.log")))
+    rep.check(10, "pgc->session_id is 0" in tap,
+              "stall-nomode: the emulated driver says why it released nothing",
+              "seen" if "pgc->session_id is 0" in tap else "the tap log has no such line")
+
+
 # ----------------------------------------------------------- shim sequence
 
 def check_shim_sequence(logdir, scenarios, rep):
@@ -515,14 +584,21 @@ def main():
     scenarios = sys.argv[2:]
     rep = Report()
     print("findings, from %s" % logdir)
-    check_handle_layout(logdir, scenarios, rep)
+    # The "stall" runs drive SurfaceFlinger's frame loop, including frames
+    # composed while the panel is off and a layer reduction between the two
+    # scenes, so the per-frame composition checks (which pair every frame with
+    # the one SET_INPUT_BUFFER it produced) do not apply to them;
+    # check_frame_loop() is the check for those runs.
+    per_frame = [s for s in scenarios if not s.startswith("stall")]
+    check_handle_layout(logdir, per_frame, rep)
     check_vsync(logdir, scenarios, rep)
-    check_composition(logdir, [s for s in scenarios if not s.startswith("fail-")], rep)
-    check_alpha(logdir, scenarios, rep)
-    check_stale_inputs(logdir, scenarios, rep)
-    check_overlay_eligibility(logdir, scenarios, rep)
-    check_max_layer(logdir, scenarios, rep)
+    check_composition(logdir, [s for s in per_frame if not s.startswith("fail-")], rep)
+    check_alpha(logdir, per_frame, rep)
+    check_stale_inputs(logdir, per_frame, rep)
+    check_overlay_eligibility(logdir, per_frame, rep)
+    check_max_layer(logdir, per_frame, rep)
     check_fences(logdir, scenarios, rep)
+    check_frame_loop(logdir, scenarios, rep)
     check_shim_sequence(logdir, scenarios, rep)
     print("%s: %d check(s) failed" % ("FAILED" if rep.failed else "PASSED", rep.failed))
     return 1 if rep.failed else 0

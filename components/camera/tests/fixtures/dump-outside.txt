@@ -1,0 +1,8 @@
+# A capture with nothing a program could use: every line is outside the aperture src/program.c
+# applies to, which is what the MIPI analog window looks like on its own. The converter must refuse to
+# turn this into an empty program.
+# range mipi-analog-0 0x10215800..0x10215840 mapped
+0x10215800 0xb1005800
+0x10215830 0xb1005830
+# range mipi-analog-1 0x10215c00..0x10215c40 mapped
+0x10215c00 0xb1005c00

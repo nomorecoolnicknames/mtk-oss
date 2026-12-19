@@ -13,6 +13,30 @@ under `qemu-arm` against an emulated kernel and compare what they do. They need:
 For the CT07 the kernel is github.com/nomorecoolnicknames/android_kernel_ctyon_ct07, branch
 `ct07-go-arm64`.
 
+## One host limit worth knowing before you read a failure
+
+The stock binaries are 32-bit Android programs.  32-bit bionic keeps a thread id
+in the 16-bit owner field of `pthread_mutex_t` and aborts at the first mutex
+lock when the tid does not fit:
+
+    Limited by the size of pthread_mutex_t, 32 bit bionic libc only accepts pid <= 65535
+
+That is a property of the *host's* PID counter, not of the binaries: after a
+host has created 65535 processes, every guest dies on start, stock and
+replacement alike, and the comparison has nothing to compare.  `tests/run.sh`
+checks `/proc/sys/kernel/ns_last_pid` first and exits with status 2 and that
+explanation instead of a screenful of abort-text differences.  Reboot the host,
+or run the suite early in its life; a PID namespace would also do it but needs
+`CAP_SYS_ADMIN`.
+
+The counter can also cross the limit *during* a run — a full audio suite creates
+a few hundred processes, and a shared host creates them too.  The check at the
+start cannot see that coming, so the symptom is a run whose later scenarios
+report differences made of `Limited by the size of pthread_mutex_t` lines (and
+whose `ack mode` checks fail).  Treat such a run as empty rather than as a
+failure and start again on a fresh host; `grep -l 'bionic libc only accepts'
+<outdir>/build/*.steps` says which guests were affected.
+
 ## Testing on a busy machine
 
 The differential tests run the stock blobs and the replacements under `qemu-arm`
@@ -133,3 +157,41 @@ passed on a quiet machine.
 `audio/tests/run.sh` also passed the `check_ack_modes` cases with the
 calibration-scaled limit under load (`CALL_MS` well under the scaled bound, and
 the 10 s bound unchanged at a quiet factor of about 100%).
+
+## hwc: the present fence timeline
+
+`hwc/tests` models one piece of kernel state that the component cannot do
+without: the display session that owns the primary path and the timeline its
+present fence is drawn from.  The tap (`components/hwc/tests/tap/tap.c`) keeps
+`pgc->session_id` and the present fence index, and releases a present fence
+only when a panel vsync arrives while a session is set - the rule in
+`primary_display.c:4799-4822`, fed by `mtk_disp_mgr.c:527-531`.
+
+The ticks come from the harness, not from the clock: it calls
+`hwctap_vsync_tick()` after each frame it submits, so a run produces the same
+fence sequence on an idle and on a loaded host.  The only wall-clock delay in
+the suite is the 300 ms `closewait` case.
+
+Two cases in `run.sh` depend on that model.
+
+- `stall` composes one frame per tick across eight ticks, with a panel off/on
+  in the middle, and asserts `frames=8 presented=8 missed=0` plus no fence
+  left unsignalled at close.
+- `stall-nomode` runs the same loop with the tap refusing
+  `DISP_IOCTL_SET_SESSION_MODE` (`HWC_TAP_FAIL=SET_SESSION_MODE`) and asserts
+  `presented=1 missed=7`: with no session the first retire fence is never
+  signalled, SurfaceFlinger's `previousFramePending` check skips every later
+  frame, and the panel keeps the first one.  This is the phone's symptom
+  (`components/hwc/NOTES-stall.md`), and it is why `stall` tests the
+  session-mode call rather than the harness.
+
+To watch `stall` fail before the fix, remove the `disp_set_session_mode()`
+call from `disp_open_display()` in `components/hwc/hwc.c`, build the module
+into a scratch directory with the same flags `tests/build.sh` uses, and run
+the harness on it:
+
+    hwc_harness <scratch>/hwcomposer_nofix.so stall
+
+It prints `present_loop: frames=8 presented=1 missed=7`.  With the call the
+same binary prints `presented=8 missed=0`, and the tap log shows the session
+id it was given.
