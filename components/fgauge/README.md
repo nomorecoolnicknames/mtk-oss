@@ -11,6 +11,8 @@ kernel's own software gauge already publishes battery capacity. The component
 therefore ships a `fuelgauged` that logs why it has nothing to do and exits 0.
 `lib/libfgauge.so` is not reimplemented; the recommended change is to delete
 both blobs and the init service with `patches/0001-drop-fuelgauged.patch`.
+If the service stays, mark it `oneshot` in the device init script: init restarts
+an exited service every 5 s otherwise.
 
 - `SPEC.md` — merged specification, kernel evidence, deliberate differences
   and mental model of the emulated kernel.

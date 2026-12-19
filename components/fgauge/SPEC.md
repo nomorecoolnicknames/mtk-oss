@@ -207,7 +207,8 @@ Everything else in the contract above is matched or removed.
   a kernel notification forever. The replacement does not `dlopen` the library
   or call setup; it logs one message and returns 0. Reason: safety and
   availability — the stock path has no kernel channel and cannot affect
-  charging, and an exiting daemon cannot hold a charger-mode slot or spin.
+  charging, and an exiting daemon cannot hold a charger-mode slot. The init
+  service must then be `oneshot`, or init restarts it every 5 s.
 - **Logging path and message text differ.** The stock daemon and library write
   their diagnostics to `/dev/kmsg`; the replacement emits one info line through
   `__android_log_print` and does not open `/dev/kmsg`. Reason: the replacement
