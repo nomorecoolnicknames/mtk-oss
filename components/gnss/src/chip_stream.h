@@ -217,6 +217,98 @@ typedef struct {
 int chip_decode_message(uint8_t cmd, const uint8_t *payload, size_t len,
                         chip_message_t *out);
 
+/* ------------------------------------------------------------------------- */
+/* Measurement fields (SPEC.md 5.5).                                          */
+/*                                                                           */
+/* After the engine download every chip payload is obfuscated on the wire;   */
+/* callers decode the clear payload (chip_obfuscate() turns wire bytes into  */
+/* clear bytes, as libmnl func_958e does).  32-bit fields travel as two      */
+/* little-endian halves, high half first.                                    */
+/* ------------------------------------------------------------------------- */
+
+#define CHIP_SYS_GPS 1u
+#define CHIP_SYS_SBAS 2u
+#define CHIP_SYS_GALILEO 4u
+#define CHIP_SYS_QZSS 8u
+#define CHIP_SYS_GLONASS 16u
+#define CHIP_SYS_BEIDOU 32u
+
+/* Command 0x29: one tracking channel, as func_7b40 unpacks it into the
+ * engine's two channel records (offsets there in brackets). */
+typedef struct {
+    uint8_t slot;          /* byte 0: channel slot (ids 32..36 remapped) */
+    uint8_t svid;          /* byte 1: PRN, 1-based          [R1+1] */
+    uint8_t system;        /* byte 2: CHIP_SYS_*            [R1+0] */
+    uint8_t cn0;           /* byte 3: C/N0, dB-Hz           [R1+4] */
+    uint8_t b4;            /* byte 4                        [R1+6] */
+    uint8_t b5;            /* byte 5                        [R1+2] */
+    uint8_t quality;       /* byte 6                        [R1+7] */
+    uint16_t flags;        /* bytes 7..8                    [R1+10] */
+    uint16_t b9;           /* bytes 9..10                   [R1+12] */
+    uint16_t lock_ms;      /* bytes 12..13                  [R1+16] */
+    uint16_t b14;          /* bytes 14..15                  [R1+18] */
+    uint16_t b16;          /* bytes 16..17                  [R1+20] */
+    uint8_t state;         /* byte 18: 5 = code locked      [R1+22] */
+    uint16_t b19;          /* bytes 19..20                  [R2+0x0c] */
+    uint32_t epochs;       /* bytes 21..24: 1.5 s epochs    [R2+0x10] */
+    uint32_t chips;        /* bytes 25..28: chips           [R2+0x14] */
+    uint16_t chip_frac;    /* bytes 29..30: 2^-16 chip      [R2+0x02] */
+    int32_t range_rate;    /* bytes 31..34: 2^-16 m/s, + closing [R2+0x1c] */
+    int32_t adr_cycles;    /* bytes 35..38: carrier cycles  [R2+0x24] */
+    uint16_t adr_frac;     /* bytes 39..40: 2^-16 cycle     [R2+0x04] */
+    uint16_t b41;          /* bytes 41..42                  [R2+0x06] */
+    uint8_t b43;           /* byte 43                       [R2+0x01] */
+    uint8_t b45;           /* byte 45                       [R1+8] */
+    int16_t b47;           /* bytes 47..48                  [R1+32] */
+    uint16_t b49;          /* bytes 49..50                  [R1+28] */
+    uint16_t b51;          /* bytes 51..52                  [R1+30], [R2+0x20] */
+    uint16_t b53;          /* bytes 53..54                  [R2+0x18] */
+    uint16_t b55;          /* bytes 55..56                  [R1+24] */
+} chip_meas_t;
+
+uint32_t chip_rd_split32(const uint8_t *p);
+void chip_wr_split32(uint8_t *p, uint32_t v);
+
+/* Unpack a 57-byte 0x29 payload.  Returns 0, or -1 on a short payload. */
+int chip_meas_decode(const uint8_t *payload, size_t len, chip_meas_t *m);
+
+/* Inverse of chip_meas_decode, for synthetic tests. */
+void chip_meas_encode(const chip_meas_t *m, uint8_t payload[57]);
+
+/* Synchronisation level libmnl derives from the flags (0x345f4): 10..17 for
+ * the flag pairs 0x00a .. 0x888, 1 or 2 otherwise, 0 for an empty channel.
+ * 0x354b0 forms a pseudorange only above 9. */
+int chip_meas_sync_level(const chip_meas_t *m);
+
+/* The gates libmnl applies before it forms a pseudorange (0x354b0): GPS or
+ * QZSS, state 5, a lock time, a synchronisation level above 9 and a quality
+ * byte above 63, or above 48 with a C/N0 above 23. */
+int chip_meas_usable(const chip_meas_t *m);
+
+/* Signal transmit time, seconds of the GPS week (libmnl 0x34170):
+ * epochs * 1.5 + (chips + chip_frac / 2^16) / 1.023e6, wrapped to a week. */
+double chip_meas_tx_time(const chip_meas_t *m);
+
+/* Pseudorange rate in m/s (libmnl reports -range_rate / 2^16). */
+double chip_meas_prr(const chip_meas_t *m);
+
+/* Code phase in chips within the 1 ms code (what mtk_gps_get_measurement
+ * reports): chips % 1023 + chip_frac / 2^16. */
+double chip_meas_code_phase(const chip_meas_t *m);
+
+/* Command 0x28 and 0x2c: the receiver millisecond tick of the epoch
+ * (0x28 bytes 1..4, 0x2c bytes 0..3).  Returns 0 on a short payload. */
+uint32_t chip_epoch_tick_ms(uint8_t cmd, const uint8_t *payload, size_t len);
+
+/* Command 0x2b navigation block: SV id from bytes 2..3, the subframe or page
+ * id from byte 4. */
+typedef struct {
+    uint16_t svid;
+    uint8_t page;
+    uint16_t head;  /* bytes 0..1 */
+} chip_nav_head_t;
+int chip_nav_head(const uint8_t *payload, size_t len, chip_nav_head_t *h);
+
 /* Named subcommand lengths of incoming command 0x2f (func_95c4 0x9b14).
  * Returns the expected payload length or -1 for an unsupported subcommand. */
 int chip_cmd2f_len(uint8_t sub);

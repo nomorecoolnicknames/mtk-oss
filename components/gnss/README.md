@@ -13,6 +13,7 @@ engine, writes the NMEA the HAL reads and answers the two sockets.
 - `src/ephemeris.c` - GPS L1 C/A subframe and ephemeris decoder, and the
   satellite position/clock computation;
 - `src/pvt.c` - weighted least-squares PVT from pseudoranges;
+- `src/gnss_fix.c` - one epoch of measurement blocks to a checked position;
 - `src/mnld/` - the daemon: `mnld_main.c` (the order of operations and the 1 Hz
   loop), `mnld_chip.c` (device, ioctls, termios probe, frames, engine download,
   receive dispatch), `mnld_hal.c` (the HAL sockets), `mnld_nmea.c` (the sentence
@@ -37,9 +38,13 @@ kernel source.
 
 The daemon brings the chip up and down as the recording shows, sends the frame
 sizes and order the recording shows, decodes everything the chip sends back, and
-serves the HAL.  It does **not** produce a position: the units of the
-per-channel measurement blocks are not recovered yet, so the PVT core is not
-given made-up ranges and the NMEA output always says "no fix".  See `NOTES.md`.
+serves the HAL.  It decodes the per-channel measurement blocks and the broadcast
+navigation words with the field map and units libmnl uses (proven against the
+stock functions), forms pseudoranges the way libmnl does, and writes a GPS fix
+to GGA/GSA/GSV/RMC when the solution passes its checks; otherwise "no fix".
+Proven on made-up skies in the emulator only: no outdoor run has shown that
+the real chip fills those fields so, or that the phone fixes.  See `NOTES.md`
+and `SPEC.md` §10.
 
 ## Enable
 
@@ -65,9 +70,11 @@ components/gnss/tests/run.sh /tmp/out-gnss
 ```
 
 `tests/run_codec.sh` compares the codec, deframer and obfuscator byte for byte
-with the stock `libmnl.so` under `run32` and runs the synthetic ephemeris/PVT
-vectors.  `tests/mnld.sh` runs the daemon under `run32` against an emulated
+with the stock `libmnl.so` under `run32`, checks the measurement and
+navigation-word decoders against the stock functions, runs the synthetic
+ephemeris/PVT vectors and solves a made-up sky (`tests/sky.c`).  `tests/mnld.sh` runs the daemon under `run32` against an emulated
 `/dev/stpgps` (`tests/mnld_shim.c`) that answers every frame, and compares the
 frames it sends, the NMEA sentences and the order of its device operations with
-what the recording of the stock daemon shows.  Tests need the phone's system
+what the recording of the stock daemon shows; a second run makes the emulated
+chip track the made-up sky and checks the position in the NMEA.  Tests need the phone's system
 tree for `libmnl.so`; they do not need a phone.

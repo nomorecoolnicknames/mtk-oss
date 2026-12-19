@@ -15,8 +15,10 @@ mkdir -p "$OUT/build"
     "$REPO/components/gnss/src/chip_stream.c" \
     "$REPO/components/gnss/src/ephemeris.c" \
     "$REPO/components/gnss/src/pvt.c" \
+    "$REPO/components/gnss/src/gnss_fix.c" \
+    "$HERE/sky.c" \
     "$HERE/test_gnss.c" \
-    -I"$REPO/components/gnss/src" \
+    -I"$REPO/components/gnss/src" -I"$HERE" \
     -o "$OUT/build/test_gnss" \
     -ldl -lm
 "$RUN32" "$OUT/build/test_gnss"

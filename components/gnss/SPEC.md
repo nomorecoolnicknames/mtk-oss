@@ -371,9 +371,8 @@ in rodata because only 6 bytes are compared.
 4. `mtk_gps_main_flow` (`0x18a94`) drains that queue by calling `func_8a0a4`
    ("BinyCtl", `0x8a0a4`).  `BinyCtl` verifies the 14-byte descriptor header
    (`aa f0`, `aa 0f`), length fields (`22d1c`, `22d5c`, `22da0`), and checksum
-   (`22ed8`, `22e82`), optionally applies the payload obfuscation
-   `func_958e` (for each byte `b: (ror8(b,3)? actually ((b>>3)|(b<<5))) ^ 0x59`;
-   `0x958e`), and calls `func_22f14` -> `func_95c4` (`0x95c4`) with
+   (`22ed8`, `22e82`), applies the payload obfuscation `func_958e`
+   (`b = ror3(b) ^ 0x59`) once the engine download is done (§10.1), and calls `func_22f14` -> `func_95c4` (`0x95c4`) with
    `(cmd, payload_len, payload_ptr)`.
 5. `func_95c4` dispatches command ids `0x14..0x4d` through a Thumb table at
    `0x97dc`; many commands copy fixed-size payloads into engine structures
@@ -445,14 +444,16 @@ Feasibility verdict:
   checksum, plus helpers for command-id mapping and the payload
   obfuscation (`0x958e`).
 - `src/ephemeris.h/.c`: GPS L1 C/A subframe/word parser (30-bit words, TLM
-  preamble/HOW extraction, subframes 1/2/3; the six parity bits are stripped
-  and not validated) and ephemeris field decoder; synthetic ephemeris generator
+  preamble/HOW extraction, subframes 1/2/3; the parity of the chip's words is
+  checked by `gps_word_from_chip`, §10.5) and ephemeris field decoder; synthetic ephemeris generator
   and satellite ECEF position/clock computation used by the tests (IS-GPS-200
   formulas, synthetic parameters only).  The subframe WN field is 10 bits; the
   caller resolves the 1024-week rollover before using `gps_sv_position()`.
 - `src/pvt.h/.c`: weighted least-squares PVT from pseudoranges with a
   linearised clock bias, using satellite ECEF positions and times supplied by
-  the caller; synthetic-solution tests only.
+  the caller.
+- `src/gnss_fix.h/.c`: one epoch of `0x29` channels plus ephemerides to a
+  checked position (§10.6).
 - `tests/run.sh` + `tests/test_gnss.c`: builds a 32-bit ARM harness with
   `armcc`, loads the stock libmnl.so, calls its internal framing/validation
   functions by address under `run32`, and compares them byte-for-byte/bit-for-bit
@@ -463,8 +464,8 @@ Feasibility verdict:
 
 - Complete meaning and scaling of every binary command id (`0x14..0x4d`), and
   which ones carry broadcast navigation bits versus decoded ephemeris.
-- The exact flag at `0x8a316` that enables payload obfuscation `0x958e` and
-  whether it is used on CT07.
+- Settled in §10.1: the receive obfuscation `0x958e` is on after the engine
+  download, on CT07 too.
 - The first-frame startup sequence on real hardware: answered by the recording
   (§7); the payload *contents* of the frames there are still unknown.
 - The 52-byte GPS NVRAM record format beyond offset 0 (`dev_dsp` string) and
@@ -537,8 +538,8 @@ Where units/scaling are not applied by libmnl they are marked unknown.
 | `0x15`..`0x1c` | no | any | default `0x9c5c` logs `UdefCmd`; no state copy | `0x1c` is also an outbound id with empty payload (see §5.3) |
 | `0x1d` | yes | 2 | `S+0x35` (`0x9c8a` handler, post `0x9e2a`) | `S+1=1`; byte0 is subcommand 0..0x1b, byte1 raw.  Subcommand table `0x9e44` clears/sets `G_flag` bits: 0:clear 0x1, 1:clear 0x2, 2:clear 0x4, 3:clear 0x8, 4:clear 0x10, 5:clear 0x800, 6:none, 7:clear 0x10000, 8..19:none, 20:clear 0x20 and 0x40, 21:clear 0x20 set 0x40, 22:clear 0x80, 23:clear 0x100, 24:clear 0x200, 25:clear 0x20000, 26:clear 0x400, 27:clear 0x1000 |
 | `0x1e`..`0x27` | no | any | default `0x9c5c` | no copy |
-| `0x28` | yes | 8 | `S+0x37` (`0x985a`, post `0x9f5e`) | `S+2=1`; parser `0x7b60` builds output 32-bit at `out+0x44`, byte at `out+0x48`, 32-bit at `out+0x54`, byte at `out+0x58`; byte order is stock split-word order; units/scaling unknown |
-| `0x29` | yes | 57/channel | `S+0x3f + 57*slot` (`0x9864`/`0x993e`); channel slot is byte0 (0..0x24; bytes0x20..0x24 remapped into free slots via tables at `0x251e59`/`0x251e34` at `0x95f4`-`0x964c`; byte1 nonzero enables mapping).  Chip-specific branch `0x9908` copies to `G_2516ec + 57*(slot!=0x25)` | post `0x9f66`: `S+0x24 |= 1<<slot`; parser `0x7b40` loop `0x7bd0`-`0x7ee8` reads byte0 channel id and unpacked fields at `B+1..B+56` into two engine records (first at `out+0x5c8+0x24*slot`, second base `out+0xcd+0x28*slot`); parser `0x7f38` processes two records in `G_2516ec`.  Field groups read by parser (B = block start): byte `B+1`, byte `B+2` (type lookup), bytes `B+3..B+6`, LE16 `B+7..8`, `B+9..10`, byte `B+11`, LE16 `B+12..13`, `B+14..15`, `B+16..17`, byte `B+18`, LE16 `B+19..20`, 32-bit split `B+21..24` (`[B23,B24,B21,B22]` little-endian output), 32-bit split `B+25..28` (`[B27,B28,B25,B26]`), 16-bit `B+29..30`, `B+31..32`, `B+33..34`, `B+35..36`, `B+37..38`, 32-bit groups `B+39..42`, `B+43..46`, 16-bit `B+47..48`, `B+49..50`, `B+51..52`, `B+53..54`, `B+55..56`.  Units/scaling: raw integers; parser applies no scaling (unknown physical units; would be settled by the PVT consumer trace) |
+| `0x28` | yes | 8 | `S+0x37` (`0x985a`, post `0x9f5e`) | `S+2=1`; parser `0x7b60` builds output 32-bit at `out+0x44`, byte at `out+0x48`, 32-bit at `out+0x54`, byte at `out+0x58`; byte order is stock split-word order; bytes 1..4 are the receiver millisecond tick (§10.2) |
+| `0x29` | yes | 57/channel | `S+0x3f + 57*slot` (`0x9864`/`0x993e`); channel slot is byte0 (0..0x24; bytes0x20..0x24 remapped into free slots via tables at `0x251e59`/`0x251e34` at `0x95f4`-`0x964c`; byte1 nonzero enables mapping).  Chip-specific branch `0x9908` copies to `G_2516ec + 57*(slot!=0x25)` | post `0x9f66`: `S+0x24 |= 1<<slot`; parser `0x7b40` loop `0x7bd0`-`0x7ee8` reads byte0 channel id and unpacked fields at `B+1..B+56` into two engine records (first at `out+0x5c8+0x24*slot`, second base `out+0xcd+0x28*slot`); parser `0x7f38` processes two records in `G_2516ec`.  Field groups read by parser (B = block start): byte `B+1`, byte `B+2` (type lookup), bytes `B+3..B+6`, LE16 `B+7..8`, `B+9..10`, byte `B+11`, LE16 `B+12..13`, `B+14..15`, `B+16..17`, byte `B+18`, LE16 `B+19..20`, 32-bit split `B+21..24` (`[B23,B24,B21,B22]` little-endian output), 32-bit split `B+25..28` (`[B27,B28,B25,B26]`), 16-bit `B+29..30`, `B+31..32`, `B+33..34`, `B+35..36`, `B+37..38`, 32-bit groups `B+39..42`, `B+43..46`, 16-bit `B+47..48`, `B+49..50`, `B+51..52`, `B+53..54`, `B+55..56`.  Field meanings and units: §10.3 (the payload is obfuscated on the wire, §10.1) |
 | `0x2a` | yes | 11 | `S+0x75f` (`0x9948`/`0x9b7c`) | post `0x9f78`: `S+3=1`; parser `0x81ec`: `S+0x75f` low 5 bits -> `out+0x49`, `S+0x760..0x763` 32-bit -> `out+0x50`, `out+2=1`; remaining bytes copied but not read there |
 | `0x2b` | yes | 46/sat | `S+0x76a + 46*slot` (`0x9954`); shared slot counter byte at base+`0x1e42a9`, reset by `0x2a/0x3a/0x40/0x4a` (`0x978e..0x97ac`) | post `0x9f80`: `S+0x28 |= 1<<slot`; parser `0x8224`-`0x8306` (gated by feature byte `*(ctx+0x251a24+0x4c)&1`) reads header bytes0..1 as LE16, bytes2..3 through lookup `0x4aeb8`, byte4, and ten 32-bit words from bytes `6..45` -> internal navigation record `out+0xae0+0x30*slot`; word packing from stock code: `(p[7]<<24)\|(p[6]<<16)\|p[8]\|(p[9]<<8)` at each 4-byte group.  Units: raw navigation words (subframe bits), no scaling in libmnl |
 | `0x2c` | yes | 44 | `S+0xf32` (`0x9c96`/`0xa012`) | pre `0x95e2` clears byte base+`0x1e42a8`; post `0xa012`: `S+0x2c=1`.  Handler `0x99fe`: if byte at `0x252650`==1, emits `$PMTK010,001*2E`/`$PMTK010,002*2D` (`0x9a10`-`0x9a34`), `memset(S,0,0x13d0)`, clears `G_2516ec` (0x72 bytes), clears `0x252650`, calls `0x8af8`/`0x201bc`, then copies block.  Parser `0x7b40` builds fields at `out+0..`, `out+0x14..`, `out+0x2a..`, `out+0x40..`; raw time/initial-fix event, units unknown |
@@ -602,7 +603,8 @@ decoded into ephemeris parameters by the DSP.**  Evidence:
   stores a 0x30-byte navigation record per satellite at
   `out+0xae0+0x30*i`; it also keeps a count at `out+0xd`.  The conversion
   from bytes to words is a simple byte reorder (`0x82b6`-`0x82de`), with no
-  Hamming/parity check or ephemeris bitfield extraction.
+  Hamming/parity check or ephemeris bitfield extraction there (the parity
+  check exists elsewhere, `0x83d14`; word format in §10.5).
 - `mtk_gps_get_navigation_event` (`0xedd8`) walks the per-satellite records
   (stride `0x30`, flag byte `+0xd`, type `+0xf`), copies 10 32-bit words
   (40 bytes) into the A11 navigation-message payload and returns it to
@@ -891,10 +893,10 @@ like the blob:
 4. **No AGPS daemon link.**  `mtk_agpsd`, the SUPL sockets and the PMTK
    exchange are out of scope here (`SPEC.md` §8.2 of `components/gps` covers
    them); the daemon neither opens nor writes `mnl_to_agps`.
-5. **No position is produced.**  The measurement blocks are stored raw and the
-   PVT core is not called, because the units of the `0x29` fields are not
-   recovered (`NOTES-recording.md` §10).  The NMEA output therefore always says
-   "no fix", which is also what the recording shows indoors.
+5. **Its own solver, not the engine's.**  Positions come from `gnss_fix.c`
+   (§10.6): GPS L1 only, one epoch at a time, no filter, no aiding, no velocity
+   (RMC/VTG speed and course stay empty).  The engine's own selection of the
+   receive-time channel and its smoothing are not reproduced.
 6. **The frame group is built from its structure, not from a captured buffer.**
    Sizes and order match; two escapes can make the group write 200 bytes
    instead of 199.
@@ -902,3 +904,140 @@ like the blob:
    (inject time), `0x47` (inject location) and `0x7d`..`0x89` (SUPL) messages
    are logged and dropped: the engine's aiding path is not recovered, and this
    daemon does not synthesise aiding data it cannot verify.
+
+## 10. Measurements, pseudoranges and the fix (round 3)
+
+This section supersedes the "units unknown" notes on `0x28`, `0x29`, `0x2a`,
+`0x2b` and `0x2c` in §5.2 and §5.4.  Addresses are `libmnl.so` offsets.
+"Stock-tested" means `tests/test_meas.c` calls the stock function under `run32`
+and compares it with `src/`; "engine run" means the whole stock engine
+(`mnld` + `libmnl.so` under the emulator, outside this repository's tests) was
+fed frames of a made-up sky and inspected with a debugger.
+
+### 10.1 Obfuscation of the receive direction
+
+After the post-download `0x05`/5, `BinyCtl` (`0x8a0a4`) runs `0x958e`
+(`b = ror3(b) ^ 0x59`, `chip_obfuscate`) over every received payload: the flag
+is the u16 at engine base `+0x2525ea`, which stops being 1 once the download
+is done.  So the chip sends `chip_deobfuscate(clear)` and the AP recovers
+`clear = chip_obfuscate(wire)`.  This is why the recorded `0x29` blocks looked
+wrong (`NOTES-recording.md` §3.5): byte 1 taking exactly the 32 values
+`2 + 8k` is the image of the values 0..31 under the chip's transform, and once
+the payloads are de-obfuscated every recorded `0x29` block has a one-bit
+system byte, every `0x28` tick is 1000 ms after the previous one and every
+per-cycle `0x2c` repeats the tick of its `0x28` (counts in
+`NOTES-recording.md` §3.5).  The daemon de-obfuscates from that point on
+(`st->rx_obfuscated`).
+
+### 10.2 The epoch
+
+One epoch is `0x28`, the `0x29` blocks, optional `0x2a` + `0x2b` blocks,
+`0x30`, then `0x2c` (`0x7b40` turns the queued copies into one engine record;
+`0x757c` copies it into the engine).
+
+- `0x28`/8: bytes 1..4 (split order, below) are the receiver millisecond tick
+  ("TTK" in the engine's debug output); `0x7b40` stores it at `out+0x44`,
+  `0x757c` reads it back from there.  Stock-tested.
+- `0x2c`/44: bytes 0..3 (split) repeat the epoch's tick; the engine logs
+  `DtNxtMM` when they do not.  Bytes 40..43 are read as a second tick by the
+  `TkDltIn` debug path; the recording never has the tick there, its meaning is
+  not settled.
+- Split order, used by every 32-bit field below: the value is
+  `p[1]<<24 | p[0]<<16 | p[3]<<8 | p[2]` (`chip_rd_split32`).
+
+### 10.3 The `0x29` channel block (57 bytes)
+
+`B0` is the channel slot (`0x95c4` remaps 32..36; 37 and 48 are the two
+special blocks of the chip-specific branch `0x9908`, present in every recorded
+cycle).  The rest, with the record field `0x7b40` writes (R1 = `out+0x5cc+0x24*i`,
+R2 = `out+0xcc+0x28*i`); every row is stock-tested by `test_meas_stock_fields`
+(random blocks through `0x95c4` + `0x7b40`, then the records are compared):
+
+| bytes | field | unit / use | record |
+|---|---|---|---|
+| 1 | satellite id | PRN for GPS | R1+1 |
+| 2 | system | 1 GPS, 2 SBAS, 4 Galileo, 8 QZSS, 16 GLONASS, 32 BeiDou | R1+0 |
+| 3 | C/N0 | dB-Hz (`mtk_gps_get_measurement` `0xe080` reports it unchanged) | R1+4 |
+| 4, 5 | not known | | R1+6, R1+2 |
+| 6 | quality | the pseudorange gate needs > 63, or > 48 with C/N0 > 23 | R1+7 |
+| 7..8 | sync flags | level from `0x345f4` (below) | R1+10 |
+| 9..10 | not known | | R1+12 |
+| 12..13 | lock time | ms; 0 = not usable | R1+16 |
+| 14..17 | not known | | R1+18, R1+20 |
+| 18 | state | 5 = tracked (the only value `0x354b0` uses) | R1+22 |
+| 19..20 | not known | | R2+0x0c |
+| 21..24 | epochs | count of 1.5 s periods in the week (split) | R2+0x10 |
+| 25..28 | chips | C/A chips since that epoch (split) | R2+0x14 |
+| 29..30 | chip fraction | 2^-16 chip | R2+0x02 |
+| 31..34 | range rate | 2^-16 m/s, positive when closing (`get_measurement` reports `-v/65536` m/s) | R2+0x1c |
+| 35..38 | carrier phase | whole L1 cycles (split) | R2+0x24 |
+| 39..40 | carrier phase fraction | 2^-16 cycle | R2+0x04 |
+| 41..56 | not known | | R2+0x06, R2+0x01, R1+8, R1+32, R1+28, R1+30/R2+0x20, R2+0x18, R1+24 |
+
+Sync level (`0x345f4`, stock-tested on 4000 random flag/state pairs): 17, 16,
+15, 14, 13, 12, 11, 10 when `flags & m == m` for `m` = `0x888`, `0x088`,
+`0x848`, `0x048`, `0x028`, `0x018`, `0x00c`, `0x00a` (first match); otherwise
+2 if `state - 4 <= 1`, else 1; 0 for an empty slot.  `0x354b0` forms a
+pseudorange only above level 9 (`0x36a08`); `mtk_gps_get_measurement` marks a
+measurement valid when `flags & 0x308 == 0x308`.
+
+### 10.4 Transmit time, receive time, pseudorange
+
+- Transmit time (`0x34170`, GPS; called from `0x354b0` with R2+0x10, R2+0x14,
+  R2+0x02): `t_tx = epochs*1.5 + (chips + frac/65536)/1023000`, reduced into
+  the week.  `chip_meas_tx_time` performs the same operations in the same
+  order and matches the stock function bit for bit on 2000 random inputs,
+  including the week edges.
+- Receive time: `0x35268` (called once, from `0x36308`) sets
+  `t_rx = round(t_tx*1000 + 75) / 1000` from one channel; afterwards the engine
+  advances `t_rx` by the tick difference.  In the engine run the channel was
+  the one with the earliest transmit time or the last one (both gave the same
+  millisecond); the selection (`0x343a4`) is not decoded.  `gnss_fix.c` uses
+  the earliest transmit time in each epoch and solves for the clock bias, so
+  the choice moves only the bias, not the position.
+- Pseudorange (`0x36e34`-`0x36e52`): `(t_rx - t_tx) * c`, `t_rx` the double at
+  engine `+0xe98`.  Engine run: 385 pseudoranges read at `0x36e52` agree with
+  `(t_rx - t_tx(fields)) * c` within 0.5 mm.
+
+### 10.5 Navigation words: `0x2a` + `0x2b`
+
+- `0x2a`/11 opens a group: byte 0 low 5 bits = number of `0x2b` blocks that
+  follow (`out+0x49`), bytes 1..4 (split) = tick (`out+0x50`); it also resets
+  the shared slot counter and sets `out+2`, without which `0x757c` ignores the
+  navigation records.
+- `0x2b`/46: bytes 0..1 not known, bytes 2..3 little-endian satellite id,
+  byte 4 subframe/page id, bytes 6..45 ten words (split order).
+- Word format (what libmnl's own word decoder `0x83dd0` and parity check
+  `0x83d14` expect): bit 31 = D29\*, bit 30 = D30\* of the previous word,
+  bits 29..6 = the 24 data bits as transmitted (inverted when D30\* is 1),
+  bits 5..0 = the parity bits.  `0x83dd0` undoes the inversion and `0x83d14`
+  checks the six IS-GPS-200 parity equations; `gps_word_from_chip` does both
+  and is stock-tested against `0x83d14` on 3000 words plus one flipped bit
+  each.
+- The `0x2b` path fills `mtk_gps_get_navigation_event` (`0xedd8`) only; in the
+  engine run its words did not reach libmnl's ephemeris store (the bit decoder
+  `0x83dd0` is fed from a separate ring, caller `0x8394c`, not decoded).
+  Ephemeris injected through `mtk_gps_nmea_input` (`0x1df3c`,
+  `$PMTK710`) was accepted (`$PMTK001,710,3`), but libmnl still did not fix
+  in the engine run; its own position output was therefore not compared.
+
+### 10.6 What the open side does with it
+
+`chip_meas_decode`/`chip_meas_usable`/`chip_meas_tx_time` (chip_stream.c),
+`gps_word_from_chip` + `gps_eph_builder_add` (ephemeris.c: subframes 1-3 of
+one IODE give an ephemeris) and `gnss_fix_epoch` (gnss_fix.c: pseudoranges as
+in 10.4, satellite position at the transmit time, Earth rotation during the
+flight, four weighted least-squares passes through `pvt.c`, elevation and
+DOP).  A fix is reported only with at least four satellites, a residual RMS
+under 100 m, PDOP under 20 and a plausible height; otherwise the NMEA keeps
+the "no fix" placeholders.  A fix is dropped when three NMEA cycles pass
+without a closed epoch.
+
+### 10.7 Corrected in this round
+
+- `ephemeris.c` subframe 1 was not laid out as IS-GPS-200 (IODC LSBs and
+  T_GD in word 4, t_oc/a_f2/a_f1 misplaced, URA/health shifted); libmnl's
+  `$PMTK710` path rejected it (`710,2`).  Words 3, 7, 8, 9, 10 now follow the
+  ICD and libmnl accepts the same ephemeris (`710,3`).
+- `gps_sv_position` now adds the relativistic clock term
+  `-4.442807633e-10 * e * sqrt(A) * sin(E)`.

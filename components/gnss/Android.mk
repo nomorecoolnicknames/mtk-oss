@@ -11,7 +11,7 @@ GNSS_INCLUDES := \
 GNSS_CFLAGS := -std=c11 -Wall -Werror -Wno-unused-parameter
 
 # ---------------------------------------------------------------- libgnss_oss
-# The wire codec, the ephemeris decoder and the PVT core, shared by the daemon
+# The wire codec, the ephemeris decoder, the PVT core and the fix, shared by the daemon
 # and anything else that needs to speak the chip stream.
 include $(CLEAR_VARS)
 LOCAL_MODULE := libgnss_oss
@@ -19,7 +19,8 @@ LOCAL_MODULE_TAGS := optional
 LOCAL_SRC_FILES := \
     src/chip_stream.c \
     src/ephemeris.c \
-    src/pvt.c
+    src/pvt.c \
+    src/gnss_fix.c
 LOCAL_C_INCLUDES := $(GNSS_INCLUDES)
 LOCAL_EXPORT_C_INCLUDE_DIRS := $(LOCAL_PATH)/src
 LOCAL_CFLAGS := $(GNSS_CFLAGS)

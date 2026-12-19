@@ -735,8 +735,11 @@ int h264_pic_flush(h264_ctx_t *c)
     wr(c->avcvld, 0x84, 0xae80e007);
     wr(c->avcvld, 0x238, 1);
 
-    if (hw_wait(c) < 0)
+    if (hw_wait(c) < 0) {
+        /* No interrupt: release the lock, or the next picture locks twice and hangs. */
+        hw_unlock(c);
         return -1;
+    }
     if (c->misc)
         wr(c->misc, 0xc8, rd(c->misc, 0xc8) & ~0x100u);
     if (hw_unlock(c) < 0)

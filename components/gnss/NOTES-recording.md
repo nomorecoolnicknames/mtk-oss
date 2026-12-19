@@ -174,19 +174,30 @@ An earlier reading of the trace put these on the HAL socket; they are not.
 The replacement daemon accepts both HAL encodings (it has to: the framework's
 AGPS calls reach mnld that way) and does not open the AGPS socket (§8.2).
 
-### 3.5 Measurement block `0x29`: byte 0 is not a plain channel slot
+### 3.5 Measurement block `0x29`: the payloads are obfuscated
 
 `SPEC.md` §5.2 has byte 0 as the channel slot (`0..0x24`) and byte 1 as a remap
 flag.  Over the 1236 recorded `0x29` blocks, byte 1 takes exactly 32 values
 (`2, 10, 18, ... 250`: `2 + 8k`), and byte 0 takes 10 values, none of them a
-small slot number in the sense of a satellite index.  Either the field offsets
-are shifted by a byte or the encoding is not a slot number; the static reading
-of the parser (`func_7b40` at `0x7bd0`) and the recording cannot both be right.
+small slot number in the sense of a satellite index.
 
-This is left open (unknown).  The daemon stores the block as raw bytes and
-hands out its own slot index in arrival order, so nothing depends on the
-guess.  A recording outdoors with tracked satellites, or a trace of the
-`0x29` consumer, would settle it.
+Settled (`SPEC.md` §10.1): after the engine download the chip obfuscates every
+payload and libmnl undoes it with `0x958e`.  The 32 values `2 + 8k` are exactly
+the obfuscated images of 0..31.  After undoing it (counts only; no value of the
+recording is reproduced here):
+
+| check | cold session | warm session |
+|---|---|---|
+| `0x29` blocks with a one-bit system byte (1..32) | 1236 of 1236 | 234 of 234 |
+| `0x29` slot values | 10 distinct: eight channel slots below 37, plus 37 and 48 once per cycle (the chip-specific blocks of `0x9908`) | same shape |
+| state byte values | 3 distinct (3, 5, 6) | same |
+| blocks with a sync level of 10 or more (needed for a pseudorange) | 0 | 0 |
+| `0x28` ticks 1000 ms after the previous one | 296 of 296 | 56 of 56 |
+| per-cycle `0x2c` whose bytes 0..3 repeat the `0x28` tick | 297 of 297 | 57 of 57 |
+
+Indoors no channel reaches the synchronisation level the engine needs for a
+pseudorange, so neither the stock engine nor the replacement can fix on this
+recording, which matches its NMEA ("no fix").
 
 ## 4. What the daemon does when a start is requested (cold)
 
@@ -359,8 +370,11 @@ download source differed, which is exactly the open question in §4.11.
 2. The payload fields of `0x00`, `0x01`, `0x03`, `0x04`, `0x05`, `0x08` and
    `0x1c`.  The sizes are known and reproduced; the contents are not, so the
    replacement sends zero-filled payloads of the same size.
-3. The `0x29` field map (§3.5).
-4. The measurement units, hence the observation the PVT core needs.
+3. The `0x29` field map: settled from the engine (§3.5, `SPEC.md` §10.3)
+   except bytes 4, 5, 9..10, 14..17, 19..20 and 41..56.
+4. The measurement units: settled from the engine (`SPEC.md` §10.3/10.4);
+   that the real chip fills them as the engine reads them needs a session
+   with tracked satellites.
 5. What the chip replies when a satellite is tracked, and what
    `0x37`/`0x3b`/`0x41`/`0x4b`/`0x4d` look like in a real session: none of
    them appear indoors.

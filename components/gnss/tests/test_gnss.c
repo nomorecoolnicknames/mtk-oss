@@ -426,8 +426,14 @@ static void test_ephemeris(void)
         for (int k = 0; k < 3; k++)
             CHECK(fabs(pos[k] - ref_pos[k]) < 0.01,
                   "sat pos[%d] %.6f != ref %.6f", k, pos[k], ref_pos[k]);
-        CHECK(fabs(bias - ref_clk) < 1e-9,
-              "sat clock %.12g != ref %.12g", bias, ref_clk);
+        /* plus the relativistic term -2 sqrt(mu) / c^2 e sqrt(A) sin E */
+        double n = sqrt(3.986005e14) / pow(dec.sqrt_a, 3) + dec.delta_n;
+        double m = dec.m0 + n * 120.0, e_anom = m;
+        for (int k = 0; k < 30; k++)
+            e_anom = m + dec.ecc * sin(e_anom);
+        double rel = -4.442807633e-10 * dec.ecc * dec.sqrt_a * sin(e_anom);
+        CHECK(fabs(bias - (ref_clk + rel)) < 1e-11,
+              "sat clock %.12g != ref %.12g", bias, ref_clk + rel);
     }
 
     /* Preamble/HOW validation must reject random words. */
@@ -858,6 +864,8 @@ static void test_splitter(void)
     }
 }
 
+#include "test_meas.c"
+
 int main(void)
 {
     if (load_stock() != 0)
@@ -870,6 +878,9 @@ int main(void)
     test_command_decode();
     test_splitter();
     test_startup_vector();
+    test_meas_stock_fields();
+    test_meas_stock_functions();
+    test_meas_sky_fix();
     if (failures) {
         printf("FAILED (%d)\n", failures);
         return 1;

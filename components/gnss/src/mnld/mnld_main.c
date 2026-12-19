@@ -252,6 +252,9 @@ int main(int argc, char **argv)
         mnld_chip_send(&st, 0x05, sub, sizeof(sub));
     }
 
+    /* From here on the chip obfuscates every payload (libmnl stops skipping
+     * func_958e once the download is done, SPEC.md 5.5). */
+    st.rx_obfuscated = 1;
     pthread_t rx;
     struct rx_arg ra = {&st};
     pthread_create(&rx, NULL, rx_thread, &ra);
@@ -271,6 +274,11 @@ int main(int argc, char **argv)
             break;
         if (st.cfg.ticks_max && st.tick_count >= (uint32_t)st.cfg.ticks_max)
             break;
+    }
+
+    /* HAL messages still queued are handled before the shutdown, so a slow
+     * cycle cannot drop them. */
+    while (mnld_hal_poll(&st, 0) > 0) {
     }
 
     /* 5. shutdown, in the recorded order. */

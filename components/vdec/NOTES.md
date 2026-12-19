@@ -343,9 +343,11 @@ comparisons are what they are:
    init, plus the driver's ~7 MB of scratch buffers, on a phone with 512 MB of
    RAM.  If ION cannot serve them the component fails at the first access unit
    (`C2_NO_INIT`), which is visible in logcat but not fatal.
-3. The service needs `media_codecs_mtkoss.xml` in `/system/etc` and the VINTF
-   fragment in `/vendor/etc/vintf/manifest`, or the framework does not see the
-   store at all (§2.2).
+3. The service needs `media_codecs_mtkoss.xml` in `/system/etc`, included from
+   the device's `media_codecs.xml` (Android 11 reads no other file name), and the
+   VINTF fragment in `/vendor/etc/vintf/manifest`, or the framework does not see
+   the store at all (§2.2).  Without the include the log says
+   `component 'c2.mtkoss.avc.decoder' not found in xml`.
 4. The service is a `class hal` process as `mediacodec`: it needs a usable
    SELinux domain and a seccomp policy that lets it through (§6).  A denial
    leaves the rest of the system untouched — the store simply never registers.

@@ -9,9 +9,9 @@
 // The engine behind /dev/stpgps is closed: this daemon speaks its frame
 // format (chip_stream.h), reproduces the start-up and the 1 Hz cycle the stock
 // daemon was recorded sending, decodes everything the chip sends back, and
-// keeps the per-satellite measurements in a table for the PVT core.  The
-// measurement units are not recovered yet, so no position is produced: see
-// "open questions" in NOTES.md.
+// turns the per-channel measurements and the navigation words into a
+// position (gnss_fix.c).  It reports a fix only when its own solution from the
+// chip's data passes the checks there; otherwise the NMEA stays "no fix".
 
 #ifndef MNLD_H
 #define MNLD_H
@@ -22,10 +22,10 @@
 
 #include "chip_stream.h"
 #include "ephemeris.h"
+#include "gnss_fix.h"
 #include "pvt.h"
 
 #define MNLD_MAX_SATS 32
-#define MNLD_MAX_EPH 32
 #define MNLD_PATH_MAX 128
 #define MNLD_HAL_MSG 1024
 
@@ -57,28 +57,16 @@ typedef struct {
     int tick_ms;
     int ticks_max;      /* stop after this many cycles; 0 = run until signalled */
     int rx_buffer;
-    /* Measurement scaling.  0 means "units not recovered": the daemon decodes
-     * and stores the measurements but builds no observations, so the PVT core
-     * is never given made-up ranges. */
-    double pseudorange_scale_m;
-    double sat_clock_scale_s;
     int verbose;
 } mnld_cfg_t;
 
+/* Channels of the epoch being received: 0x28 opens it, 0x29 adds one
+ * channel each, 0x2c closes it (SPEC.md 5.5). */
 typedef struct {
-    uint8_t channel;      /* 0x29 payload byte 0 */
-    uint8_t remap;        /* 0x29 payload byte 1 */
-    uint8_t raw[55];
-    int seen;
-    int ephemeris;        /* index into mnld_state_t.eph, -1 for none */
-} mnld_meas_t;
-
-typedef struct {
-    int prn;
-    int valid;
-    gps_ephemeris_t eph;
-    gps_how_t how;
-} mnld_eph_t;
+    uint32_t tick_ms;     /* receiver millisecond tick from 0x28 */
+    int n;
+    chip_meas_t ch[MNLD_MAX_SATS];
+} mnld_epoch_t;
 
 typedef struct {
     mnld_cfg_t cfg;
@@ -90,14 +78,21 @@ typedef struct {
     chip_splitter_t split;
     uint8_t split_raw[8192];
     uint8_t split_payload[CHIP_SPLITTER_PAYLOAD_MAX];
-    mnld_meas_t meas[MNLD_MAX_SATS];
-    mnld_eph_t eph[MNLD_MAX_EPH];
+    int rx_obfuscated;    /* chip payloads arrive obfuscated (after download) */
+    mnld_epoch_t epoch;   /* being received */
+    mnld_epoch_t last;    /* last complete epoch */
+    gps_eph_builder_t nav[33];
+    gps_ephemeris_t eph[33];
+    int eph_valid[33];
     unsigned nmea_seq;
-    unsigned meas_next;
     int started;
     int stopping;
     int fix_valid;
-    gnss_pvt_t pvt;
+    gnss_fix_t fix;
+    uint32_t fix_tick_ms;
+    uint32_t epochs_closed;   /* 0x2c count; NMEA drops a fix when it stops */
+    uint32_t nmea_epochs_seen;
+    int nmea_idle;
     pthread_mutex_t lock;
     uint32_t rx_frames, tx_frames, decode_errors, dropped;
     uint32_t nmea_writes, tick_count;

@@ -37,6 +37,14 @@
 #include <unistd.h>
 
 #include "chip_stream.h"
+#include "sky.h"
+
+/* The made-up receiver of the sky run (tests/mnld.sh checks the NMEA). */
+#define SHIM_SKY_LAT 30.25
+#define SHIM_SKY_LON 20.5
+#define SHIM_SKY_H 100.0
+#define SHIM_SKY_WEEK 2449
+#define SHIM_SKY_TOW 380030.0
 
 #define SHIM_MAX_FDS 256
 
@@ -128,10 +136,20 @@ static void logf_ioctl(int request)
 
 /* ---- synthetic chip -------------------------------------------------- */
 
+/* After the post-download 0x05 the chip obfuscates its payloads (libmnl
+ * func_958e undoes it); the synthetic chip does the same. */
+static int g_obfuscate;
+
 static void send_frame(int fd, uint8_t cmd, const uint8_t *payload, size_t len)
 {
     uint8_t wire[CHIP_SPLITTER_PAYLOAD_MAX + 16];
-    int n = chip_encode_frame(cmd, payload, len, wire, sizeof(wire));
+    uint8_t body[CHIP_SPLITTER_PAYLOAD_MAX];
+    if (len > sizeof(body))
+        return;
+    memcpy(body, payload, len);
+    if (g_obfuscate)
+        chip_deobfuscate(body, len);
+    int n = chip_encode_frame(cmd, body, len, wire, sizeof(wire));
     if (n > 0)
         (void)!real_write(fd, wire, (size_t)n);
 }
@@ -165,6 +183,22 @@ static void answer_measurements(int fd, uint32_t tick)
     memset(timefix, 0, sizeof(timefix));
     timefix[0] = (uint8_t)tick;
     send_frame(fd, 0x2c, timefix, sizeof(timefix));
+}
+
+/* MNLD_SHIM_SKY set: the chip tracks the made-up sky of tests/sky.c instead
+ * (all navigation words on the first epoch), so the daemon can fix. */
+static void answer_sky(int fd, uint32_t tick)
+{
+    static sky_t sky;
+    static int init;
+    if (!init) {
+        sky_init(&sky, SHIM_SKY_LAT, SHIM_SKY_LON, SHIM_SKY_H, SHIM_SKY_WEEK, SHIM_SKY_TOW);
+        init = 1;
+    }
+    sky_frame_t f[SKY_MAX_FRAMES];
+    int n = sky_epoch(&sky, tick, tick == 1 ? 2 : 0, f, SKY_MAX_FRAMES);
+    for (int i = 0; i < n; i++)
+        send_frame(fd, f[i].cmd, f[i].payload, f[i].len);
 }
 
 struct replay_arg {
@@ -224,6 +258,7 @@ static void *replay_thread(void *arg)
             }
             case 0x05:
                 if (v.payload_len == 5) {
+                    g_obfuscate = 1;
                     uint8_t reply[44];
                     memset(reply, 0, sizeof(reply));
                     send_frame(fd, 0x2C, reply, sizeof(reply));
@@ -231,7 +266,10 @@ static void *replay_thread(void *arg)
                 break;
             case SHIM_TICK_CMD:
                 tick++;
-                answer_measurements(fd, tick);
+                if (getenv("MNLD_SHIM_SKY"))
+                    answer_sky(fd, tick);
+                else
+                    answer_measurements(fd, tick);
                 break;
             default:
                 break;

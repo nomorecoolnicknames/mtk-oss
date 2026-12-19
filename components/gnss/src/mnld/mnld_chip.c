@@ -306,14 +306,73 @@ int mnld_chip_stop(mnld_state_t *st)
     return mnld_chip_send(st, MNLD_STOP_CMD, payload, sizeof(payload));
 }
 
-/* Everything the chip sends back.  Section 5.2 lists the payload maps; the
- * only ones this daemon consumes are the per-channel measurement block and
- * the navigation words. */
+/* End of an epoch: solve from this epoch's channels and the ephemerides
+ * collected so far.  Called with st->lock held. */
+static void epoch_close(mnld_state_t *st)
+{
+    const gps_ephemeris_t *eph[33];
+    for (int i = 0; i < 33; i++)
+        eph[i] = st->eph_valid[i] ? &st->eph[i] : NULL;
+    gnss_fix_t fix;
+    int r = gnss_fix_epoch(st->epoch.ch, (size_t)st->epoch.n, eph, &fix);
+    st->last = st->epoch;
+    st->epochs_closed++;
+    if (r == 0) {
+        st->fix = fix;
+        st->fix_valid = 1;
+        st->fix_tick_ms = st->epoch.tick_ms;
+    } else {
+        st->fix_valid = 0;
+        st->fix.nsv = fix.nsv;
+    }
+    mnld_log(&st->cfg, "epoch tick=%u channels=%d usable=%d fix=%d", st->epoch.tick_ms,
+             st->epoch.n, fix.nsv, st->fix_valid);
+    st->epoch.n = 0;
+}
+
+/* Navigation words of one satellite (0x2b): check the parity of each word,
+ * collect subframes 1..3 and keep the ephemeris once they agree. */
+static void nav_block(mnld_state_t *st, const uint8_t *payload, size_t len,
+                      const uint32_t chip_words[10])
+{
+    chip_nav_head_t h;
+    if (chip_nav_head(payload, len, &h) != 0 || h.svid < 1 || h.svid > 32)
+        return;
+    uint32_t w[10];
+    for (int i = 0; i < 10; i++) {
+        if (gps_word_from_chip(chip_words[i], &w[i]) != 0) {
+            mnld_log(&st->cfg, "nav sv%u word %d: parity", h.svid, i + 1);
+            return;
+        }
+    }
+    gps_ephemeris_t eph;
+    pthread_mutex_lock(&st->lock);
+    int r = gps_eph_builder_add(&st->nav[h.svid], w, &eph);
+    if (r == 1) {
+        st->eph[h.svid] = eph;
+        st->eph_valid[h.svid] = 1;
+    }
+    pthread_mutex_unlock(&st->lock);
+    if (r == 1)
+        mnld_log(&st->cfg, "nav sv%u: ephemeris iode=%d toe=%.0f", h.svid, eph.iode,
+                 eph.toe);
+}
+
+/* Everything the chip sends back.  Section 5.2 lists the payload maps; this
+ * daemon consumes the epoch frames (0x28, 0x29, 0x2c) and the navigation
+ * words (0x2b).  After the download the payloads arrive obfuscated, as
+ * libmnl's func_958e undoes them (SPEC.md 5.5). */
 void mnld_chip_dispatch(mnld_state_t *st, const chip_frame_view_t *view)
 {
+    uint8_t clear[CHIP_MSG_MAX_BYTES];
+    const uint8_t *payload = view->payload;
+    if (st->rx_obfuscated && view->payload_len <= sizeof(clear)) {
+        memcpy(clear, view->payload, view->payload_len);
+        chip_obfuscate(clear, view->payload_len);
+        payload = clear;
+    }
     chip_message_t msg;
-    if (chip_decode_message(view->cmd, view->payload, view->payload_len, &msg) !=
-        0) {
+    if (chip_decode_message(view->cmd, payload, view->payload_len, &msg) != 0) {
         st->decode_errors++;
         mnld_log(&st->cfg, "rx cmd=%02x plen=%u: layout mismatch",
                  view->cmd, view->payload_len);
@@ -326,79 +385,32 @@ void mnld_chip_dispatch(mnld_state_t *st, const chip_frame_view_t *view)
     }
 
     switch (view->cmd) {
-    case 0x29: {
-        /* One block of raw per-channel measurement fields per frame.  The
-         * field map in SPEC.md 5.2 puts the channel slot in byte 0, but the
-         * recorded blocks carry values that are not a plain slot number
-         * (NOTES-recording.md section 3), so nothing here depends on it: the
-         * bytes are stored as they arrive and a slot index is handed out in
-         * arrival order. */
+    case 0x28:
         pthread_mutex_lock(&st->lock);
-        unsigned slot = st->meas_next % MNLD_MAX_SATS;
-        st->meas_next++;
-        st->meas[slot].channel = msg.u.c29.channel;
-        st->meas[slot].remap = msg.u.c29.remap;
-        memcpy(st->meas[slot].raw, msg.u.c29.raw, sizeof(st->meas[slot].raw));
-        st->meas[slot].seen++;
+        st->epoch.n = 0;
+        st->epoch.tick_ms = chip_epoch_tick_ms(0x28, payload, view->payload_len);
+        pthread_mutex_unlock(&st->lock);
+        break;
+    case 0x29: {
+        chip_meas_t m;
+        if (chip_meas_decode(payload, view->payload_len, &m) != 0)
+            break;
+        pthread_mutex_lock(&st->lock);
+        if (st->epoch.n < MNLD_MAX_SATS)
+            st->epoch.ch[st->epoch.n++] = m;
         pthread_mutex_unlock(&st->lock);
         break;
     }
     case 0x2B:
-    case 0x4B:
-    case 0x4D: {
-        /* Navigation words: ten 32-bit subframe words after a short header
-         * (SPEC.md 5.2).  Feed the ephemeris decoder when the words form a
-         * subframe 1..3 with a valid parity-free preamble. */
-        const uint32_t *words = view->cmd == 0x2B ? msg.u.c2b.word
-                                                  : view->cmd == 0x4B
-                                                        ? msg.u.c4b.word
-                                                        : msg.u.c4d.word;
-        gps_how_t how;
-        gps_ephemeris_t eph;
-        if (gps_decode_subframe(words, &how, &eph) != 0) {
-            mnld_log(&st->cfg, "rx cmd=%02x: navigation words not a subframe",
-                     view->cmd);
-            break;
-        }
-        int prn = how.subframe_id > 0 ? (int)(words[0] & 0) : 0;
-        (void)prn; /* PRN comes from the header, layout not recovered */
-        pthread_mutex_lock(&st->lock);
-        int slot = -1;
-        for (int i = 0; i < MNLD_MAX_EPH; i++) {
-            if (st->eph[i].valid &&
-                st->eph[i].eph.iode == eph.iode &&
-                st->eph[i].eph.iodc == eph.iodc) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
-            for (int i = 0; i < MNLD_MAX_EPH; i++) {
-                if (!st->eph[i].valid) {
-                    slot = i;
-                    break;
-                }
-            }
-        }
-        if (slot >= 0) {
-            st->eph[slot].valid = 1;
-            st->eph[slot].eph = eph;
-            st->eph[slot].how = how;
-        }
-        pthread_mutex_unlock(&st->lock);
-        mnld_log(&st->cfg, "rx cmd=%02x: subframe %d iode=%d week=%d",
-                 view->cmd, how.subframe_id, eph.iode, eph.week);
+        nav_block(st, payload, view->payload_len, msg.u.c2b.word);
         break;
-    }
-    case 0x28:
-    case 0x30:
     case 0x2C:
-    case 0x14:
-    case 0x31:
-    case 0x32:
-        /* Received and validated; the fields are not consumed yet. */
+        pthread_mutex_lock(&st->lock);
+        epoch_close(st);
+        pthread_mutex_unlock(&st->lock);
         break;
     default:
+        /* Received and validated; not consumed. */
         break;
     }
 }

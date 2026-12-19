@@ -51,22 +51,23 @@ static void decode_how(const uint32_t words[10], gps_how_t *how)
 
 int gps_decode_subframe1(const uint32_t words[10], gps_ephemeris_t *eph)
 {
-    uint32_t w2 = gps_word_data(words[2]);
-    uint32_t w3 = gps_word_data(words[3]);
+    /* IS-GPS-200 20.3.3.3: words 3, 7, 8, 9, 10 (words[] is 0-based). */
+    uint32_t w3 = gps_word_data(words[2]);
+    uint32_t w7 = gps_word_data(words[6]);
     uint32_t w8 = gps_word_data(words[7]);
     uint32_t w9 = gps_word_data(words[8]);
     uint32_t w10 = gps_word_data(words[9]);
 
-    eph->week = (int)bits_get(w2, 1, 10);
-    eph->ura = (int)bits_get(w2, 11, 4);
-    eph->health = (int)bits_get(w2, 15, 6);
-    unsigned iodc_msb = bits_get(w2, 21, 2);
-    eph->iodc = (int)((iodc_msb << 8) | bits_get(w3, 1, 8));
-    eph->tgd = (double)sign_extend(bits_get(w3, 9, 8), 8) * two_pow(-31);
+    eph->week = (int)bits_get(w3, 1, 10);
+    eph->ura = (int)bits_get(w3, 13, 4);
+    eph->health = (int)bits_get(w3, 17, 6);
+    unsigned iodc_msb = bits_get(w3, 23, 2);
+    eph->iodc = (int)((iodc_msb << 8) | bits_get(w8, 1, 8));
+    eph->tgd = (double)sign_extend(bits_get(w7, 17, 8), 8) * two_pow(-31);
 
-    eph->toc = (double)bits_get(w8, 1, 16) * 16.0;
-    eph->af2 = (double)sign_extend(bits_get(w8, 17, 8), 8) * two_pow(-55);
-    eph->af1 = (double)sign_extend(bits_get(w9, 1, 16), 16) * two_pow(-43);
+    eph->toc = (double)bits_get(w8, 9, 16) * 16.0;
+    eph->af2 = (double)sign_extend(bits_get(w9, 1, 8), 8) * two_pow(-55);
+    eph->af1 = (double)sign_extend(bits_get(w9, 9, 16), 16) * two_pow(-43);
     eph->af0 = (double)sign_extend(bits_get(w10, 1, 22), 22) *
                two_pow(-31);
     return 0;
@@ -177,23 +178,23 @@ void gps_encode_subframe(int subframe_id, const gps_ephemeris_t *eph,
     make_word(words, 1, how);
 
     if (subframe_id == 1) {
-        uint32_t w2 = 0, w3 = 0, w8 = 0, w9 = 0, w10 = 0;
-        bits_put(&w2, 1, 10, (uint32_t)week & 0x3FFu);
-        bits_put(&w2, 11, 4, (uint32_t)eph->ura & 0xFu);
-        bits_put(&w2, 15, 6, (uint32_t)eph->health & 0x3Fu);
-        bits_put(&w2, 21, 2, (uint32_t)((eph->iodc >> 8) & 3u));
-        bits_put(&w3, 1, 8, (uint32_t)eph->iodc & 0xFFu);
+        uint32_t w3 = 0, w7 = 0, w8 = 0, w9 = 0, w10 = 0;
+        bits_put(&w3, 1, 10, (uint32_t)week & 0x3FFu);
+        bits_put(&w3, 13, 4, (uint32_t)eph->ura & 0xFu);
+        bits_put(&w3, 17, 6, (uint32_t)eph->health & 0x3Fu);
+        bits_put(&w3, 23, 2, (uint32_t)((eph->iodc >> 8) & 3u));
         int32_t tgd = (int32_t)llround(eph->tgd / two_pow(-31));
-        bits_put(&w3, 9, 8, (uint32_t)tgd & 0xFFu);
-        bits_put(&w8, 1, 16, (uint32_t)llround(eph->toc / 16.0) & 0xFFFFu);
+        bits_put(&w7, 17, 8, (uint32_t)tgd & 0xFFu);
+        bits_put(&w8, 1, 8, (uint32_t)eph->iodc & 0xFFu);
+        bits_put(&w8, 9, 16, (uint32_t)llround(eph->toc / 16.0) & 0xFFFFu);
         int32_t af2 = (int32_t)llround(eph->af2 / two_pow(-55));
-        bits_put(&w8, 17, 8, (uint32_t)af2 & 0xFFu);
+        bits_put(&w9, 1, 8, (uint32_t)af2 & 0xFFu);
         int32_t af1 = (int32_t)llround(eph->af1 / two_pow(-43));
-        bits_put(&w9, 1, 16, (uint32_t)af1 & 0xFFFFu);
+        bits_put(&w9, 9, 16, (uint32_t)af1 & 0xFFFFu);
         int32_t af0 = (int32_t)llround(eph->af0 / two_pow(-31));
         bits_put(&w10, 1, 22, (uint32_t)af0 & 0x3FFFFFu);
-        make_word(words, 2, w2);
-        make_word(words, 3, w3);
+        make_word(words, 2, w3);
+        make_word(words, 6, w7);
         make_word(words, 7, w8);
         make_word(words, 8, w9);
         make_word(words, 9, w10);
@@ -329,8 +330,92 @@ int gps_sv_position(const gps_ephemeris_t *eph, double gps_seconds,
             dtc -= GPS_WEEK_SECONDS;
         if (dtc < -GPS_WEEK_SECONDS / 2.0)
             dtc += GPS_WEEK_SECONDS;
-        *clock_bias = eph->af0 + eph->af1 * dtc +
-                      eph->af2 * dtc * dtc - eph->tgd;
+        /* IS-GPS-200 20.3.3.3.3.1, including the relativistic term */
+        double dtr = -4.442807633e-10 * e * eph->sqrt_a * sin_e;
+        *clock_bias = eph->af0 + eph->af1 * dtc + eph->af2 * dtc * dtc +
+                      dtr - eph->tgd;
     }
     return 0;
+}
+
+uint32_t gps_word_parity(uint32_t data24, unsigned d29, unsigned d30)
+{
+    static const uint32_t m[6] = {0xEC7CD2u, 0x763E69u, 0xBB1F34u,
+                                  0x5D8F9Au, 0xAEC7CDu, 0x2DEA27u};
+    static const unsigned star[6] = {29, 30, 29, 30, 30, 29};
+    uint32_t par = 0;
+    for (int i = 0; i < 6; i++) {
+        uint32_t v = data24 & m[i];
+        v ^= v >> 16;
+        v ^= v >> 8;
+        v ^= v >> 4;
+        v ^= v >> 2;
+        v ^= v >> 1;
+        unsigned b = (v & 1u) ^ (star[i] == 29 ? d29 : d30);
+        par = (par << 1) | b;
+    }
+    return par;
+}
+
+uint32_t gps_word_to_chip(uint32_t data24, uint32_t prev_chip)
+{
+    unsigned d29 = (prev_chip >> 1) & 1u, d30 = prev_chip & 1u;
+    uint32_t tx = d30 ? (~data24 & 0xFFFFFFu) : (data24 & 0xFFFFFFu);
+    return ((uint32_t)d29 << 31) | ((uint32_t)d30 << 30) | (tx << 6) |
+           gps_word_parity(data24 & 0xFFFFFFu, d29, d30);
+}
+
+int gps_word_from_chip(uint32_t w, uint32_t *word)
+{
+    unsigned d29 = (w >> 31) & 1u, d30 = (w >> 30) & 1u;
+    uint32_t data = (w >> 6) & 0xFFFFFFu;
+    if (d30)
+        data ^= 0xFFFFFFu;
+    if (gps_word_parity(data, d29, d30) != (w & 0x3Fu))
+        return -1;
+    if (word)
+        *word = data << 6;
+    return 0;
+}
+
+void gps_subframe_to_chip(const uint32_t words[10], uint32_t out[10])
+{
+    uint32_t prev = 0;
+    for (int k = 0; k < 10; k++) {
+        uint32_t d = gps_word_data(words[k]);
+        if (k == 1 || k == 9) { /* solve bits 23-24 so that D29 = D30 = 0 */
+            for (uint32_t t = 0; t < 4; t++) {
+                if ((gps_word_to_chip((d & ~3u) | t, prev) & 3u) == 0) {
+                    d = (d & ~3u) | t;
+                    break;
+                }
+            }
+        }
+        out[k] = gps_word_to_chip(d, prev);
+        prev = out[k];
+    }
+}
+
+int gps_eph_builder_add(gps_eph_builder_t *b, const uint32_t words[10],
+                        gps_ephemeris_t *out)
+{
+    gps_how_t how;
+    if (!b || gps_decode_subframe(words, &how, NULL) != 0)
+        return -1;
+    int sf = how.subframe_id;
+    memcpy(b->words[sf - 1], words, sizeof(b->words[0]));
+    b->have |= 1u << (sf - 1);
+    if (b->have != 7u)
+        return 0;
+    gps_ephemeris_t e;
+    memset(&e, 0, sizeof(e));
+    gps_decode_subframe1(b->words[0], &e);
+    gps_decode_subframe2(b->words[1], &e);
+    int iode2 = e.iode;
+    gps_decode_subframe3(b->words[2], &e);
+    if (e.iode != iode2 || (e.iodc & 0xFF) != iode2)
+        return 0; /* a mixed issue: wait for the matching subframes */
+    if (out)
+        *out = e;
+    return 1;
 }

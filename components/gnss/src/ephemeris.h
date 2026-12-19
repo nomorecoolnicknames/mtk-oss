@@ -52,4 +52,24 @@ void gps_encode_subframe(int subframe_id, const gps_ephemeris_t *eph,
 int gps_sv_position(const gps_ephemeris_t *eph, double gps_seconds,
                     double ecef[3], double *clock_bias);
 
+/* Words as the chip delivers them in command 0x2b (SPEC.md 5.5): D29* and
+ * D30* of the previous word in bits 31..30, the transmitted data bits (inverted
+ * when D30* is set) in 29..6 and the parity in 5..0 - the layout libmnl's
+ * parity check 0x83d14 expects. */
+uint32_t gps_word_parity(uint32_t data24, unsigned d29, unsigned d30);
+uint32_t gps_word_to_chip(uint32_t data24, uint32_t prev_chip);
+/* Returns 0 and the word in this file's convention when the parity holds. */
+int gps_word_from_chip(uint32_t chip_word, uint32_t *word);
+/* Encode a subframe (this file's convention) the way the chip delivers it. */
+void gps_subframe_to_chip(const uint32_t words[10], uint32_t out[10]);
+
+/* Collects subframes 1..3 of one satellite; returns 1 and the ephemeris once
+ * all three carry the same issue (IODE of 2 and 3 equal to IODC bits 0..7). */
+typedef struct {
+    uint32_t words[3][10];
+    unsigned have;
+} gps_eph_builder_t;
+int gps_eph_builder_add(gps_eph_builder_t *b, const uint32_t words[10],
+                        gps_ephemeris_t *out);
+
 #endif

@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!--
+  The component list of the mtkoss Codec2 store.  Android 11 reads only
+  media_codecs.xml (and media_codecs_c2.xml), so the device includes this file
+  from its own media_codecs.xml, before the platform lists, so that this decoder
+  ranks first for video/avc.
+
+  The name must match what MtkossStore::listComponents() reports
+  (src/c2/MtkossStore.cpp), and the type is the only one the open driver
+  decodes (SPEC.md section 8).
+-->
 <!--
   The component list of the mtkoss Codec2 store.  The framework merges every
   media_codecs_*.xml it finds, so this file only adds what the open stack
@@ -10,7 +19,6 @@
   decodes (SPEC.md section 8).
 -->
 <MediaCodecs>
-    <Include href="media_codecs_google_video.xml" />
     <Decoders>
         <MediaCodec name="c2.mtkoss.avc.decoder" type="video/avc">
             <!-- The hardware decodes one picture per call and the component

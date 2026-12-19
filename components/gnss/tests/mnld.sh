@@ -37,22 +37,24 @@ pass() { echo "PASS $*"; }
 # --- build ------------------------------------------------------------
 INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config")
 "$ARMCC" "${INC[@]}" -std=c11 -Wall -Werror -Wno-unused-parameter \
-    "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" \
+    "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" \
     "$SRC/mnld/mnld_main.c" "$SRC/mnld/mnld_chip.c" "$SRC/mnld/mnld_hal.c" \
     "$SRC/mnld/mnld_nmea.c" "$REPO/common/config/mtkoss_config.c" \
     -o "$OUT/mnld" -llog || exit 1
-"$ARMCC" --so "${INC[@]}" -std=c11 -Wall -Werror -Wno-unused-parameter \
-    "$HERE/mnld_shim.c" "$SRC/chip_stream.c" \
-    -o "$OUT/mnld_shim.so" -llog || exit 1
+"$ARMCC" --so "${INC[@]}" -I"$HERE" -std=c11 -Wall -Werror -Wno-unused-parameter \
+    "$HERE/mnld_shim.c" "$HERE/sky.c" "$SRC/chip_stream.c" "$SRC/ephemeris.c" \
+    -o "$OUT/mnld_shim.so" -llog -lm || exit 1
 "$ARMCC" "${INC[@]}" -std=c11 -Wall -Werror \
     "$HERE/mnldcheck.c" "$SRC/chip_stream.c" -o "$OUT/mnldcheck" || exit 1
 
 # --- the world the daemon runs in -------------------------------------
 # Synthetic values only: the NVRAM record, the calibration block, the cached
 # navigation files and the download image are generated here, never recorded.
-python3 - "$WORK" <<'PY'
+make_world() { # <work dir> <ticks>
+python3 - "$1" "$2" <<'PY'
 import os, sys
 work = sys.argv[1]
+ticks = int(sys.argv[2])
 os.makedirs(work + '/data/gps', exist_ok=True)
 os.makedirs(work + '/nvram', exist_ok=True)
 os.makedirs(work + '/sock', exist_ok=True)
@@ -84,14 +86,16 @@ data.dir = {work}/data/gps
 hal.socket_dir = {work}/sock
 agps.socket_dir = {work}/sock
 chip.download_file = {work}/download.bin
-chip.ticks_max = 2
+chip.ticks_max = {ticks}
 chip.tick_ms = 100
 
 log.verbose = 1
-""".format(work=work)
+""".format(work=work, ticks=ticks)
 open(work + '/gnss.conf', 'w').write(conf)
 PY
-[ -f "$WORK/gnss.conf" ] || { echo "world setup failed"; exit 1; }
+[ -f "$1/gnss.conf" ] || { echo "world setup failed"; exit 1; }
+}
+make_world "$WORK" 2
 
 # --- run --------------------------------------------------------------
 # The HAL side: connect to hal2mnld just before start, so the daemon has a peer
@@ -181,6 +185,63 @@ fi
 
 # The order of operations the recording shows, checked on the shim log.
 python3 "$HERE/mnld_order.py" "$WORK/shim.log" || FAIL=1
+
+# --- the made-up sky ----------------------------------------------------
+# Second run: the emulated chip tracks the made-up sky of tests/sky.c (a made-up
+# receiver at 30.25 N 20.5 E, 100 m, and made-up orbits).  The daemon must
+# decode the channels and navigation words, fix, and write that position.
+SKY=$OUT/sky
+rm -rf "$SKY"
+mkdir -p "$SKY/data/gps" "$SKY/nvram" "$SKY/sock" "$SKY/sysfs"
+make_world "$SKY" 6
+(
+    for _ in $(seq 1 100); do
+        [ -S "$SKY/sock/hal2mnld" ] && break
+        sleep 0.05
+    done
+    python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+try:
+    s.sendto(b"\x00", sys.argv[1]); s.sendto(b"\x03", sys.argv[1])
+except OSError:
+    pass' "$SKY/sock/hal2mnld"
+) &
+HAL_PID=$!
+MNLD_SHIM_DIR=$SKY MNLD_SHIM_CHIP=/dev/stpgps MNLD_SHIM_NMEA=/dev/gps MNLD_SHIM_SKY=1 \
+    "$RUN32" -E "$LD_PRELOAD_SET" -E MNLD_SHIM_DIR="$SKY" \
+    -E MNLD_SHIM_CHIP=/dev/stpgps -E MNLD_SHIM_NMEA=/dev/gps -E MNLD_SHIM_SKY=1 \
+    "$OUT/mnld" -c "$SKY/gnss.conf" > "$SKY/mnld.out" 2>&1
+RC=$?
+wait $HAL_PID 2>/dev/null
+[ $RC -eq 0 ] || fail "sky: mnld exited with $RC (see $SKY/mnld.out)"
+if grep -q 'epoch tick=.* fix=1' "$SKY/mnld.out"; then
+    pass "sky: epochs decoded and solved"
+else
+    fail "sky: no epoch solved (see $SKY/mnld.out)"
+fi
+if python3 - "$SKY/nmea.txt" <<'PY'
+import sys
+gga = [l.split(',') for l in open(sys.argv[1], errors='replace') if l.startswith('$GNGGA')]
+rmc = [l.split(',') for l in open(sys.argv[1], errors='replace') if l.startswith('$GNRMC')]
+fix = [f for f in gga if f[6] == '1']
+if not fix:
+    sys.exit('no GGA with a fix')
+for f in fix:
+    lat = int(f[2][:2]) + float(f[2][2:]) / 60
+    lon = int(f[4][:3]) + float(f[4][3:]) / 60
+    if f[3] != 'N' or f[5] != 'E' or abs(lat - 30.25) > 2e-5 or abs(lon - 20.5) > 2e-5:
+        sys.exit('GGA position %s %s %s %s' % (f[2], f[3], f[4], f[5]))
+    if abs(float(f[9]) - 100.0) > 2.0 or int(f[7]) < 4:
+        sys.exit('GGA altitude/satellites %s %s' % (f[9], f[7]))
+if not any(r[2] == 'A' for r in rmc):
+    sys.exit('no RMC with status A')
+PY
+then
+    pass "sky: GGA/RMC carry the made-up position"
+else
+    fail "sky: NMEA does not carry the made-up position (see $SKY/nmea.txt)"
+fi
 
 if [ $FAIL -ne 0 ]; then
     echo "mnld tests FAILED (work dir $WORK)"

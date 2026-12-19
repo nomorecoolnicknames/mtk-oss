@@ -595,3 +595,165 @@ int chip_decode_message(uint8_t cmd, const uint8_t *payload, size_t len,
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Measurement fields (func_7b40 0x7b40, transmit time 0x34170)               */
+/* ------------------------------------------------------------------------- */
+
+uint32_t chip_rd_split32(const uint8_t *p)
+{
+    return ((uint32_t)p[1] << 24) | ((uint32_t)p[0] << 16) |
+           ((uint32_t)p[3] << 8) | (uint32_t)p[2];
+}
+
+void chip_wr_split32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 16);
+    p[1] = (uint8_t)(v >> 24);
+    p[2] = (uint8_t)v;
+    p[3] = (uint8_t)(v >> 8);
+}
+
+static void wr_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+int chip_meas_decode(const uint8_t *p, size_t len, chip_meas_t *m)
+{
+    if (!p || !m || len < 57)
+        return -1;
+    memset(m, 0, sizeof(*m));
+    m->slot = p[0];
+    m->svid = p[1];
+    m->system = p[2];
+    m->cn0 = p[3];
+    m->b4 = p[4];
+    m->b5 = p[5];
+    m->quality = p[6];
+    m->flags = rd_le16(p + 7);
+    m->b9 = rd_le16(p + 9);
+    m->lock_ms = rd_le16(p + 12);
+    m->b14 = rd_le16(p + 14);
+    m->b16 = rd_le16(p + 16);
+    m->state = p[18];
+    m->b19 = rd_le16(p + 19);
+    m->epochs = chip_rd_split32(p + 21);
+    m->chips = chip_rd_split32(p + 25);
+    m->chip_frac = rd_le16(p + 29);
+    m->range_rate = (int32_t)chip_rd_split32(p + 31);
+    m->adr_cycles = (int32_t)chip_rd_split32(p + 35);
+    m->adr_frac = rd_le16(p + 39);
+    m->b41 = rd_le16(p + 41);
+    m->b43 = p[43];
+    m->b45 = p[45];
+    m->b47 = (int16_t)rd_le16(p + 47);
+    m->b49 = rd_le16(p + 49);
+    m->b51 = rd_le16(p + 51);
+    m->b53 = rd_le16(p + 53);
+    m->b55 = rd_le16(p + 55);
+    return 0;
+}
+
+void chip_meas_encode(const chip_meas_t *m, uint8_t p[57])
+{
+    memset(p, 0, 57);
+    p[0] = m->slot;
+    p[1] = m->svid;
+    p[2] = m->system;
+    p[3] = m->cn0;
+    p[4] = m->b4;
+    p[5] = m->b5;
+    p[6] = m->quality;
+    wr_le16(p + 7, m->flags);
+    wr_le16(p + 9, m->b9);
+    wr_le16(p + 12, m->lock_ms);
+    wr_le16(p + 14, m->b14);
+    wr_le16(p + 16, m->b16);
+    p[18] = m->state;
+    wr_le16(p + 19, m->b19);
+    chip_wr_split32(p + 21, m->epochs);
+    chip_wr_split32(p + 25, m->chips);
+    wr_le16(p + 29, m->chip_frac);
+    chip_wr_split32(p + 31, (uint32_t)m->range_rate);
+    chip_wr_split32(p + 35, (uint32_t)m->adr_cycles);
+    wr_le16(p + 39, m->adr_frac);
+    wr_le16(p + 41, m->b41);
+    p[43] = m->b43;
+    p[45] = m->b45;
+    wr_le16(p + 47, (uint16_t)m->b47);
+    wr_le16(p + 49, m->b49);
+    wr_le16(p + 51, m->b51);
+    wr_le16(p + 53, m->b53);
+    wr_le16(p + 55, m->b55);
+}
+
+int chip_meas_sync_level(const chip_meas_t *m)
+{
+    static const struct {
+        uint16_t mask;
+        int level;
+    } lv[] = {{0x888, 17}, {0x088, 16}, {0x848, 15}, {0x048, 14},
+              {0x028, 13}, {0x018, 12}, {0x00c, 11}, {0x00a, 10}};
+    if (!m || m->svid == 0 || m->state == 0)
+        return 0;
+    for (size_t i = 0; i < sizeof(lv) / sizeof(lv[0]); i++)
+        if ((m->flags & lv[i].mask) == lv[i].mask)
+            return lv[i].level;
+    return (uint16_t)(m->state - 4) > 1 ? 1 : 2;
+}
+
+int chip_meas_usable(const chip_meas_t *m)
+{
+    if (!m || m->svid == 0)
+        return 0;
+    if (!(m->system & (CHIP_SYS_GPS | CHIP_SYS_QZSS)))
+        return 0;
+    if (m->state != 5 || m->lock_ms == 0)
+        return 0;
+    if (chip_meas_sync_level(m) < 10)
+        return 0;
+    return m->quality > 63 || (m->quality > 48 && m->cn0 > 23);
+}
+
+double chip_meas_tx_time(const chip_meas_t *m)
+{
+    /* same operations and order as 0x34170 (signed epochs and chips) */
+    double t = (double)(int32_t)m->chips + (double)m->chip_frac * (1.0 / 65536.0);
+    t = t / 1023000.0 + (double)(int32_t)m->epochs * 1.5;
+    while (t >= 604800.0)
+        t -= 604800.0;
+    while (t < 0.0)
+        t += 604800.0;
+    return t;
+}
+
+double chip_meas_prr(const chip_meas_t *m)
+{
+    return -(double)m->range_rate / 65536.0;
+}
+
+double chip_meas_code_phase(const chip_meas_t *m)
+{
+    return (double)(m->chips % 1023u) + (double)m->chip_frac / 65536.0;
+}
+
+uint32_t chip_epoch_tick_ms(uint8_t cmd, const uint8_t *p, size_t len)
+{
+    if (cmd == 0x28 && len >= 5)
+        return chip_rd_split32(p + 1);
+    if (cmd == 0x2C && len >= 4)
+        return chip_rd_split32(p);
+    return 0;
+}
+
+int chip_nav_head(const uint8_t *p, size_t len, chip_nav_head_t *h)
+{
+    if (!p || !h || len < 46)
+        return -1;
+    h->head = rd_le16(p);
+    h->svid = rd_le16(p + 2);
+    h->page = p[4];
+    return 0;
+}
