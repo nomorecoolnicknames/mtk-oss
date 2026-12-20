@@ -6,10 +6,12 @@
  * One access unit per eVDecDrvDecode call.  The pictures arrive one call late
  * because the hardware finish of picture N is what tells us picture N-1 had its
  * bitstream consumed, so a picture is queued and programmed on the next call,
- * and a NULL/empty ring buffer flushes the last one.  eVDecDrvInit parses the
+ * and a NULL/empty ring buffer flushes the last one.  Finished pictures come
+ * back in display order through GetParam(DISP_FRAME_BUFFER), and buffers the
+ * driver no longer needs through GetParam(FREE_FRAME_BUFFER).  eVDecDrvInit parses the
  * SPS/PPS out of the ring buffer, sizes and allocates the hardware's own
  * buffers through ION, and maps the register windows.  The register program
- * itself is in h264_regs.c.
+ * itself is in h264_pic.c.
  *
  * Everything here was read out of the closed library and the kernel; SPEC.md
  * section 7 gives the evidence and NOTES.md says what is only read, not
@@ -188,8 +190,149 @@ static int pending_append(h264_pending_t *p, const uint8_t *data, size_t len)
     return 0;
 }
 
-static int process_bitstream(h264_ctx_t *c, const uint8_t *data, size_t len, uint32_t fb_pa)
+/* ---- display order and buffer return (SPEC.md 7.10) ----------------------- */
+
+static void fbq_push(h264_fbq_t *q, VDEC_DRV_FRAMEBUF_T *fb)
 {
+    if (!fb || q->w - q->r >= H264_FBQ_LEN)
+        return;
+    q->q[q->w++ % H264_FBQ_LEN] = fb;
+}
+
+static VDEC_DRV_FRAMEBUF_T *fbq_pop(h264_fbq_t *q)
+{
+    if (q->r == q->w)
+        return NULL;
+    return q->q[q->r++ % H264_FBQ_LEN];
+}
+
+static int out_is_ref(const h264_ctx_t *c, uint32_t pa)
+{
+    int j;
+    for (j = 0; j < c->nrefs && j < 16; j++)
+        if (c->refs[j].fb_pa == pa)
+            return 1;
+    return 0;
+}
+
+/* Hand out the waiting picture with the lowest POC; on a tie the later decoded
+ * one goes first, as the stock driver does with a repeated access unit. */
+static int out_bump(h264_ctx_t *c)
+{
+    int i, best = -1;
+    for (i = 0; i < c->nouts; i++) {
+        const h264_out_t *o = &c->outs[i];
+        if (!o->waiting)
+            continue;
+        if (best < 0 || o->poc < c->outs[best].poc ||
+            (o->poc == c->outs[best].poc && o->seq > c->outs[best].seq))
+            best = i;
+    }
+    if (best < 0)
+        return 0;
+    c->outs[best].waiting = 0;
+    fbq_push(&c->disp_q, c->outs[best].fb);
+    return 1;
+}
+
+/* Give back every buffer that is shown, not a reference and not the previous
+ * picture (h264_pic.c programs it as the concealment source). */
+static void out_release(h264_ctx_t *c, int all)
+{
+    int i, n = 0;
+    for (i = 0; i < c->nouts; i++) {
+        h264_out_t *o = &c->outs[i];
+        if (all || (!o->waiting && !out_is_ref(c, o->pa) &&
+                    !(c->have_prev_fb && o->pa == c->prev_fb_pa))) {
+            if (o->waiting)
+                fbq_push(&c->disp_q, o->fb);
+            fbq_push(&c->free_q, o->fb);
+            continue;
+        }
+        c->outs[n++] = *o;
+    }
+    c->nouts = n;
+}
+
+/* How many pictures may wait for display: none when POC type 2 makes output
+ * order the decode order, the VUI's max_num_reorder_frames when present, else
+ * the whole DPB (H.264 C.4.5.3). */
+static int out_reorder_limit(const h264_sps_t *sps, int dpb)
+{
+    if (sps->pic_order_cnt_type == 2)
+        return 0;
+    if (sps->vui_parameters_present_flag && sps->bitstream_restriction_flag &&
+        sps->max_num_reorder_frames < dpb)
+        return sps->max_num_reorder_frames;
+    return dpb;
+}
+
+/* The pending picture went through the hardware (ok) or was dropped. */
+static void out_picture(h264_ctx_t *c, int ok)
+{
+    const h264_pending_t *p = &c->pending;
+    VDEC_DRV_FRAMEBUF_T *fb = c->pending_fb;
+    int i, dpb, reorder, idr = p->sl.is_idr;
+
+    c->pending_fb = NULL;
+    if (!fb)
+        return;
+    if (!ok) {
+        fbq_push(&c->free_q, fb);
+        return;
+    }
+    for (i = 0; i < p->sl.num_mmco && i < 64; i++)
+        if (p->sl.mmco_op[i] == 5)
+            idr = 1;
+    if (idr) /* the POCs start again: everything before goes out first */
+        while (out_bump(c))
+            ;
+    out_release(c, 0);
+    if (c->nouts == H264_OUT_MAX) {
+        while (out_bump(c))
+            ;
+        out_release(c, 0);
+        if (c->nouts == H264_OUT_MAX) {
+            fbq_push(&c->free_q, c->outs[0].fb);
+            memmove(&c->outs[0], &c->outs[1], (size_t)(--c->nouts) * sizeof(c->outs[0]));
+        }
+    }
+    c->outs[c->nouts].fb = fb;
+    c->outs[c->nouts].pa = p->fb_pa;
+    c->outs[c->nouts].poc = p->poc;
+    c->outs[c->nouts].seq = c->out_seq++;
+    c->outs[c->nouts].waiting = 1;
+    c->nouts++;
+
+    dpb = h264_dpb_size(&p->sps);
+    reorder = out_reorder_limit(&p->sps, dpb);
+    for (;;) {
+        int waiting = 0, held = 0;
+        for (i = 0; i < c->nouts; i++) {
+            if (c->outs[i].waiting)
+                waiting++;
+            if (c->outs[i].waiting || out_is_ref(c, c->outs[i].pa))
+                held++;
+        }
+        if (!waiting || (waiting <= reorder && held <= dpb))
+            break;
+        out_bump(c);
+    }
+    out_release(c, 0);
+}
+
+/* Program the pending picture and file its buffer for display. */
+static int finish_pending(h264_ctx_t *c)
+{
+    int rc = h264_pic_flush(c);
+    out_picture(c, rc == 0);
+    return rc;
+}
+
+static int process_bitstream(h264_ctx_t *c, const uint8_t *data, size_t len,
+                             VDEC_DRV_FRAMEBUF_T *fb, int *fb_used)
+{
+    uint32_t fb_pa = fb ? fb->rBaseAddr.u4PA : 0;
     size_t pos = 0;
     size_t sc_off, sc_len;
     while (find_start_code(data, len, pos, &sc_off, &sc_len)) {
@@ -218,11 +361,16 @@ static int process_bitstream(h264_ctx_t *c, const uint8_t *data, size_t len, uin
                 free(rbsp);
             }
             if (first_mb == 0 || !c->has_pending) {
-                if (c->has_pending && c->pending.len > 0)
-                    h264_pic_flush(c);
+                if (c->has_pending && c->pending.len > 0) {
+                    (void)finish_pending(c);
+                    h264_pic_clear(&c->pending);
+                    c->has_pending = 0;
+                }
                 if (h264_pic_start(c, data + nal_start, nal_end - nal_start, ref_idc, nal_type,
                                    fb_pa) != 0)
                     return -1;
+                c->pending_fb = *fb_used ? NULL : fb;
+                *fb_used = 1;
             }
             if (c->has_pending) {
                 size_t chunk = nal_end - sc_off;
@@ -252,6 +400,7 @@ VDEC_DRV_MRESULT_T eVDecDrvCreate(VAL_HANDLE_T *a_phHandle,
         return VDEC_DRV_MRESULT_FAIL;
     c->vfd_val = -1;
     c->vfd_hal = -1;
+    c->m4u_fd = -1;
     c->ion_fd = vdec_ion_open();
     if (c->ion_fd < 0) {
         free(c);
@@ -330,6 +479,8 @@ VDEC_DRV_MRESULT_T eVDecDrvInit(VAL_HANDLE_T a_hHandle,
     c->power_on = 1;
     if (map_windows(c) != 0)
         goto fail;
+    /* A missing node is not fatal here: the stock driver also only logs it. */
+    c->m4u_fd = open(VDEC_M4U_DEVICE, O_RDONLY | O_CLOEXEC);
 
     c->have_sps = 0;
     c->have_pps = 0;
@@ -391,26 +542,34 @@ VDEC_DRV_MRESULT_T eVDecDrvDecode(VAL_HANDLE_T a_hHandle,
     h264_ctx_t *c = (h264_ctx_t *)a_hHandle;
     uint32_t va;
     size_t len;
-    uint32_t fb_pa = 0;
+    int used = 0, rc = 0;
 
     if (!c || !c->initialized)
         return VDEC_DRV_MRESULT_FAIL;
-    if (a_prFramebuf)
-        fb_pa = a_prFramebuf->rBaseAddr.u4PA;
     if (!a_prBitstream || !a_prBitstream->rBase.u4VA || !a_prBitstream->rBase.u4Size) {
+        /* End of stream: decode what is queued, show everything in POC order
+         * and return every buffer, as the stock driver does (SPEC.md 7.10). */
         if (c->has_pending) {
-            if (h264_pic_flush(c) != 0)
-                return VDEC_DRV_MRESULT_FAIL;
+            rc = finish_pending(c);
             h264_pic_clear(&c->pending);
             c->has_pending = 0;
         }
-        return VDEC_DRV_MRESULT_OK;
+        while (out_bump(c))
+            ;
+        out_release(c, 1);
+        c->nrefs = 0;
+        c->have_prev_fb = 0;
+        fbq_push(&c->free_q, a_prFramebuf);
+        return rc ? VDEC_DRV_MRESULT_FAIL : VDEC_DRV_MRESULT_OK;
     }
     va = a_prBitstream->rBase.u4VA;
     len = a_prBitstream->rBase.u4Size;
-    if (process_bitstream(c, (const uint8_t *)(uintptr_t)va, len, fb_pa) != 0)
-        return VDEC_DRV_MRESULT_FAIL;
-    return VDEC_DRV_MRESULT_OK;
+    rc = process_bitstream(c, (const uint8_t *)(uintptr_t)va, len, a_prFramebuf, &used);
+    /* A call that started no picture (parameter sets only, or a bad slice)
+     * does not keep its buffer. */
+    if (!used)
+        fbq_push(&c->free_q, a_prFramebuf);
+    return rc ? VDEC_DRV_MRESULT_FAIL : VDEC_DRV_MRESULT_OK;
 }
 
 VDEC_DRV_MRESULT_T eVDecDrvDecodeEx(VAL_HANDLE_T a_hHandle,
@@ -433,6 +592,10 @@ void h264_teardown(h264_ctx_t *c)
 
     h264_pic_clear(&c->pending);
     c->has_pending = 0;
+    c->pending_fb = NULL;
+    c->nouts = 0;
+    c->disp_q.r = c->disp_q.w = 0;
+    c->free_q.r = c->free_q.w = 0;
     if (c->buf32k.va)
         vdec_ion_free(c->ion_fd, &c->buf32k);
     for (i = 0; i < N_SMALL_BUF; i++)
@@ -447,6 +610,10 @@ void h264_teardown(h264_ctx_t *c)
     if (c->work1.va)
         vdec_ion_free(c->ion_fd, &c->work1);
     unmap_windows(c);
+    if (c->m4u_fd >= 0) {
+        close(c->m4u_fd);
+        c->m4u_fd = -1;
+    }
     if (c->dummy200.va)
         vdec_ion_free(c->ion_fd, &c->dummy200);
     if (c->vfd_val >= 0) {
@@ -496,16 +663,36 @@ VDEC_DRV_MRESULT_T eVDecDrvQueryCapability(VDEC_DRV_QUERY_TYPE_T a_eType,
     return VDEC_DRV_MRESULT_FAIL;
 }
 
+/* The queries the stock driver answers for H.264 that a caller needs: the
+ * display and free queues, the pixel format and the DPB size (SPEC.md 7.10). */
 VDEC_DRV_MRESULT_T eVDecDrvGetParam(VAL_HANDLE_T a_hHandle,
                                     VDEC_DRV_GET_TYPE_T a_eType,
                                     VAL_VOID_T *a_pvInParam,
                                     VAL_VOID_T *a_pvOutParam)
 {
-    (void)a_hHandle;
-    (void)a_eType;
+    h264_ctx_t *c = (h264_ctx_t *)a_hHandle;
+
     (void)a_pvInParam;
-    (void)a_pvOutParam;
-    return VDEC_DRV_MRESULT_FAIL;
+    if (!c || !a_pvOutParam)
+        return VDEC_DRV_MRESULT_FAIL;
+    switch (a_eType) {
+    case VDEC_DRV_GET_TYPE_DISP_FRAME_BUFFER:
+        *(VDEC_DRV_FRAMEBUF_T **)a_pvOutParam = fbq_pop(&c->disp_q);
+        return VDEC_DRV_MRESULT_OK;
+    case VDEC_DRV_GET_TYPE_FREE_FRAME_BUFFER:
+        *(VDEC_DRV_FRAMEBUF_T **)a_pvOutParam = fbq_pop(&c->free_q);
+        return VDEC_DRV_MRESULT_OK;
+    case VDEC_DRV_GET_TYPE_GET_PIXEL_FORMAT:
+        *(uint32_t *)a_pvOutParam = VDEC_DRV_PIXEL_FORMAT_YUV_420_PLANER_MTK;
+        return VDEC_DRV_MRESULT_OK;
+    case VDEC_DRV_GET_TYPE_QUERY_VIDEO_DPB_SIZE:
+        if (!c->have_sps)
+            return VDEC_DRV_MRESULT_FAIL;
+        *(uint32_t *)a_pvOutParam = (uint32_t)h264_dpb_size(&c->sps);
+        return VDEC_DRV_MRESULT_OK;
+    default:
+        return VDEC_DRV_MRESULT_FAIL;
+    }
 }
 
 VDEC_DRV_MRESULT_T eVDecDrvSetParam(VAL_HANDLE_T a_hHandle,

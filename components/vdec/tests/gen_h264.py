@@ -317,6 +317,11 @@ CASES = {
                                 {"type": "P", "qp_delta": 10, "p_mode": "skip"},
                                 {"type": "P", "qp_delta": 6, "p_mode": "p16"},
                                 {"type": "P", "qp_delta": 2, "p_mode": "skip"}]),
+    # The portrait size the phone runs failed on: height not a multiple of 32.
+    "ip240x320": dict(width_mbs=15, height_mbs=20, qp=26,
+                      max_num_ref_frames=1,
+                      frames=[{"type": "I", "qp_delta": 0},
+                              {"type": "P", "qp_delta": 2, "p_mode": "p16"}]),
     "i128x96_deblock": dict(width_mbs=8, height_mbs=6, qp=24,
                             deblocking=True,
                             frames=[{"type": "I", "qp_delta": 0,

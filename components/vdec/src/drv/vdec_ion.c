@@ -41,6 +41,21 @@ typedef struct {
     unsigned int len;
 } ion_sys_cmd_t;
 
+/* ION_SYS_CACHE_SYNC's payload as a 32-bit caller lays it out (ion_drv.h:49-57,
+ * read field by field by compat_ion.c:417-433); the tail pads it to the size of
+ * the kernel's union so a native copy never reads past it. */
+typedef struct {
+    int sys_cmd;
+    int handle;
+    uint32_t va;
+    unsigned int size;
+    unsigned int sync_type;
+    uint32_t pad[11];
+} ion_cache_cmd_t;
+
+#define ION_SYS_CACHE_SYNC 0
+#define ION_CACHE_INVALID_BY_RANGE 1
+#define ION_CACHE_FLUSH_ALL 8
 #define ION_MM_CONFIG_BUFFER 0
 #define ION_CMD_MULTIMEDIA 1
 #define ION_SYS_GET_PHYS 1
@@ -111,4 +126,37 @@ void vdec_ion_free(int fd, vdec_ion_buf_t *buf)
     if (buf->handle)
         ion_free(fd, buf->handle);
     memset(buf, 0, sizeof(*buf));
+}
+
+/* The stock driver's eVideoFlushCache(NULL, 0, 0) (SPEC.md 7.7.1): the *_ALL
+ * types need no handle and end in smp_inner_dcache_flush_all (ion_drv.c:255-272). */
+int vdec_ion_flush_all(int fd)
+{
+    ion_cache_cmd_t cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sys_cmd = ION_SYS_CACHE_SYNC;
+    cmd.sync_type = ION_CACHE_FLUSH_ALL;
+    return ion_custom_ioctl(fd, ION_CMD_SYSTEM, &cmd);
+}
+
+/* Whole-buffer invalidate by handle (ion_drv.c ion_sys_cache_sync maps every
+ * page of the buffer itself). */
+int vdec_ion_invalidate(int fd, const vdec_ion_buf_t *buf, size_t len)
+{
+    ion_cache_cmd_t cmd;
+
+    if (!buf || !buf->va || !buf->handle)
+        return -1;
+    if (len > buf->len)
+        len = buf->len;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sys_cmd = ION_SYS_CACHE_SYNC;
+    cmd.handle = buf->handle;
+    cmd.va = (uint32_t)(uintptr_t)buf->va;
+    cmd.size = (unsigned int)len;
+    /* By handle: the kernel maps each page itself.  The _USE_VA variant runs
+     * cache maintenance on the user address and oopses on an unfaulted page. */
+    cmd.sync_type = ION_CACHE_INVALID_BY_RANGE;
+    return ion_custom_ioctl(fd, ION_CMD_SYSTEM, &cmd);
 }

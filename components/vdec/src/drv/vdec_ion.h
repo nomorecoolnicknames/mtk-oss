@@ -53,6 +53,14 @@ int vdec_ion_alloc(int fd, vdec_ion_buf_t *buf, size_t len, size_t align);
  * allocated. */
 void vdec_ion_free(int fd, vdec_ion_buf_t *buf);
 
+/* Clean and invalidate the whole CPU data cache, as the stock driver does
+ * before every picture (ION_SYS_CACHE_SYNC with ION_CACHE_FLUSH_ALL). */
+int vdec_ion_flush_all(int fd);
+
+/* Invalidate the CPU copy of buf before reading what the hardware wrote
+ * (ION_CACHE_INVALID_BY_RANGE, by handle). */
+int vdec_ion_invalidate(int fd, const vdec_ion_buf_t *buf, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -39,13 +39,23 @@ settings described in the repository's README.
     components/vdec/tests/run.sh /tmp/vdec-tests
 
 The script builds the two replacements, the emulated kernel (`tests/emu.c`, an
-`LD_PRELOAD` library that answers `/dev/Vcodec`, ION, M4U and BWC), and the four
-test drivers (`util_t`, `drv_t`, `core_t`, `pool_t`); it runs the stock library
+`LD_PRELOAD` library that answers `/dev/Vcodec`, ION, M4U and BWC), and the test
+drivers (`util_t`, `drv_t`, `core_t`, `pool_t`, `detile_t`); it runs the stock library
 and the replacement on the same input under `qemu-arm` and fails on any
 difference.  For the driver cases it compares
-the register windows at every picture and a hash of every ION buffer the hardware
-would have read, not just the return codes.
+the register windows at every picture, a hash of every ION buffer the hardware
+would have read, and the whole hardware program in order (every register access,
+ioctl, cache flush and M4U port setting, `tests/trace_cmp.py`), not just the
+return codes.
 
 Set `VCODEC_REAL_STREAMS` to a colon-separated list of MP4 or Annex B streams to
 run the driver cases over real video as well; `tests/mp4_to_annexb.py` demuxes the
 MP4s, so nothing is committed as a test input.
+
+The display order (`order-*`: the pictures the driver hands out through
+`GetParam`, ended by the NULL ring buffer) is compared with the stock driver's on
+every stream.  With `ffmpeg` (with libx264) on the PATH, or `VCODEC_REF_DIR`
+pointing at the output of `tests/make_ref.py make`, the `pic-*` cases also check
+the engine's pictures: the emulator writes a reference decode into the output
+buffers in the hardware's block layout, and the engine's display-order output,
+converted back to planar YUV, must equal the reference in all three planes.

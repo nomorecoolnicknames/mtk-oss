@@ -32,8 +32,10 @@ extern int ion_custom_ioctl(int fd, unsigned int cmd, void *arg);
 
 #define ION_CMD_SYSTEM 0
 #define ION_CMD_MULTIMEDIA 1
-#define ION_MM_CONFIG_BUFFER 0x10
-#define ION_SYS_GET_PHYS 0x0
+/* ION_MM_CMDS and ION_SYS_CMDS, drivers/staging/android/ion/mtk/ion_drv.h:16-31;
+ * the stock eVideoMemAlloc sends the same (0x50a4, 0x50dc). */
+#define ION_MM_CONFIG_BUFFER 0
+#define ION_SYS_GET_PHYS 1
 
 /*
  * The ION module id the codec buffers are configured with.  The decoder id is

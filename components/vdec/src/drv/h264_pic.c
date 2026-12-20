@@ -14,18 +14,30 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#include <android/log.h>
 
 #include <sys/ioctl.h>
 
-/* The register windows are memory-mapped words. */
+/* The register windows are memory-mapped words.  The tests build with
+ * MTKOSS_VDEC_EMU: every access then goes through the emulator (tests/emu.c),
+ * which traces it and answers the status and bit reader reads. */
+#ifdef MTKOSS_VDEC_EMU
+uint32_t mtkoss_vdec_emu_reg(int rd, volatile uint32_t *p, uint32_t v);
+#else
+#define mtkoss_vdec_emu_reg(rd, p, v) (v)
+#endif
+
 static inline void wr(volatile uint32_t *base, uint32_t off, uint32_t v)
 {
     base[off >> 2] = v;
+    (void)mtkoss_vdec_emu_reg(0, &base[off >> 2], v);
 }
 
 static inline uint32_t rd(volatile uint32_t *base, uint32_t off)
 {
-    return base[off >> 2];
+    return mtkoss_vdec_emu_reg(1, &base[off >> 2], base[off >> 2]);
 }
 
 static int compute_poc(h264_ctx_t *c, const h264_sps_t *sps, const h264_slice_t *sl)
@@ -267,12 +279,89 @@ static void swap_reg(volatile uint32_t *base, uint32_t a, uint32_t b)
     wr(base, b, va);
 }
 
+/* Busy VLD (VLD+0xf4 bit 15): wait for its idle bit 0, at most 50001 reads
+ * (H264_HAL_ResetHW 0x1cec2, InitH264BarrelShifterAlign 0x1f40a). */
+static void vld_wait_idle(h264_ctx_t *c)
+{
+    int n;
+
+    if (!(rd(c->vld, 0xf4) & 0x8000u))
+        return;
+    for (n = 0; n < 50001; n++)
+        if (rd(c->vld, 0xf4) & 1u)
+            return;
+}
+
+/* bVDecIsVLDFetchOk (0x1f1c0): the shifter has its first words when VDEC_SYS
+ * reads 0x111 and VLD+0xe8 bit 0 is set; bVDecWaitVldFetchOk tries 4097 times. */
+static int vld_fetch_ok(h264_ctx_t *c)
+{
+    return rd(c->sys, 0) == 0x111u && (rd(c->vld, 0xe8) & 1u);
+}
+
+static int vld_wait_fetch(h264_ctx_t *c)
+{
+    int n;
+
+    for (n = 0; n < 4097; n++)
+        if (vld_fetch_ok(c))
+            return 1;
+    return 0;
+}
+
+static long elapsed_us(const struct timespec *t0)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1000000L + (t.tv_nsec - t0->tv_nsec) / 1000L;
+}
+
+/* Start one of the decoder's own syntax parsers (0x22c reordering, 0x230
+ * weight table) and wait until it reports done, as H264_HAL_Reording (0x1e6fc)
+ * and H264_HAL_PredWeightTable (0x1cd3c) do: 100 spins between reads, 1.5 ms. */
+static void hw_run_parser(h264_ctx_t *c, uint32_t off)
+{
+    struct timespec t0;
+    volatile int spin;
+
+    wr(c->avcvld, off, 1);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        for (spin = 0; spin < 100; spin++)
+            ;
+        if (rd(c->avcvld, off))
+            return;
+        if (elapsed_us(&t0) > 1500)
+            return;
+    }
+}
+
+/* A decoder still active after its interrupt (VDEC_SYS bit 4) is stopped
+ * through MISC+0x100 and waited idle at MISC+0x104 (libvcodec_utility
+ * eHalCmdProc 0x941e and 0x8e46), before the post-picture writes and the unlock. */
+static void hw_stop_if_active(h264_ctx_t *c)
+{
+    struct timespec t0;
+
+    if (!(rd(c->sys, 0) & 0x10u))
+        return;
+    wr(c->misc, 0x100, rd(c->misc, 0x100) | 1u);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while ((rd(c->misc, 0x104) & 0x11u) != 0x11u)
+        if (elapsed_us(&t0) > 20000)
+            return;
+}
+
 static void write_hw_reset(h264_ctx_t *c)
 {
+    vld_wait_idle(c);
     wr(c->vld, 0x108, 0x101);
     wr(c->sys, 0x0, 1);
     wr(c->misc, 0x84, 2);
-    wr(c->misc, 0x0, 0x801ff0);
+    /* Bits 22 and up are kept (literal 0xff400000 at 0x1d10c), then read back. */
+    wr(c->misc, 0x0, (rd(c->misc, 0x0) & 0xff400000u) | 0x801ff0u);
+    (void)rd(c->misc, 0x0);
     wr(c->misc, 0xc8, 0x1f7);
     wr(c->misc, 0xcc, 0x53220180);
     wr(c->misc, 0x178, 0x60);
@@ -285,7 +374,10 @@ static void write_hw_reset(h264_ctx_t *c)
     wr(c->misc, 0x160, 0x65ff10);
 }
 
-static void write_barrel_shifter(h264_ctx_t *c, uint32_t work_mva, uint32_t vcl_len)
+/* The bit reader, as H264_HAL_InitH264BarrelShift (0x1f640) and
+ * InitH264BarrelShifterAlign (0x1f3dc) start it; 0 when the fetch never
+ * completed, which the caller retries from the reset. */
+static int write_barrel_shifter(h264_ctx_t *c, uint32_t work_mva, uint32_t vcl_len)
 {
     uint32_t end = work_mva + vcl_len + 0x100;
     wr(c->vld, 0xc0, 0x40000);
@@ -297,6 +389,7 @@ static void write_barrel_shifter(h264_ctx_t *c, uint32_t work_mva, uint32_t vcl_
     wr(c->vldtop, 0x28, c->buf32k.mva);
     wr(c->avcvld, 0x28c, 1);
     wr(c->avcvld, 0x28c, 0);
+    vld_wait_idle(c);
     wr(c->vld, 0x110, rd(c->vld, 0x110) | 1);
     wr(c->vld, 0xb0, work_mva);
     wr(c->vld, 0xb0, work_mva);
@@ -306,9 +399,161 @@ static void write_barrel_shifter(h264_ctx_t *c, uint32_t work_mva, uint32_t vcl_
     wr(c->vld, 0x108, 0);
     wr(c->vld, 0xcc, 0);
     wr(c->vld, 0x8c, 0x100000);
+    if (!vld_wait_fetch(c))
+        return 0;
     wr(c->vld, 0x8c, 0x800000);
     wr(c->avcvld, 0x28c, 0);
-    wr(c->avcvld, 0x2d8, 1);
+    (void)rd(c->avcvld, 0);
+    return 1;
+}
+
+/*
+ * The hardware bit reader (SPEC.md 7.7.1).  Reading AVCVLD+4n returns the
+ * next bits and advances by n; +0 only peeks.  +0x23c and +0x240 decode one
+ * ue(v) / se(v).  These are the accessors at 0x1c764-0x1c7ea.
+ */
+static uint32_t hw_u(h264_ctx_t *c, int n)
+{
+    uint32_t v = rd(c->avcvld, 0);
+
+    (void)rd(c->avcvld, (uint32_t)n * 4u);
+    return n ? v >> (32 - n) : 0;
+}
+
+static uint32_t hw_ue(h264_ctx_t *c)
+{
+    return rd(c->avcvld, 0x23c);
+}
+
+static int32_t hw_se(h264_ctx_t *c)
+{
+    return (int32_t)rd(c->avcvld, 0x240);
+}
+
+/* Each syntax element read through the hardware is checked against our own
+ * parse: a difference means the reader is not where the decoder will start.
+ * *bad counts elements; the first mismatch is logged and ends the picture. */
+static void expect(int *bad, uint32_t got, uint32_t want)
+{
+    if (*bad < 0)
+        return;
+    (*bad)++;
+    if (got != want) {
+        __android_log_print(5, "mtkoss-vdec", "slice header element %d: reader %u, parser %u",
+                            *bad, got, want);
+        *bad = -1;
+    }
+}
+
+/* H264_HAL_GetStartCode_8530 (0x1cc94): search the start code in hardware
+ * unless the reader already sits on 00 00 01, then step over it and the NAL
+ * header byte. */
+static int hw_find_start_code(h264_ctx_t *c)
+{
+    uint32_t peek = rd(c->avcvld, 0);
+    uint32_t ctl = rd(c->avcvld, 0x84);
+
+    if ((peek >> 8) != 1 || (int32_t)ctl < 0) {
+        uint32_t n = 0, st;
+
+        wr(c->avcvld, 0x2d8, 1);
+        while ((rd(c->avcvld, 0x2d8) & 1u) && ++n < 0x100000u)
+            ;
+        st = rd(c->avcvld, 0x2c8);
+        if (n == 0x100000u && !(st & 0x800u))
+            return -1;
+    }
+    (void)hw_u(c, 32);
+    return 0;
+}
+
+/* The slice header up to the reference counts, in parseSliceHeaderHW's order
+ * (before its Vdec_Drv_setDecPicInfo call, 0x228ea); the rest comes later. */
+static void hw_slice_head(h264_ctx_t *c, const h264_sps_t *sps, const h264_pps_t *pps,
+                          const h264_slice_t *sl, int *bad)
+{
+    int st = sl->slice_type % 5;
+
+    expect(bad, hw_ue(c), (uint32_t)sl->first_mb_in_slice);
+    expect(bad, hw_ue(c), (uint32_t)sl->slice_type);
+    expect(bad, hw_ue(c), (uint32_t)sl->pps_id);
+    if (sps->separate_colour_plane_flag)
+        (void)hw_u(c, 2);
+    expect(bad, hw_u(c, sps->log2_max_frame_num_minus4 + 4), (uint32_t)sl->frame_num);
+    if (!sps->frame_mbs_only_flag) {
+        expect(bad, hw_u(c, 1), (uint32_t)sl->field_pic_flag);
+        if (sl->field_pic_flag)
+            expect(bad, hw_u(c, 1), (uint32_t)sl->bottom_field_flag);
+    }
+    if (sl->is_idr)
+        expect(bad, hw_ue(c), (uint32_t)sl->idr_pic_id);
+    if (sps->pic_order_cnt_type == 0) {
+        expect(bad, hw_u(c, sps->log2_max_pic_order_cnt_lsb_minus4 + 4),
+               (uint32_t)sl->pic_order_cnt_lsb);
+        if (pps->bottom_field_pic_order_in_frame_present_flag && !sl->field_pic_flag)
+            expect(bad, (uint32_t)hw_se(c), (uint32_t)sl->delta_pic_order_cnt_bottom);
+    } else if (sps->pic_order_cnt_type == 1 && !sps->delta_pic_order_always_zero_flag) {
+        expect(bad, (uint32_t)hw_se(c), (uint32_t)sl->delta_pic_order_cnt[0]);
+        if (pps->bottom_field_pic_order_in_frame_present_flag && !sl->field_pic_flag)
+            expect(bad, (uint32_t)hw_se(c), (uint32_t)sl->delta_pic_order_cnt[1]);
+    }
+    if (pps->redundant_pic_cnt_present_flag)
+        expect(bad, hw_ue(c), (uint32_t)sl->redundant_pic_cnt);
+    if (st == 1)
+        expect(bad, hw_u(c, 1), (uint32_t)sl->direct_spatial_mv_pred_flag);
+    if (st == 0 || st == 1 || st == 3) {
+        expect(bad, hw_u(c, 1), (uint32_t)sl->num_ref_idx_active_override_flag);
+        if (sl->num_ref_idx_active_override_flag) {
+            (void)hw_ue(c);
+            if (st == 1)
+                (void)hw_ue(c);
+        }
+    }
+}
+
+/* The rest of the header after the decoder parsed the list modification and
+ * the weight table itself (parseSliceHeaderHW after 0x228f0): reference
+ * marking, CABAC init, QP and deblocking.  The reader then sits on the slice data. */
+static void hw_slice_tail(h264_ctx_t *c, const h264_pps_t *pps, const h264_slice_t *sl,
+                          int *bad)
+{
+    int st = sl->slice_type % 5;
+    int i;
+
+    if (sl->nal_ref_idc) {
+        if (sl->is_idr) {
+            expect(bad, hw_u(c, 1), (uint32_t)sl->no_output_of_prior_pics_flag);
+            expect(bad, hw_u(c, 1), (uint32_t)sl->long_term_reference_flag);
+        } else {
+            expect(bad, hw_u(c, 1), (uint32_t)sl->adaptive_ref_pic_marking_mode_flag);
+            if (sl->adaptive_ref_pic_marking_mode_flag) {
+                for (i = 0; i < sl->num_mmco; i++) {
+                    int op = sl->mmco_op[i];
+                    expect(bad, hw_ue(c), (uint32_t)op);
+                    if (op == 1 || op == 2 || op == 3 || op == 4 || op == 6)
+                        expect(bad, hw_ue(c), (uint32_t)sl->mmco_arg0[i]);
+                    if (op == 3)
+                        expect(bad, hw_ue(c), (uint32_t)sl->mmco_arg1[i]);
+                }
+                expect(bad, hw_ue(c), 0);
+            }
+        }
+    }
+    if (pps->entropy_coding_mode_flag && st != 2 && st != 4)
+        expect(bad, hw_ue(c), (uint32_t)sl->cabac_init_idc);
+    expect(bad, (uint32_t)hw_se(c), (uint32_t)sl->slice_qp_delta);
+    if (st == 3 || st == 4) {
+        if (st == 3)
+            (void)hw_u(c, 1);
+        (void)hw_se(c);
+    }
+    if (pps->deblocking_filter_control_present_flag) {
+        expect(bad, hw_ue(c), (uint32_t)sl->disable_deblocking_filter_idc);
+        if (sl->disable_deblocking_filter_idc != 1) {
+            expect(bad, (uint32_t)hw_se(c), (uint32_t)sl->slice_alpha_c0_offset_div2);
+            expect(bad, (uint32_t)hw_se(c), (uint32_t)sl->slice_beta_offset_div2);
+        }
+    }
 }
 
 static void write_tables32(volatile uint32_t *base, uint32_t off, uint32_t v)
@@ -387,6 +632,10 @@ static void write_set_bref_ref(h264_ctx_t *c, const h264_ref_t *r0,
     wr(c->avcmv, 0x104 + (uint32_t)idx * 8, sv1 | p1 | 0x600000u);
     wr(c->avcmv, 0x180 + (uint32_t)idx * 8, sm);
     wr(c->avcmv, 0x184 + (uint32_t)idx * 8, sm + 2);
+    /* H264_HAL_SetBRefPicListReg (0x1dfde) reads two entries back at a 4-byte
+     * stride to compare the lists; the result is ours already, only the reads stay. */
+    (void)rd(c->avcmv, 0x80 + (uint32_t)idx * 4);
+    (void)rd(c->avcmv, 0x100 + (uint32_t)idx * 4);
 }
 
 static int b_list_cmp(const h264_ref_t *a, const h264_ref_t *b,
@@ -504,8 +753,37 @@ static int hw_wait(h264_ctx_t *c)
 static int hw_unlock(h264_ctx_t *c)
 {
     VAL_HW_LOCK_T l;
+    hw_stop_if_active(c);
     fill_lock(&l, c);
     return ioctl(c->vfd_val, VCODEC_UNLOCKHW, &l);
+}
+
+/* After every lock the stock driver puts the decoder's seven M4U ports in
+ * virtual mode (eVideoSetParam from H264_HAL_HWLock 0x1f7d6): the buffers'
+ * addresses are MVAs, which the ports would otherwise send to memory as they
+ * are.  A failure is logged there and ignored; here it is ignored. */
+static void hw_config_m4u(h264_ctx_t *c)
+{
+    unsigned char ports[VDEC_M4U_PORT_ARRAY_LEN];
+    int i;
+
+    if (c->m4u_fd < 0)
+        return;
+    memset(ports, 0, sizeof(ports));
+    for (i = 0; i < VDEC_M4U_PORT_COUNT; i++)
+        ports[VDEC_M4U_PORT_FIRST + i] = VDEC_M4U_PORT_ATTR;
+    (void)ioctl(c->m4u_fd, VDEC_M4U_T_CONFIG_PORT_ARRAY, ports);
+}
+
+/* What H264_HAL_WaitISR's command list does after the interrupt, done or
+ * timed out (0x1f8b6-0x1f946): stop a busy decoder, restore the two MISC
+ * words the reset set and set VDEC_SYS bit 0 again. */
+static void hw_after_isr(h264_ctx_t *c)
+{
+    hw_stop_if_active(c);
+    wr(c->misc, 0xc8, 0xf7);
+    wr(c->misc, 0xcc, 0x53220180);
+    wr(c->sys, 0, (rd(c->sys, 0) & ~1u) | 1u);
 }
 
 static int is_i_slice(const h264_slice_t *sl)
@@ -590,6 +868,7 @@ int h264_pic_flush(h264_ctx_t *c)
     int max_fn = 1 << (sps->log2_max_frame_num_minus4 + 4);
     h264_ref_t *pref[16], *pb0[16], *pb1[16];
     int weighted_table;
+    int bad;
 
     if (nrefs > 16)
         nrefs = 16;
@@ -625,15 +904,39 @@ int h264_pic_flush(h264_ctx_t *c)
     }
 
     /* The decoder may not be programmed without the hardware lock (D1.c:812),
-     * so the reset, the bit reader and everything below happen under it. */
+     * so the reset, the bit reader and everything below happen under it.  The
+     * order is the stock driver's (SPEC.md 7.7.1): ports, cache, reset and
+     * reader (five tries), start code, then the header through the reader. */
     if (hw_lock(c) < 0)
         return -1;
+    hw_config_m4u(c);
+    vdec_ion_flush_all(c->ion_fd);
+    for (i = 0;; i++) {
+        write_hw_reset(c);
+        if (write_barrel_shifter(c, c->work0.mva, (uint32_t)p->len))
+            break;
+        if (i == 4) {
+            hw_unlock(c);
+            return -1;
+        }
+    }
+    bad = 0;
+    if (hw_find_start_code(c) != 0) {
+        __android_log_print(5, "mtkoss-vdec", "start code search timed out");
+        bad = -1;
+    } else {
+        hw_slice_head(c, sps, pps, sl, &bad);
+    }
+    if (bad < 0) {
+        hw_unlock(c);
+        return -1;
+    }
 
-    write_hw_reset(c);
-    write_barrel_shifter(c, c->work0.mva, (uint32_t)p->len);
-
+    /* H264_HAL_InitPRefList (0x1d23a): the list engine clears its own start bit. */
     wr(c->mc, 0x564, 0);
     wr(c->avcvld, 0x228, 1);
+    for (i = 0; i < 100000 && (rd(c->avcvld, 0x228) & 1u); i++)
+        ;
     wr(c->avcvld, 0xa0, 1u << (sps->log2_max_frame_num_minus4 + 4));
     wr(c->avcvld, 0xa4, (uint32_t)sl->frame_num);
 
@@ -673,16 +976,23 @@ int h264_pic_flush(h264_ctx_t *c)
                         ((uint32_t)sl->first_mb_in_slice & 0x1fffu));
     wr(c->avcvld, 0x98, slice_avcvld98(c, sl));
     if (non_i)
-        wr(c->avcvld, 0x22c, 1);
+        hw_run_parser(c, 0x22c);
 
     weighted_table = (pps->weighted_pred_flag &&
                       (sl->slice_type % 5 == 0 || sl->slice_type % 5 == 3)) ||
                      (pps->weighted_bipred_idc == 1 &&
                       sl->slice_type % 5 == 1);
     if (weighted_table) {
-        wr(c->misc, 0xf0, rd(c->misc, 0xf0) | 1u);
-        wr(c->avcvld, 0x230, 1);
-        wr(c->avcvld, 0xf0, 0);
+        /* The stock code writes the MISC word, bit 0 cleared, to AVCVLD+0xf0 (0x1cdea). */
+        uint32_t f0 = rd(c->misc, 0xf0) | 1u;
+        wr(c->misc, 0xf0, f0);
+        hw_run_parser(c, 0x230);
+        wr(c->avcvld, 0xf0, f0 & ~1u);
+    }
+    hw_slice_tail(c, pps, sl, &bad);
+    if (bad < 0) {
+        hw_unlock(c);
+        return -1;
     }
 
     wr(c->avcmv, 0x220, rd(c->avcmv, 0x220) | 0x20);
@@ -694,6 +1004,7 @@ int h264_pic_flush(h264_ctx_t *c)
     wr(c->mc, 0x20c, height_px);
     wr(c->misc, 0x4, 0x10);
     wr(c->vldtop, 0x70, (height_px << 16) | width_px);
+    (void)rd(c->vld, 0x120); /* only logged by H264_HAL_DecStart (0x1e8c8) */
     wr(c->avcvld, 0x280, 0xbfdfb0f7);
     wr(c->mc, 0x220, 1);
     wr(c->mc, 0x224, fb_pa >> 9);
@@ -713,8 +1024,12 @@ int h264_pic_flush(h264_ctx_t *c)
     wr(c->avcvld, 0x2c8, 0xf9040039);
     wr(c->avcmv, 0x20c, small_mva >> 4);
     wr(c->avcvld, 0x9c, slice_avcvld9c(sl));
+    /* CABAC: start the engine's initialisation and wait for AVCVLD+0x25c bit 25
+     * to clear; the wait runs for CAVLC too (H264_HAL_DecStart 0x1ebc0). */
     if (pps->entropy_coding_mode_flag)
         wr(c->avcvld, 0x234, 1);
+    for (i = 0; i < 100000 && (rd(c->avcvld, 0x25c) & (1u << 25)); i++)
+        ;
     wr(c->mc, 0x5e4, rd(c->mc, 0x5e4) | 0x1000);
     wr(c->mc, 0x768, (rd(c->mc, 0x768) & ~7u) | 4);
     wr(c->misc, 0xf0, rd(c->misc, 0xf0) | 1);
@@ -725,6 +1040,7 @@ int h264_pic_flush(h264_ctx_t *c)
     wr(c->mc, 0xa24, c->buf122k.mva);
     wr(c->avcvld, 0x2d0, 0x103);
     wr(c->avcvld, 0x2d4, 0xc210);
+    (void)rd(c->avcvld, 0); /* a logged peek (0x1ed84) */
     wr(c->misc, 0x28, rd(c->misc, 0x28) | 1);
     wr(c->misc, 0x3c, fb_pa);
     wr(c->misc, 0x40, fb_pa + (3u * luma) / 2u);
@@ -736,12 +1052,13 @@ int h264_pic_flush(h264_ctx_t *c)
     wr(c->avcvld, 0x238, 1);
 
     if (hw_wait(c) < 0) {
-        /* No interrupt: release the lock, or the next picture locks twice and hangs. */
+        /* No interrupt: stop the decoder and release the lock, or the next
+         * picture locks twice and hangs. */
+        hw_after_isr(c);
         hw_unlock(c);
         return -1;
     }
-    if (c->misc)
-        wr(c->misc, 0xc8, rd(c->misc, 0xc8) & ~0x100u);
+    hw_after_isr(c);
     if (hw_unlock(c) < 0)
         return -1;
 

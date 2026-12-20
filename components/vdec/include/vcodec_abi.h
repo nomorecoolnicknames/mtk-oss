@@ -370,4 +370,20 @@ _Static_assert(sizeof(VCODEC_DRV_CMD_T) == 20, "VCODEC_DRV_CMD_T");
 _Static_assert(sizeof(VAL_MEM_ADDR_T) == 24, "VAL_MEM_ADDR_T");
 #endif
 
+/*
+ * The decoder's M4U ports, which the stock stack switches to virtual
+ * addressing after every hardware lock (SPEC.md 7.7.1):
+ * drivers/misc/mediatek/m4u/mt6735/m4u_priv.h:331 (the ioctl),
+ * 2.0/m4u_v2.h:42-47 (one attribute byte per port, EN | VIRTUAL = 3),
+ * mt6735/mt6735/m4u_port.h:17-23 (M4U_PORT_HW_VDEC_MC_EXT = 7 .. PPWRAP = 13),
+ * 2.0/m4u.c:2609 (the node).  The array is 51 bytes as the stock userspace
+ * sends it; the kernel copies its first M4U_PORT_NR (48).
+ */
+#define VDEC_M4U_DEVICE "/proc/m4u"
+#define VDEC_M4U_T_CONFIG_PORT_ARRAY _IOW('g', 26, int)
+#define VDEC_M4U_PORT_FIRST 7
+#define VDEC_M4U_PORT_COUNT 7
+#define VDEC_M4U_PORT_ATTR 3
+#define VDEC_M4U_PORT_ARRAY_LEN 51
+
 #endif /* MTKOSS_VCODEC_ABI_H */

@@ -4,6 +4,9 @@
 
 #include <string.h>
 
+#include <algorithm>
+#include <functional>
+
 #include <system/graphics.h>
 
 #include <media/stagefright/foundation/MediaDefs.h>
@@ -12,6 +15,7 @@
 #include <SimpleC2Interface.h>
 
 #include "MtkossIonPool.h"
+#include "mtkoss_detile.h"
 
 #include "C2MtkossAvcDec.h"
 
@@ -22,12 +26,12 @@ namespace {
 constexpr uint32_t kMinInputBufferSize = 256 * 1024;
 constexpr uint32_t kMaxWidth = 1920;
 constexpr uint32_t kMaxHeight = 1088;
-constexpr uint32_t kDefaultOutputDelay = 1;
-
-// The driver finishes a picture on the call after the one that queued it, so
-// the newest picture is always one behind: hence the delay of one, and hence
-// the empty access unit the engine feeds at flush time.
-constexpr uint32_t kMaxOutputDelay = 4;
+// Pictures come out in display order: the driver holds up to its DPB (16
+// frames at most) plus the picture it queues before the first one appears.
+// The default covers the usual reordering until the stream's own DPB size is
+// known (MtkossAvcCore::maxHeld), as C2SoftAvcDec does.
+constexpr uint32_t kDefaultOutputDelay = 8;
+constexpr uint32_t kMaxOutputDelay = 17;
 
 }  // namespace
 
@@ -118,6 +122,8 @@ class C2MtkossAvcDec::IntfImpl : public SimpleInterface<void>::BaseParams {
         return true;
     }
 
+    uint32_t getOutputDelay() const { return mOutputDelay->value; }
+
 
   private:
     static C2R SizeSetter(bool /* mayBlock */, const C2P<C2StreamPictureSizeInfo::output> &oldMe,
@@ -192,8 +198,10 @@ C2MtkossAvcDec::C2MtkossAvcDec(const char *name, c2_node_id_t id,
       mRunning(false),
       mError(false),
       mWidth(0),
-      mHeight(0) {
+      mHeight(0),
+      mCurrentWork(nullptr) {
     mCore.on_output = [this](const MtkossOutput &picture) { onPicture(picture); };
+    mCore.on_drop = [this](uint64_t frameIndex) { onDrop(frameIndex); };
 }
 
 C2MtkossAvcDec::~C2MtkossAvcDec() {
@@ -229,15 +237,15 @@ void C2MtkossAvcDec::onRelease() {
 }
 
 c2_status_t C2MtkossAvcDec::onFlush_sm() {
-    if (mCore.width()) {
-        mCore.flush();
-    }
+    // The pictures the driver holds belong to work that is being flushed.
+    mCore.flush(false);
     mPending.clear();
     mError = false;
     return C2_OK;
 }
 
-bool C2MtkossAvcDec::configure(const std::shared_ptr<C2BlockPool> &pool) {
+bool C2MtkossAvcDec::configure(const std::unique_ptr<C2Work> &work,
+                               const std::shared_ptr<C2BlockPool> &pool) {
     uint32_t width = 0, height = 0;
 
     mPool = pool;
@@ -249,45 +257,76 @@ bool C2MtkossAvcDec::configure(const std::shared_ptr<C2BlockPool> &pool) {
         ALOGE("cannot start the driver");
         return false;
     }
-    mWidth = width;
-    mHeight = height;
+    mWidth = mCore.width();
+    mHeight = mCore.height();
+    // Tell the framework how many pictures the driver may hold and the size
+    // the SPS gives, as the software decoders do with a config update.
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    C2PortActualDelayTuning::output delay(std::min(mCore.maxHeld(), kMaxOutputDelay));
+    if (delay.value != mIntf->getOutputDelay() &&
+        mIntf->config({&delay}, C2_MAY_BLOCK, &failures) == C2_OK) {
+        work->worklets.front()->output.configUpdate.push_back(C2Param::Copy(delay));
+    }
+    if (mWidth != width || mHeight != height) {
+        C2StreamPictureSizeInfo::output size(0u, mWidth, mHeight);
+        failures.clear();
+        if (mIntf->config({&size}, C2_MAY_BLOCK, &failures) == C2_OK) {
+            work->worklets.front()->output.configUpdate.push_back(C2Param::Copy(size));
+        }
+    }
     return true;
 }
 
-void C2MtkossAvcDec::feed(const uint8_t *data, size_t size, uint32_t timestamp,
-                          uint64_t frameIndex) {
-    if (!mCore.decode(data, size, timestamp)) {
+void C2MtkossAvcDec::feed(const uint8_t *data, size_t size, uint64_t frameIndex) {
+    // Pending first: the access unit's own buffer can come back in this call.
+    mPending.push_back(frameIndex);
+    if (!mCore.decode(data, size, frameIndex)) {
         ALOGE("driver refused the access unit of frame %llu", (unsigned long long)frameIndex);
+        mPending.remove(frameIndex);
         mError = true;
+    }
+}
+
+// Finish the work of `frameIndex` with `fill`: the work being processed is
+// not in SimpleC2Component's pending queue yet, so it is filled in place.
+void C2MtkossAvcDec::finishFrame(uint64_t frameIndex,
+                                 std::function<void(const std::unique_ptr<C2Work> &)> fill) {
+    mPending.remove(frameIndex);
+    if (mCurrentWork && (*mCurrentWork)->input.ordinal.frameIndex.peeku() == frameIndex) {
+        fill(*mCurrentWork);
         return;
     }
-    mPending.push_back(std::make_pair(frameIndex, timestamp));
+    finish(frameIndex, fill);
 }
 
 void C2MtkossAvcDec::onPicture(const MtkossOutput &picture) {
-    std::list<std::pair<uint64_t, uint32_t> >::iterator it = mPending.begin();
-
-    while (it != mPending.end() && it->second != picture.timestamp) {
-        ++it;
-    }
-    if (it == mPending.end()) {
-        // A picture nobody asked for: the driver only reports what was fed, so
-        // this is a bookkeeping error, not something to show.
-        ALOGE("picture with timestamp %u has no work item", picture.timestamp);
+    if (std::find(mPending.begin(), mPending.end(), picture.tag) == mPending.end()) {
+        // The driver only returns buffers it was given with work.
+        ALOGE("picture of frame %llu has no work item", (unsigned long long)picture.tag);
         return;
     }
-    uint64_t frameIndex = it->first;
-    mPending.erase(it);
-    finish(frameIndex, [this, picture](const std::unique_ptr<C2Work> &work) {
-        fillOutput(work, picture, mPool);
+    std::shared_ptr<C2BlockPool> pool = mPool;
+    finishFrame(picture.tag, [this, picture, pool](const std::unique_ptr<C2Work> &work) {
+        fillOutput(work, picture, pool);
+    });
+}
+
+void C2MtkossAvcDec::onDrop(uint64_t frameIndex) {
+    if (std::find(mPending.begin(), mPending.end(), frameIndex) == mPending.end()) {
+        return;
+    }
+    finishFrame(frameIndex, [](const std::unique_ptr<C2Work> &work) {
+        work->worklets.front()->output.flags = (C2FrameData::flags_t)0;
+        work->worklets.front()->output.buffers.clear();
+        work->worklets.front()->output.ordinal = work->input.ordinal;
+        work->workletsProcessed = 1u;
     });
 }
 
 void C2MtkossAvcDec::fillOutput(const std::unique_ptr<C2Work> &work, const MtkossOutput &picture,
                                 const std::shared_ptr<C2BlockPool> &pool) {
-    uint32_t width = picture.width ? picture.width : mWidth;
-    uint32_t height = picture.height ? picture.height : mHeight;
-    uint32_t stride = picture.stride ? picture.stride : width;
+    uint32_t width = picture.width;
+    uint32_t height = picture.height;
     C2MemoryUsage usage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE);
     std::shared_ptr<C2GraphicBlock> block;
 
@@ -310,29 +349,29 @@ void C2MtkossAvcDec::fillOutput(const std::unique_ptr<C2Work> &work, const Mtkos
         work->result = C2_NO_MEMORY;
         return;
     }
-    /*
-     * The layout the hardware leaves in the picture buffer is not part of the
-     * driver interface (SPEC.md section 8): what is known is that the luma
-     * plane comes first and that its pitch is the one the driver reports.
-     * This copy assumes the chroma the rest of this generation of MediaTek
-     * VDEC produces, interleaved CbCr at half resolution, and de-interleaves
-     * it into the YV12 planes gralloc wants.  If pictures come out with
-     * swapped or striped colour on the phone, this is the only place to
-     * change (NOTES.md, "what only a phone run can show").
-     */
-    const uint8_t *src = (const uint8_t *)picture.va;
-    for (uint32_t y = 0; y < height; y++) {
-        memcpy(view.data()[0] + (size_t)y * view.width(), src + (size_t)y * stride, width);
+    // The hardware writes MM21 blocks (mtkoss_detile.h, SPEC.md 8.4); the
+    // planes and their strides are the ones gralloc reports for this block.
+    const C2PlanarLayout &layout = view.layout();
+    if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 3 ||
+        layout.planes[C2PlanarLayout::PLANE_Y].colInc != 1 ||
+        layout.planes[C2PlanarLayout::PLANE_U].colInc !=
+                layout.planes[C2PlanarLayout::PLANE_V].colInc ||
+        layout.planes[C2PlanarLayout::PLANE_U].rowInc !=
+                layout.planes[C2PlanarLayout::PLANE_V].rowInc) {
+        ALOGE("unexpected output layout");
+        work->result = C2_CORRUPTED;
+        return;
     }
-    const uint8_t *chroma = src + (size_t)stride * height;
-    for (uint32_t y = 0; y < height / 2; y++) {
-        uint8_t *u = view.data()[1] + (size_t)y * view.width() / 2;
-        uint8_t *v = view.data()[2] + (size_t)y * view.width() / 2;
-        const uint8_t *line = chroma + (size_t)y * stride;
-        for (uint32_t x = 0; x < width / 2; x++) {
-            u[x] = line[x * 2];
-            v[x] = line[x * 2 + 1];
-        }
+    if (mtkoss_mm21_to_planar((const uint8_t *)picture.va, picture.pitch, picture.rows, width,
+                              height, view.data()[C2PlanarLayout::PLANE_Y],
+                              layout.planes[C2PlanarLayout::PLANE_Y].rowInc,
+                              view.data()[C2PlanarLayout::PLANE_U],
+                              view.data()[C2PlanarLayout::PLANE_V],
+                              layout.planes[C2PlanarLayout::PLANE_U].rowInc,
+                              layout.planes[C2PlanarLayout::PLANE_U].colInc) != 0) {
+        ALOGE("bad picture geometry %ux%u in %ux%u", width, height, picture.pitch, picture.rows);
+        work->result = C2_CORRUPTED;
+        return;
     }
     work->worklets.front()->output.buffers.clear();
     work->worklets.front()->output.buffers.push_back(createGraphicBuffer(block, C2Rect(width, height)));
@@ -359,7 +398,6 @@ void C2MtkossAvcDec::process(const std::unique_ptr<C2Work> &work,
     }
 
     uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
-    uint32_t timestamp = (uint32_t)work->input.ordinal.timestamp.peeku();
     bool codecConfig = (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0;
     bool eos = (work->input.flags & C2FrameData::FLAG_END_OF_STREAM) != 0;
     size_t size = 0;
@@ -381,42 +419,59 @@ void C2MtkossAvcDec::process(const std::unique_ptr<C2Work> &work,
         work->workletsProcessed = 1u;
         return;
     }
-    if (!configure(pool)) {
+    if (!size && (!eos || !mCore.width())) {
+        // Nothing to decode, or an end of stream before any picture.
+        work->worklets.front()->output.ordinal = work->input.ordinal;
+        work->workletsProcessed = 1u;
+        return;
+    }
+    if (!configure(work, pool)) {
         mError = true;
         finishError(work, C2_NO_INIT);
         return;
     }
+    mCurrentWork = &work;
     if (size) {
-        feed(view.data(), size, timestamp, frameIndex);
-        if (mError) {
-            finishError(work, C2_BAD_VALUE);
-            return;
-        }
+        feed(view.data(), size, frameIndex);
     }
     if (eos) {
-        // Push the picture the driver is holding out before the end of stream.
-        mCore.flush();
-        if (mPending.empty()) {
-            work->workletsProcessed = 1u;
-            work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
-        }
+        drainInternal();
+    }
+    mCurrentWork = nullptr;
+    if (mError) {
+        finishError(work, C2_BAD_VALUE);
         return;
     }
-    if (!size) {
+    if (eos) {
+        // Every picture is out; the end of stream rides on this work.
+        work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+        work->worklets.front()->output.ordinal = work->input.ordinal;
         work->workletsProcessed = 1u;
     }
-    // Otherwise this work item stays unfinished: the picture it queued is
-    // finished by onPicture() on the driver's next call.
+    // Otherwise the work waits for its picture: onPicture() finishes it when
+    // the driver shows it, onDrop() when the driver returns its buffer unused.
+}
+
+// Show everything the driver holds; work whose access unit produced no
+// picture is finished empty.
+void C2MtkossAvcDec::drainInternal() {
+    if (mCore.width()) {
+        mCore.flush();
+    }
+    while (!mPending.empty()) {
+        onDrop(mPending.front());
+    }
 }
 
 c2_status_t C2MtkossAvcDec::drain(uint32_t drainMode, const std::shared_ptr<C2BlockPool> &pool) {
+    if (drainMode == NO_DRAIN) {
+        return C2_OK;
+    }
     if (drainMode != DRAIN_COMPONENT_WITH_EOS) {
         return C2_OMITTED;
     }
     mPool = pool;
-    if (mCore.width()) {
-        mCore.flush();
-    }
+    drainInternal();
     return C2_OK;
 }
 

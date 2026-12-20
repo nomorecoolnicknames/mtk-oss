@@ -133,7 +133,7 @@ the headers appear).
     source tools/emu/env.sh
     components/vdec/tests/run.sh /tmp/vdec-tests
 
-Thirty cases, all identical as of this commit:
+Fifty-four cases with the reference clips, all identical as of this commit:
 
 * `queue`, `mem`, `bits-*` (7) — `libvcodec_utility.so`: a full register program
   through `eHalCmdProc` with every command type, the address translation, the
@@ -142,17 +142,21 @@ Thirty cases, all identical as of this commit:
   the others compare stdout only, because the stock library keeps its context in
   an ION buffer and does cache maintenance through M4U, which the replacement
   does not do (`SPEC.md` 6.3, `AUDIT.md` section 4).
-* `drv-*` (11) — `libvcodecdrv.so` on eleven generated streams (CAVLC I/P, QPs
+* `drv-*` (12) — `libvcodecdrv.so` on twelve generated streams (CAVLC I/P, QPs
   18-36, 64x64 to 640x480, 2- and 3-slice pictures, picture order 0/2/4/6, a
   deblocking PPS).  Each case runs `tests/drv_t.c` once against the stock library
   and once against the open one and compares stdout, the ioctl log, **every
   register window at the hardware lock, at every `WAIT_ISR` and at the unlock**,
   and **a hash of every ION buffer the hardware would have read**.
-* `core-*` (11) — the component's own decode engine (`MtkossAvcCore`) over the
-  same eleven streams, once on the stock driver and once on the open one.  It
-  compares the driver conversation (call sequence, sequence info, output pictures
-  with their physical addresses and timestamps) and checks that the open driver
-  programmed the slice.  The engine allocates its pictures through the
+* `order-*` (15) — `drv_t --order` on the same streams plus the three `ref-*`
+  clips: the stream ends with the NULL ring buffer and the display order and
+  buffer returns of `GetParam` are printed and compared, with the hardware
+  program (`SPEC.md` 7.10).
+* `core-*` (12) — the component's own decode engine (`MtkossAvcCore`) over the
+  same twelve streams, once on the stock driver and once on the open one.  It
+  compares the driver conversation (call sequence, sequence info, the pictures
+  in the order they came out, with their tags and sizes) and checks that the
+  open driver programmed the slice.  The engine allocates its pictures through the
   component's own pool (`MtkossIonPool`), so these cases also run the picture
   allocator on every stream.
 * `pool` (1) — `tests/pool_t.cpp` allocates a 1920x1088 and a 640x480 picture
@@ -160,6 +164,13 @@ Thirty cases, all identical as of this commit:
   compares stdout and the whole emulated ION conversation.  It ties the
   component's picture memory to the entry point the stock component uses, which
   `mem` has already compared with the stock library.
+
+* `detile` (1) — `tests/detile_t.c`: the MM21 conversion against a per-sample
+  model.
+* `drv-ref-*`, `pic-*` (3 + 3) — three clips encoded with libx264 at test time
+  (`tests/make_ref.py`; skipped without ffmpeg unless `VCODEC_REF_DIR` names
+  pregenerated ones): the driver cases, and the engine's pictures against
+  ffmpeg's decode in display order, all three planes, over both drivers.
 
 `VCODEC_REAL_STREAMS=<colon-separated MP4/Annex B files>` adds the driver cases
 for real streams; `tests/mp4_to_annexb.py` demuxes the MP4s, so no stock artifact
@@ -175,6 +186,16 @@ Proven by comparing with the stock libraries on this machine:
   reference tables, the sequence/slice words, the output addressing and the two
   start writes.  This is not a register-*count* comparison: the dumps contain
   every non-zero word of every mapped window.
+* **The hardware program, access by access.**  Since the first phone run
+  (no interrupt after the first lock, `VCODEC_WAITISR` -2) both drivers'
+  register accesses are traced in program order (`EMU_TRACE`): every write,
+  every read and poll, every ioctl, the ION cache flush and the M4U port
+  setting.  `tests/trace_cmp.py` compares them for every picture of every
+  `drv-*` stream, buffer addresses normalised and read values ignored
+  (`SPEC.md` 7.7.1 lists what was missing before and what is skipped).  The
+  register dumps below could not see these differences: a dump shows the final
+  value of a word, not that the stock driver read the slice header through the
+  hardware, waited on a status bit or configured M4U.
 * **What the hardware would read.**  The hash of every ION buffer at every
   picture is identical, so the work buffer holds the same VCL bytes plus the
   access unit delimiter, and the reference-buffer tables hold the same MVAs.
@@ -189,7 +210,23 @@ Proven by comparing with the stock libraries on this machine:
   `VDEC_MISC+0x104` idle-status word, an artefact of this harness's emulator,
   which no driver writes.
 * **The engine.**  `MtkossAvcCore` drives the stock driver and the open one to
-  the same result on all eleven streams.
+  the same calls, results and pictures in the same order on every stream.
+* **Display order and buffer return** (`order-*`, `SPEC.md` 7.10).  Every stream
+  is also run to its end the way a player ends it, with the NULL ring buffer,
+  reading `GetParam(DISP_FRAME_BUFFER)` and `GetParam(FREE_FRAME_BUFFER)` after
+  every call: the stock and open drivers show the same pictures in the same
+  order, return every buffer exactly once and none early, and their hardware
+  programs, including the last picture's started by the flush, are identical.
+  The `ref-*` streams cover main profile with CABAC, B pictures with and
+  without B references, an IDR in the middle, a 320x240 picture (256 rows of
+  tiles) and a 200x120 picture cropped from 208x128.
+* **The pictures the engine hands out** (`pic-*`).  The emulator writes ffmpeg's
+  decode of each `ref-*` stream into the output buffers in the MM21 layout, one
+  picture per decoder interrupt in decode order; the engine's output, converted
+  by `mtkoss_mm21_to_planar`, equals ffmpeg's display-order output in all three
+  planes for 40, 24 and 20 pictures, over the open driver and over the stock
+  driver alike.  `detile` checks the conversion itself against a per-sample model
+  for ten sizes and the planar, NV12 and NV21 destinations.
 * **The utility replacement**, as in round 1: the command engine, the ioctls and
   their argument bytes, the window mapping and the bit reader.
 * **The picture memory.**  `pool` compares the component's allocator with
@@ -222,6 +259,10 @@ The comparison is not vacuous.  Moving the slice-type field of the
 `drv-ip320x240` fail at the first picture — `0x0000e000` becomes `0x00007000` in
 the dump — while stdout stays byte-identical, which is also why the driver cases
 compare the registers and the buffers and not just the returned values.
+Likewise, dropping the VLD idle check before the bit reader start
+(`vld_wait_idle` in `write_barrel_shifter`, a read only) leaves stdout, the log,
+the register dumps and the buffer hashes of `drv-ip240x320` identical; only
+`tests/trace_cmp.py` fails, at the first picture's 33rd access.
 
 Only read in the disassembly or the kernel, not compared:
 
@@ -229,8 +270,10 @@ Only read in the disassembly or the kernel, not compared:
 * the property `mtk.vdec.regdump` (a debug dump, not implemented);
 * `eBufInitBS` and the bypass read mode of the bit reader (not reached by H.264);
 * the other codecs' use of `libvcodec_utility.so` (out of scope, §1);
-* `eVDecDrvQueryCapability`/`GetParam`/`SetParam`, which the component does not
-  call and the open driver refuses.
+* `eVDecDrvQueryCapability`/`SetParam` and the `GetParam` types other than 2,
+  3, 15 and 22, which the component does not call and the open driver refuses;
+* the stock driver's rule for *when* a picture is shown (`SPEC.md` 7.10): only
+  its results were probed, and the open driver uses the standard's rule.
 
 ## 5. What the closed driver does only under the emulator
 
@@ -245,22 +288,39 @@ comparisons are what they are:
   The three internal functions it calls into are reached at fixed offsets that
   belong to this firmware's `libvcodecdrv.so`; a different library makes the
   stock run crash instead of silently passing.
-* **It does not program the decoder when it is driven one access unit at a
-  time.**  In the `core-*` cases the closed driver returns pictures without ever
-  calling its slice-header parser, so there is no stock register program to
-  compare; those cases compare the driver conversation and check that the open
-  driver did program the slice.  Driven one VCL NAL per call (`drv-*`), it does
-  program, and that is where the register programs are compared.
+* **It decodes nothing until it has had the parameter sets through `Decode`.**
+  The `core-*` cases used to show the closed driver returning pictures without
+  ever calling its slice-header parser; the difference from `drv_t` was the
+  extra `Decode` of the SPS/PPS that `drv_t` makes after `Init`.  The engine now
+  makes it too, and the closed driver programs the decoder in the engine's runs
+  (the `pic-*` cases over the stock driver depend on it).  The register programs
+  are still compared in the `drv-*` and `order-*` cases: in the engine's runs
+  the two drivers return buffers at different calls, so the same picture lands
+  in a different buffer (up to that point the traces are identical).
 * **It is not deterministic.**  Roughly one run in three it aborts inside
   `libvcodecdrv.so` (`std::bad_alloc` on a garbage allocation size, or a
-  `SIGSEGV` in its parser on some streams), and its first call — the
+  `SIGSEGV` in its parser on some streams; `core_t` once printed a blanked
+  line it had built before the stock teardown, so it lists its results before
+  releasing the driver), and its first call — the
   configuration-data decode — reports failure in some runs.  `run.sh` retries
   the stock run, compares the first complete one, and skips a case it cannot get
   a complete stock run for, with that reason.
-* **It asks ION for one handle the emulator never allocated**, right before it
-  starts a picture (handle 1812 in one run).  The emulator answers like ION
-  would for an unknown handle, an error the driver ignores, and the line is
-  marked `model:` so that it is not compared: our driver never makes that call.
+* **The ION call right before a picture is a cache flush, not a lookup.**  It
+  was described here as "one handle the emulator never allocated" and excluded
+  from the comparison; it is `ION_SYS_CACHE_SYNC` with `ION_CACHE_FLUSH_ALL`
+  (`SPEC.md` 6.3), whose payload has no handle at the place GET_PHYS keeps
+  one.  The emulator now decodes it, both drivers make it, and it is compared.
+* **Its M4U port configuration was hidden.**  The libm4u shims log `model:`
+  lines, so the port setting the stock driver makes after every lock was never
+  compared, and the open driver did not make it.  Both are now logged as an
+  ordinary line and compared (`SPEC.md` 6.4).
+* **The register model answers both drivers.**  The open driver's accessors go
+  through the emulator when built with `MTKOSS_VDEC_EMU` (the tests only), so
+  the status words it polls and the bit reader it reads the slice header
+  through come from the same model as the stock driver's
+  (`AUDIT.md` section 5).  The start-code search (AVCVLD+0x2d8) is modelled as
+  finished; before that the stock driver spun 2^20 reads on it per picture and
+  went on as if the search had timed out.
 * **The `u4TimeoutMs` the composition of the lock request carries** (1000 ms) and
   the uninitialised `eDriverType` in its power-down request are copied or
   tolerated as observed; the kernel only uses them for the encoder types
@@ -268,29 +328,42 @@ comparisons are what they are:
 
 ## 6. Unknowns
 
-* **The picture layout the hardware writes.**  The driver interface says where
-  the picture buffer is, not how the pixels are arranged.  The component copies
-  a planar luma plane at the driver's pitch and de-interleaves the chroma as
-  CbCr into YV12.  If pictures come out with wrong or swapped colour,
-  `fillOutput()` in `src/c2/C2MtkossAvcDec.cpp` is the only place to change.
-  What would settle it: decode a known frame on the phone and compare with the
-  software decoder's output.  **No pixels are compared by any test here.**
-* **M4U and cache.**  The open driver does no `libm4u` port configuration and no
-  cache maintenance; it relies on what the stock utility and `libm4u` do around
-  it.  On the phone the decoder reads the work buffer through M4U, so a wrong
-  port or a stale cache would show up as corrupted input or a bus fault.  What
-  would settle it: a run with the cache operations restored, or a decode of a
-  large stream on the phone with `dmesg` watched for M4U faults.
-* **The pictures are cached memory without a sync.**  ION is asked for
-  `ION_FLAG_CACHED | ION_FLAG_CACHED_NEEDS_SYNC` (section 4), which means the
-  CPU side of the buffer is the caller's responsibility.  The stock component
-  syncs through M4U or `libion_mtk`; this component neither syncs nor invalidates
-  before it copies a picture out, because nothing here can tell whether the
-  mapping needs it on this SoC.  Symptom if it does: smeared or stale frames in
-  `fillOutput()`, not a crash.  What would settle it: an `ION_SYS_CACHE_SYNC`
-  (`ION_CMD_SYSTEM`, `ION_CACHE_INVALID_BY_RANGE`, `drivers/staging/android/ion/
-  mtk/ion_drv.h:31-47`) after the hardware finishes a picture, added when a phone
-  run shows it is needed.
+* **The chroma layout.**  The luma of the first phone run, converted from 16x32
+  tiles, is bit-exact with `c2.android.avc.decoder` for 240x320 and 640x480
+  baseline streams.  The chroma follows the documented MM21 layout (16x16 tiles
+  of CbCr, `SPEC.md` 8.4) at the base the program gives it, but no phone run has
+  compared it yet.  Symptom if it is wrong: right shapes, wrong or striped
+  colour.  What would settle it: per-frame Cb and Cr dumps against the software
+  decoder.
+* **The first phone run: no interrupt.**  The open driver now does what the
+  stock driver does around the program (`SPEC.md` 7.7.1): M4U ports 7..13
+  virtual after each lock, an ION FLUSH_ALL, the idle and fetch-ok waits with
+  five retries, the start-code search and the slice header read through the
+  hardware reader, the sub-parser polls, and the post-interrupt and unlock
+  handshakes, also on a timeout.  Which of these the hardware needed is not
+  known: the M4U ports and the reader position are the likeliest, since
+  without the first the decoder fetches MVAs as physical addresses and without
+  the second it starts decoding at the start code.  Proven here: the open and
+  stock programs are identical under the emulator.  Not proven: anything about
+  real silicon.  What would settle it, on the phone: the decode itself; if it
+  still times out, `dmesg` for "DEC ISR, VDEC active" or "Decode done status is
+  not 0x1" (`videocodec_kernel_driver_D1.c:528-570`) and for M4U translation
+  faults, logcat for `mtkoss-vdec` (the hardware reader disagreeing with our
+  parse), and `avc` denials for `/proc/m4u` in the service's domain (the stock
+  `mediacodec` process opens the same node through libm4u).
+* **`/proc/m4u` access.**  If the service's domain may not open it, the port
+  configuration is silently skipped (the stock driver also only logs that) and
+  the decode behaves as before this change.
+* **The cache invalidate before the copy.**  The pictures are cached ION memory
+  (`ION_FLAG_CACHED | ION_FLAG_CACHED_NEEDS_SYNC`, section 4).  The engine now
+  invalidates each picture by handle (`ION_CACHE_INVALID_BY_RANGE`) before the
+  copy (`SPEC.md` 8.4); the user-address variant crashed the phone kernel; the first phone run showed exact luma without it, so it
+  guards against stale lines rather than fixing a seen fault.  If the kernel
+  refuses it, logcat shows "cache invalidate failed" and the copy goes on.
+* **Display timing.**  The open driver shows a picture as soon as the stream's
+  reorder bound allows, earlier than the stock driver (`SPEC.md` 7.10); the
+  order is the same.  A stream whose VUI understates its reordering would come
+  out with pictures out of order where the stock driver might not.
 * **The picture-slot allocator** is an empirical model of the stock driver's
   `AllocateFBuf` (lowest free slot, else the oldest non-reference picture).  It
   reproduces the stock choice on every stream tested; a different reordering or

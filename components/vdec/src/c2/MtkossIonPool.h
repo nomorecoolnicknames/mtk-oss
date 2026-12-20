@@ -26,6 +26,7 @@ class MtkossIonPool : public MtkossFramePool {
 
     bool alloc(size_t size, MtkossBuffer *out) override;
     void free(const MtkossBuffer &buf) override;
+    void invalidate(const MtkossBuffer &buf, size_t len) override;
 
   private:
     /* The buffer the caller holds is only a view of it (MtkossBuffer carries

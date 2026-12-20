@@ -7,19 +7,28 @@
  * driver component.  Everything the engine sees is printed - driver return
  * codes, the physical address of every picture buffer and the order in which
  * pictures come back - and tests/run.sh compares the two runs together with
- * the emulated register windows and ioctl log.
+ * the emulated register windows and ioctl log.  The pictures are listed in the
+ * order they came out, after the last call, so drivers that hold pictures for
+ * a different number of calls still compare.
  *
- *   core_t <stream.h264>
+ *   core_t <stream.h264> [out.yuv]
+ *
+ * With out.yuv every picture is converted from the hardware's block layout
+ * and appended as planar 4:2:0 (I420) at its display size; tests/run.sh fills
+ * the pictures through the emulator (EMU_PIXELS) and checks the file against
+ * a reference decoder.
  */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <string>
 #include <vector>
 
 #include "MtkossAvcCore.h"
 #include "MtkossIonPool.h"
+#include "mtkoss_detile.h"
 #include "vcodec_abi.h"
 
 /* The engine's picture memory is the component's own pool
@@ -151,12 +160,38 @@ int main(int argc, char **argv)
         }
     }
 
-    core.on_call = [](const char *call, int result, uint32_t pa) {
-        printf("call %s ret=%d pa=%08x\n", call, result, pa);
+    std::vector<std::string> shown;
+    FILE *yuv = argc > 2 ? fopen(argv[2], "wb") : nullptr;
+    std::vector<uint8_t> planar;
+    int bad_pictures = 0;
+
+    if (argc > 2 && !yuv) {
+        perror(argv[2]);
+        return 2;
+    }
+    core.on_call = [](const char *call, int result) {
+        printf("call %s ret=%d\n", call, result);
     };
-    core.on_output = [](const MtkossOutput &out) {
-        printf("out id=%d pa=%08x ts=%u %ux%u\n", out.buffer_id, out.pa, out.timestamp,
-               out.width, out.height);
+    core.on_output = [&](const MtkossOutput &out) {
+        char line[96];
+        snprintf(line, sizeof(line), "out tag=%llu %ux%u in %ux%u",
+                 (unsigned long long)out.tag, out.width, out.height, out.pitch, out.rows);
+        shown.push_back(line);
+        if (!yuv)
+            return;
+        size_t cw = (out.width + 1) / 2, ch = (out.height + 1) / 2;
+        size_t ysize = (size_t)out.width * out.height;
+        planar.assign(ysize + 2 * cw * ch, 0);
+        if (mtkoss_mm21_to_planar((const uint8_t *)out.va, out.pitch, out.rows, out.width,
+                                  out.height, planar.data(), out.width, planar.data() + ysize,
+                                  planar.data() + ysize + cw * ch, cw, 1) != 0)
+            bad_pictures++;
+        fwrite(planar.data(), 1, planar.size(), yuv);
+    };
+    core.on_drop = [&](uint64_t tag) {
+        char line[64];
+        snprintf(line, sizeof(line), "drop tag=%llu", (unsigned long long)tag);
+        shown.push_back(line);
     };
 
     if (csd.empty() || aus.empty()) {
@@ -177,6 +212,14 @@ int main(int argc, char **argv)
     }
     core.flush();
     printf("pictures=%d\n", pictures);
+    /* Listed before release: in this harness the stock driver sometimes
+     * scribbles on the heap (NOTES.md section 5), seen here as a blanked line. */
+    for (size_t i = 0; i < shown.size(); i++)
+        printf("%s\n", shown[i].c_str());
+    printf("events=%zu bad=%d\n", shown.size(), bad_pictures);
+    fflush(stdout);
+    if (yuv)
+        fclose(yuv);
     core.release();
     return 0;
 }

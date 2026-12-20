@@ -49,3 +49,15 @@ void MtkossIonPool::free(const MtkossBuffer &buf) {
         return;
     }
 }
+
+/* The pictures are cached ION memory the hardware wrote behind the CPU's back:
+ * drop any line the CPU holds before the copy reads it. */
+void MtkossIonPool::invalidate(const MtkossBuffer &buf, size_t len) {
+    for (size_t i = 0; i < m_entries.size(); i++) {
+        if (m_entries[i].va != buf.va)
+            continue;
+        if (vdec_ion_invalidate(m_fd, &m_entries[i].ion, len) != 0)
+            ALOGW("cache invalidate failed for %zu bytes", len);
+        return;
+    }
+}

@@ -67,12 +67,29 @@ typedef struct {
     h264_slice_t sl;
 } h264_pending_t;
 
+/* A decoded picture whose frame buffer the driver still holds: until it has
+ * been handed out for display and is neither a reference nor the previous
+ * picture, which the next one reads (SPEC.md 7.10). */
+typedef struct {
+    VDEC_DRV_FRAMEBUF_T *fb;
+    uint32_t pa;
+    int poc;
+    uint32_t seq;
+    int waiting; /* not yet handed out by GetParam(DISP_FRAME_BUFFER) */
+} h264_out_t;
+#define H264_OUT_MAX 20
+#define H264_FBQ_LEN 64
+typedef struct {
+    VDEC_DRV_FRAMEBUF_T *q[H264_FBQ_LEN];
+    unsigned r, w;
+} h264_fbq_t;
 typedef struct h264_ctx {
     int ion_fd;
     ion_buf_t dummy840;
     ion_buf_t dummy200;
     int vfd_val;
     int vfd_hal;
+    int m4u_fd; /* /proc/m4u, for the decoder's port configuration (SPEC.md 7.7.1) */
     void *maps[13];
     size_t maplens[13];
     volatile uint32_t *sys;
@@ -114,6 +131,12 @@ typedef struct h264_ctx {
     int initialized;
     h264_pending_t pending;
     int has_pending;
+    VDEC_DRV_FRAMEBUF_T *pending_fb; /* the caller's buffer of `pending` */
+    h264_out_t outs[H264_OUT_MAX];
+    int nouts;
+    uint32_t out_seq;
+    h264_fbq_t disp_q; /* display order, for GetParam(DISP_FRAME_BUFFER) */
+    h264_fbq_t free_q; /* for GetParam(FREE_FRAME_BUFFER) */
 } h264_ctx_t;
 
 /* h264_pic.c: the sequence geometry the caller needs for SEQINFO and the

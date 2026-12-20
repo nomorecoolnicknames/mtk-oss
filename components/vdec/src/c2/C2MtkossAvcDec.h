@@ -15,6 +15,7 @@
 #ifndef MTKOSS_C2_AVC_DEC_H
 #define MTKOSS_C2_AVC_DEC_H
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <utility>
@@ -59,9 +60,13 @@ class C2MtkossAvcDec : public SimpleC2Component {
 
     C2MtkossAvcDec(const char *name, c2_node_id_t id, const std::shared_ptr<IntfImpl> &intfImpl);
 
-    bool configure(const std::shared_ptr<C2BlockPool> &pool);
-    void feed(const uint8_t *data, size_t size, uint32_t timestamp, uint64_t frameIndex);
+    bool configure(const std::unique_ptr<C2Work> &work, const std::shared_ptr<C2BlockPool> &pool);
+    void feed(const uint8_t *data, size_t size, uint64_t frameIndex);
+    void finishFrame(uint64_t frameIndex,
+                     std::function<void(const std::unique_ptr<C2Work> &)> fill);
     void onPicture(const MtkossOutput &picture);
+    void onDrop(uint64_t frameIndex);
+    void drainInternal();
     void fillOutput(
             const std::unique_ptr<C2Work> &work, const MtkossOutput &picture,
             const std::shared_ptr<C2BlockPool> &pool);
@@ -77,9 +82,12 @@ class C2MtkossAvcDec : public SimpleC2Component {
     uint32_t mWidth;
     uint32_t mHeight;
     std::vector<uint8_t> mCsd;
-    /* Work handed in and not finished yet: frame index and timestamp, in the
-     * order the driver will finish them (it does not reorder, NOTES.md). */
-    std::list<std::pair<uint64_t, uint32_t> > mPending;
+    /* Frame indices of the work fed to the driver and not finished yet; the
+     * driver returns pictures in display order, so any of them may be next. */
+    std::list<uint64_t> mPending;
+    /* The work process() is handling, filled in place when its own picture
+     * or its end of stream comes out during the call. */
+    const std::unique_ptr<C2Work> *mCurrentWork;
 };
 
 }  // namespace android

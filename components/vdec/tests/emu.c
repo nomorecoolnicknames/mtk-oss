@@ -32,6 +32,8 @@
  *              the hardware lock, at every WAIT_ISR and at the unlock.
  *   EMU_BUF    a hash of every ION buffer mapped by the process, at every
  *              WAIT_ISR: what the hardware would have read and written.
+ *   EMU_TRACE  every register write and read in program order, with the
+ *              ioctls and cache operations between them (tests/trace_cmp.py).
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -83,6 +85,7 @@ static int (*real_ioctl)(int, int, ...);
 static FILE *g_log;
 static FILE *g_reg;
 static FILE *g_buf;
+static FILE *g_trace;
 
 static int g_vfd[MAX_VFD];
 static int g_nvfd;
@@ -128,6 +131,49 @@ static void logf_(const char *fmt, ...)
     fflush(g_log);
 }
 
+static void tracef(const char *fmt, ...)
+{
+    va_list ap;
+    if (!g_trace)
+        return;
+    va_start(ap, fmt);
+    vfprintf(g_trace, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_trace);
+}
+
+/* The register address a pointer into a mapped window stands for. */
+static unsigned long win_pa(const volatile void *p)
+{
+    int i;
+    for (i = 0; i < g_nwin; i++) {
+        const char *b = g_win[i].va;
+        if ((const char *)p >= b && (const char *)p < b + g_win[i].len)
+            return g_win[i].pa + (unsigned long)((const char *)p - b);
+    }
+    return 0;
+}
+
+static void trace_reg(int rd, const volatile void *p, uint32_t v)
+{
+    tracef("%c 0x%08lx 0x%08x", rd ? 'R' : 'W', win_pa(p), v);
+}
+
+static volatile uint32_t *win_va(unsigned long pa)
+{
+    int i;
+    for (i = 0; i < g_nwin; i++)
+        if (pa >= g_win[i].pa && pa < g_win[i].pa + g_win[i].len)
+            return (volatile uint32_t *)((char *)g_win[i].va + (pa - g_win[i].pa));
+    return NULL;
+}
+
+static void paint_picture(void);
+
+/* Set by WAITISR, cleared by LOCKHW: a decoder that has interrupted is no
+ * longer active, so VDEC_SYS stops reading as the busy 0x111 (bit 4). */
+static int g_dec_idle;
+
 static void init_real(void)
 {
     if (real_mmap)
@@ -139,6 +185,37 @@ static void init_real(void)
     real_open64 = dlsym(RTLD_NEXT, "open64");
     real_close = dlsym(RTLD_NEXT, "close");
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
+}
+
+/* The open driver configures the decoder's M4U ports through /proc/m4u itself;
+ * the stock one through libm4u, modelled below.  Both end in m4u_log_ports. */
+#define M4U_FD 300
+#define M4U_T_CONFIG_PORT_ARRAY 0x4004671aUL /* _IOW('g', 26, int) */
+#define M4U_PORT_ARRAY_LEN 51
+
+static void m4u_log_ports(const unsigned char *a)
+{
+    char buf[256];
+    size_t n = 0;
+    int i;
+
+    buf[0] = 0;
+    for (i = 0; i < M4U_PORT_ARRAY_LEN && n + 16 < sizeof(buf); i++)
+        if (a[i])
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, " %d=%d", i, a[i]);
+    logf_("m4u config_port_array%s", buf);
+    tracef("M4U config_port_array%s", buf);
+}
+
+static int m4u_ioctl(unsigned long req, unsigned long arg)
+{
+    if (req == M4U_T_CONFIG_PORT_ARRAY && arg) {
+        m4u_log_ports((const unsigned char *)arg);
+        return 0;
+    }
+    logf_("m4u ioctl 0x%08lx UNKNOWN", req);
+    errno = ENOTTY;
+    return -1;
 }
 
 static int is_vfd(int fd)
@@ -171,6 +248,10 @@ int open(const char *path, int flags, ...)
         g_vfd[g_nvfd++] = fd;
         logf_("open /dev/Vcodec fd=%d flags=%d", fd, flags);
         return fd;
+    }
+    if (path && !strcmp(path, "/proc/m4u")) {
+        logf_("model: open /proc/m4u fd=%d", M4U_FD);
+        return M4U_FD;
     }
     if (path && !strcmp(path, "/dev/ion")) {
         logf_("open /dev/ion");
@@ -206,6 +287,8 @@ int close(int fd)
 {
     int i;
     init_real();
+    if (fd == M4U_FD)
+        return 0;
     for (i = 0; i < g_nvfd; i++) {
         if (g_vfd[i] == fd) {
             logf_("close /dev/Vcodec fd=%d", fd);
@@ -375,6 +458,7 @@ static uint32_t owner_of(const void *handle)
 static void log_ioc(unsigned long cmd, const char *name, const char *arg)
 {
     logf_("ioctl 0x%08lx %s%s", cmd, name, arg);
+    tracef("IOCTL %s%s", name, arg);
 }
 
 static long handle_vioctl(unsigned long cmd, unsigned long arg)
@@ -404,6 +488,7 @@ static long handle_vioctl(unsigned long cmd, unsigned long arg)
          */
         if (is_dec_type(type) || is_enc_type(type)) {
             if (cmd == VCODEC_LOCKHW) {
+                g_dec_idle = 0;
                 if (g_lock_owner && g_lock_owner != owner)
                     logf_("model: hw lock contention, granted");
                 g_lock_owner = owner;
@@ -442,6 +527,9 @@ static long handle_vioctl(unsigned long cmd, unsigned long arg)
             return -1;
         }
         snprintf(buf, sizeof(buf), " type=%d timeout=%u", (int)p[2], p[6]);
+        g_dec_idle = 1;
+        if (is_dec_type((int)p[2]))
+            paint_picture();
         log_ioc(cmd, "WAITISR", buf);
         dump_windows("WAITISR");
         dump_buffers();
@@ -505,6 +593,8 @@ int ioctl(int fd, int req, ...)
     va_end(ap);
     if (is_vfd(fd))
         return (int)handle_vioctl((unsigned long)(uint32_t)req, arg);
+    if (fd == M4U_FD)
+        return m4u_ioctl((unsigned long)(uint32_t)req, arg);
     return real_ioctl(fd, req, arg);
 }
 
@@ -593,12 +683,28 @@ int ion_custom_ioctl(int fd, unsigned int cmd, void *arg)
 {
     int *a = arg;
     (void)fd;
+    if (cmd == 1 && a[0] != 0) {
+        logf_("ion mm cmd=%d unknown", a[0]);
+        return -1;
+    }
     if (cmd == 1) { /* ION_CMD_MULTIMEDIA, ION_MM_CONFIG_BUFFER */
         logf_("ion mm_config handle=%d module=%d security=%u coherent=%u", a[1], a[2],
               (unsigned)a[3], (unsigned)a[4]);
         return 0;
     }
-    if (cmd == 0) { /* ION_CMD_SYSTEM, ION_SYS_GET_PHYS */
+    if (cmd == 0 && a[0] == 0) {
+        /* ION_CMD_SYSTEM, ION_SYS_CACHE_SYNC (ion_drv.h:25-43); the *_ALL types
+         * (6..8) take no handle and flush the whole data cache (ion_drv.c:255-272). */
+        if (a[4] >= 6) {
+            logf_("ion cache_sync type=%d", a[4]);
+            tracef("ION cache_sync type=%d", a[4]);
+        } else {
+            logf_("ion cache_sync type=%d handle=%d size=%u", a[4], a[1], (unsigned)a[3]);
+            tracef("ION cache_sync type=%d size=%u", a[4], (unsigned)a[3]);
+        }
+        return 0;
+    }
+    if (cmd == 0 && a[0] == 1) { /* ION_CMD_SYSTEM, ION_SYS_GET_PHYS */
         int i;
         for (i = 0; i < g_nion; i++) {
             if (g_ion[i].handle == a[1]) {
@@ -608,13 +714,10 @@ int ion_custom_ioctl(int fd, unsigned int cmd, void *arg)
                 return 0;
             }
         }
-        /* Which handles exist is the model's own bookkeeping: the stock
-         * driver asks for one handle this allocator never handed out
-         * (AUDIT.md section 3). */
-        logf_("model: ion get_phys handle=%d unknown", a[1]);
+        logf_("ion get_phys handle=%d unknown", a[1]);
         return -1;
     }
-    logf_("ion custom cmd=%u unknown", cmd);
+    logf_("ion custom cmd=%u sub=%d unknown", cmd, a[0]);
     return -1;
 }
 
@@ -673,7 +776,8 @@ int m4u_port_array_init(void *self, void *a) __asm__("_ZN9MTKM4UDrv19m4u_port_ar
 int m4u_port_array_init(void *self, void *a)
 {
     (void)self;
-    (void)a;
+    if (a)
+        memset(a, 0, M4U_PORT_ARRAY_LEN);
     logf_("model: m4u port_array_init");
     return 0;
 }
@@ -683,9 +787,9 @@ int m4u_port_array_add(void *self, void *a, int port, int value, int secure)
 int m4u_port_array_add(void *self, void *a, int port, int value, int secure)
 {
     (void)self;
-    (void)a;
-    (void)value;
-    (void)secure;
+    /* libm4u: EN | (VIRTUAL if value) | (SEC if secure), m4u_v2.h:42-46 */
+    if (a && port >= 0 && port < M4U_PORT_ARRAY_LEN)
+        ((unsigned char *)a)[port] = (unsigned char)(1 | (value ? 2 : 0) | (secure ? 4 : 0));
     logf_("model: m4u port_array_add port=%d", port);
     return 0;
 }
@@ -695,8 +799,8 @@ int m4u_config_port_array(void *self, void *a)
 int m4u_config_port_array(void *self, void *a)
 {
     (void)self;
-    (void)a;
-    logf_("model: m4u config_port_array");
+    if (a)
+        m4u_log_ports((const unsigned char *)a);
     return 0;
 }
 
@@ -737,6 +841,18 @@ int bwc_profile_change(int p, char on)
  * in the same emulated windows and appear in the same dump, and lets the model
  * answer the two status reads described in AUDIT.md section 5.
  */
+/* Status reads both drivers wait on (AUDIT.md section 5), keyed by address. */
+static uint32_t model_read(unsigned long pa, uint32_t v)
+{
+    if (pa == WIN_SYS && v == 1 && !g_dec_idle)
+        return 0x111; /* fetch ok; bit 4 = decoder active until its interrupt */
+    if (pa == WIN_AVCVLD + 0x228)
+        return 0; /* the slice start bit clears itself */
+    if (pa == WIN_AVCVLD + 0x2d8)
+        return 0; /* the start code search finished */
+    return v;
+}
+
 static int reg_access(void *h, const char *name, int field, unsigned off, uint32_t val, int rw)
 {
     uint32_t base = *(uint32_t *)((char *)h + field);
@@ -744,14 +860,13 @@ static int reg_access(void *h, const char *name, int field, unsigned off, uint32
 
     if (!rw) {
         *p = val;
+        trace_reg(0, p, val);
         return 0;
     }
     {
-        uint32_t v = *p;
-        if (!strcmp(name, "SYS") && off == 0 && v == 1)
-            v = 0x111; /* the fetch-ok pattern H264_HAL_ResetHW waits for */
-        if (!strcmp(name, "AVCVLD") && off == 0x228)
-            v = 0; /* the slice start bit clears itself */
+        uint32_t v = model_read(win_pa(p), *p);
+        (void)name;
+        trace_reg(1, p, v);
         return (int)v;
     }
 }
@@ -802,6 +917,70 @@ static void *mva_to_va(uint32_t mva)
             return (char *)g_ion[i].va + (mva - g_ion[i].mva);
     }
     return NULL;
+}
+
+/*
+ * EMU_PIXELS=<file>:<width>:<height> names I420 pictures in decode order.  At
+ * each decoder interrupt the next one is written where the program pointed the
+ * hardware, in the MM21 block layout (src/c2/mtkoss_detile.h): luma at
+ * MC 0x224 << 9 in 16x32 tiles, CbCr at MC 0x228 << 8 in 16x16 tiles, pitch
+ * MC 0x22c macroblocks.  Padding is left as it was.
+ */
+static void paint_picture(void)
+{
+    static FILE *f;
+    static unsigned w, h, n;
+    const char *env = getenv("EMU_PIXELS");
+    volatile uint32_t *r224 = win_va(WIN_MC + 0x224), *r228 = win_va(WIN_MC + 0x228);
+    volatile uint32_t *r22c = win_va(WIN_MC + 0x22c);
+    uint8_t *luma, *chroma, *pic;
+    uint32_t pitch, rows;
+    size_t cw, ch, x, y;
+
+    if (!env || !r224 || !r228 || !r22c)
+        return;
+    if (!f) {
+        char path[512];
+        const char *c1 = strchr(env, ':');
+        if (!c1 || (size_t)(c1 - env) >= sizeof(path) || sscanf(c1 + 1, "%u:%u", &w, &h) != 2)
+            return;
+        memcpy(path, env, (size_t)(c1 - env));
+        path[c1 - env] = 0;
+        f = fopen(path, "rb");
+        if (!f)
+            return;
+    }
+    pitch = *r22c * 16;
+    luma = mva_to_va(*r224 << 9);
+    chroma = mva_to_va(*r228 << 8);
+    if (!luma || !chroma || chroma <= luma || !pitch || w > pitch)
+        return;
+    rows = (uint32_t)(chroma - luma) / pitch;
+    if (h > rows)
+        return;
+    cw = (w + 1) / 2;
+    ch = (h + 1) / 2;
+    pic = malloc((size_t)w * h + 2 * cw * ch);
+    if (!pic)
+        return;
+    if (fseek(f, (long)(n * ((size_t)w * h + 2 * cw * ch)), SEEK_SET) == 0 &&
+        fread(pic, 1, (size_t)w * h + 2 * cw * ch, f) == (size_t)w * h + 2 * cw * ch) {
+        const uint8_t *cb = pic + (size_t)w * h, *cr = cb + cw * ch;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                luma[(y / 32) * pitch * 32 + (x / 16) * 512 + (y % 32) * 16 + x % 16] =
+                        pic[y * w + x];
+        for (y = 0; y < ch; y++)
+            for (x = 0; x < cw; x++) {
+                size_t o = (y / 16) * pitch * 16 + (2 * x / 16) * 256 + (y % 16) * 16 +
+                           (2 * x) % 16;
+                chroma[o] = cb[y * cw + x];
+                chroma[o + 1] = cr[y * cw + x];
+            }
+        logf_("model: picture %u painted %ux%u pitch=%u rows=%u", n, w, h, pitch, rows);
+    }
+    n++;
+    free(pic);
 }
 
 static const unsigned char *g_rbsp;
@@ -867,32 +1046,157 @@ static int se(void)
     return (u & 1) ? (int)((u + 1) >> 1) : -(int)(u >> 1);
 }
 
+/* The trace records the register reads the replaced accessors make on the
+ * phone: a peek at AVCVLD+0 and a shift by reading AVCVLD+4n (0x1c79e, 0x1c7c2),
+ * Exp-Golomb values at AVCVLD+0x23c and +0x240 (0x1c7d0, 0x1c7ea). */
+#define AVCVLD_PA 0x16023000UL
+
 int H264_HAL_GetRealBitStream(void *h, uint32_t nbits, void *dbg)
 {
+    uint32_t v;
     (void)h;
     (void)dbg;
-    return (int)bits((int)nbits);
+    v = bits((int)nbits);
+    tracef("R 0x%08lx 0x%08x", AVCVLD_PA, 0u);
+    tracef("R 0x%08lx 0x%08x", AVCVLD_PA + 4 * nbits, v);
+    return (int)v;
 }
 
 int H264_HAL_GetBitStreamFlg(void *h, void *dbg)
 {
+    int v;
     (void)h;
     (void)dbg;
-    return bit();
+    v = bit();
+    tracef("R 0x%08lx 0x%08x", AVCVLD_PA, 0u);
+    tracef("R 0x%08lx 0x%08x", AVCVLD_PA + 4, (uint32_t)v);
+    return v;
 }
 
 int H264_HAL_UeCodeNum(void *h, void *dbg)
 {
+    uint32_t v;
     (void)h;
     (void)dbg;
-    return (int)ue();
+    v = ue();
+    tracef("R 0x%08lx 0x%08x", AVCVLD_PA + 0x23c, v);
+    return (int)v;
 }
 
 int H264_HAL_SeCodeNum(void *h, void *dbg)
 {
+    int v;
     (void)h;
     (void)dbg;
-    return se();
+    v = se();
+    tracef("R 0x%08lx 0x%08x", AVCVLD_PA + 0x240, (uint32_t)v);
+    return v;
+}
+
+static void setup_rbsp(uint32_t addr, uint32_t approx_len);
+static void walk_ref_pic_list_mod(uint32_t st);
+static void walk_pred_weight_table(int st, int l0, int l1);
+
+/*
+ * The open driver's register accessors call this when built with
+ * MTKOSS_VDEC_EMU (src/drv/h264_pic.c).  Besides the status words it reads
+ * the slice header through the decoder's bit reader, which this models: the
+ * reader is primed from the bitstream address (VLD+0xb0, end at VLD+0x110)
+ * when the driver steps over the start code (AVCVLD+0x80), then +0 peeks
+ * 32 bits, +4n consumes n, +0x23c / +0x240 decode ue(v) / se(v).
+ */
+static uint32_t g_bs_start, g_bs_end;
+static int g_bs_armed;
+
+static uint32_t peek32(void)
+{
+    int save = g_bitpos;
+    uint32_t v = bits(32);
+    g_bitpos = save;
+    return v;
+}
+
+__attribute__((visibility("default"))) uint32_t mtkoss_vdec_emu_reg(int rd, volatile uint32_t *p,
+                                                                  uint32_t v)
+{
+    unsigned long pa = win_pa(p);
+
+    if (!rd) {
+        if (pa == WIN_VLD + 0xb0)
+            g_bs_start = v;
+        else if (pa == WIN_VLD + 0x110)
+            g_bs_end = v;
+        else if (pa == WIN_VLD + 0x8c && v == 0x100000)
+            g_bs_armed = 0; /* the reader restarts from the buffer */
+        else if (g_bs_armed && (pa == WIN_AVCVLD + 0x22c || pa == WIN_AVCVLD + 0x230) && v == 1) {
+            /* The decoder's own parsers take the slice type and the active
+             * reference counts from AVCVLD+0x98, as programmed just before. */
+            volatile uint32_t *r98 = win_va(WIN_AVCVLD + 0x98);
+            uint32_t c = r98 ? *r98 : 0;
+            if (pa == WIN_AVCVLD + 0x22c)
+                walk_ref_pic_list_mod((c >> 13) & 0xf);
+            else
+                walk_pred_weight_table((int)((c >> 13) & 0xf), (int)((c >> 20) & 31),
+                                       (int)((c >> 25) & 31));
+        }
+        trace_reg(0, p, v);
+        return v;
+    }
+    v = model_read(pa, v);
+    if (pa >= WIN_AVCVLD && pa <= WIN_AVCVLD + 0x80 && !(pa & 3)) {
+        unsigned n = (unsigned)(pa - WIN_AVCVLD) / 4;
+        if (!g_bs_armed && n == 32) {
+            setup_rbsp(g_bs_start, g_bs_end > g_bs_start ? g_bs_end - g_bs_start : 0);
+            g_bs_armed = 1;
+        } else if (g_bs_armed) {
+            v = peek32();
+            if (n)
+                (void)bits((int)n);
+        }
+    } else if (g_bs_armed && pa == WIN_AVCVLD + 0x23c) {
+        v = ue();
+    } else if (g_bs_armed && pa == WIN_AVCVLD + 0x240) {
+        v = (uint32_t)se();
+    }
+    trace_reg(1, p, v);
+    return v;
+}
+
+/*
+ * The stock driver's command lists (eHalCmdProc in libvcodec_utility) write
+ * registers through that library's own mapping, which nothing here sees.  The
+ * lists it builds for the H.264 path are lock, unlock and "wait, then write":
+ * their register records are traced after the list ran, and the utility's
+ * VDEC_SYS activity check (before an unlock, after a wait) as a read.  Record
+ * layout from H264_HAL_WaitISR (0x1f8b6): five words, type first.
+ */
+VAL_RESULT_T eHalCmdProc(VAL_HANDLE_T *h, HAL_CMD_T op, VAL_VOID_T *in, VAL_VOID_T *out)
+{
+    static VAL_RESULT_T (*real)(VAL_HANDLE_T *, HAL_CMD_T, VAL_VOID_T *, VAL_VOID_T *);
+    const VCODEC_DRV_CMD_T *q = op == HAL_CMD_SET_CMD_QUEUE ? in : NULL, *r;
+    VAL_RESULT_T ret;
+    int n;
+
+    if (!real)
+        real = dlsym(RTLD_NEXT, "eHalCmdProc");
+    for (r = q, n = 0; r && n < 200 && r->type != END_CMD; r++, n++)
+        if (r->type == DISABLE_HW_CMD)
+            tracef("R 0x%08lx 0x%08x", WIN_SYS, 0u);
+    ret = real ? real(h, op, in, out) : VAL_RESULT_INVALID_PARAMETER;
+    for (r = q, n = 0; r && n < 200 && r->type != END_CMD; r++, n++) {
+        unsigned long pa = (unsigned long)(r->address + r->offset);
+        volatile uint32_t *va = win_va(pa);
+
+        if (r->type == WAIT_ISR_CMD) {
+            tracef("R 0x%08lx 0x%08x", WIN_SYS, 0u);
+        } else if (r->type == WRITE_REG_CMD) {
+            tracef("W 0x%08lx 0x%08x", pa, (uint32_t)r->value);
+        } else if (r->type == MASTER_WRITE_CMD) {
+            tracef("R 0x%08lx 0x%08x", pa, 0u);
+            tracef("W 0x%08lx 0x%08x", pa, va ? *va : 0u);
+        }
+    }
+    return ret;
 }
 
 int __android_log_print(int prio, const char *tag, const char *fmt, ...)
@@ -979,6 +1283,7 @@ int parseSliceHeaderHW(void *h, void *sl, void *r2, void *r3, void *dbg)
     if (!real)
         real = drv_fn(0x224c0);
     setup_rbsp((uint32_t)(uintptr_t)r2, (uint32_t)(uintptr_t)r3);
+    tracef("# parseSliceHeaderHW");
     return real ? real(h, sl, r2, r3, dbg) : 0;
 }
 
@@ -986,15 +1291,10 @@ int parseSliceHeaderHW(void *h, void *sl, void *r2, void *r3, void *dbg)
  * by the library's own parser; the emulator walks them as well so that its bit
  * position stays in step with the library's.  The context offsets it reads are
  * the closed library's (AUDIT.md section 5), not ours. */
-static void skip_ref_pic_list_mod(void *h)
+static void walk_ref_pic_list_mod(uint32_t st)
 {
-    void *sp = *(void **)((char *)h + 0x60);
-    uint32_t st;
     int is_p, is_b, list;
 
-    if (!sp)
-        return;
-    st = *(uint32_t *)((char *)sp + 8);
     is_p = (st == 0 || st == 3 || st == 5 || st == 8);
     is_b = (st == 1 || st == 6);
     if (!is_p && !is_b)
@@ -1013,17 +1313,20 @@ static void skip_ref_pic_list_mod(void *h)
     }
 }
 
-static void skip_pred_weight_table(void *h)
+static void skip_ref_pic_list_mod(void *h)
 {
     void *sp = *(void **)((char *)h + 0x60);
-    int st, is_b, l0, l1, i, j;
 
-    if (!sp)
-        return;
-    st = *(int *)((char *)sp + 8) % 5;
-    is_b = (st == 1);
-    l0 = *(int *)((char *)sp + 0x3c);
-    l1 = is_b ? *(int *)((char *)sp + 0x40) : 0;
+    if (sp)
+        walk_ref_pic_list_mod(*(uint32_t *)((char *)sp + 8));
+}
+
+static void walk_pred_weight_table(int st, int l0, int l1)
+{
+    int is_b = (st % 5 == 1), i, j;
+
+    if (!is_b)
+        l1 = 0;
     if (l0 < 0 || l0 > 31)
         l0 = 31;
     if (l1 < 0 || l1 > 31)
@@ -1058,12 +1361,22 @@ static void skip_pred_weight_table(void *h)
     }
 }
 
+static void skip_pred_weight_table(void *h)
+{
+    void *sp = *(void **)((char *)h + 0x60);
+
+    if (sp)
+        walk_pred_weight_table(*(int *)((char *)sp + 8), *(int *)((char *)sp + 0x3c),
+                               *(int *)((char *)sp + 0x40));
+}
+
 int H264_HAL_PredWeightTable(void *h, void *dbg)
 {
     static int (*real)(void *, void *);
     if (!real)
         real = drv_fn(0x1cd3c);
     skip_pred_weight_table(h);
+    tracef("# PredWeightTable");
     return real ? real(h, dbg) : 1;
 }
 
@@ -1073,6 +1386,7 @@ int H264_HAL_Reording(void *h, void *dbg)
     if (!real)
         real = drv_fn(0x1e6fc);
     skip_ref_pic_list_mod(h);
+    tracef("# Reording");
     return real ? real(h, dbg) : 1;
 }
 
@@ -1093,4 +1407,7 @@ __attribute__((constructor)) static void emu_init(void)
     p = getenv("EMU_BUF");
     if (p && *p)
         g_buf = fopen(p, "w");
+    p = getenv("EMU_TRACE");
+    if (p && *p)
+        g_trace = fopen(p, "w");
 }

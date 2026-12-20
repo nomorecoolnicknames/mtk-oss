@@ -55,6 +55,7 @@ LOCAL_SRC_FILES := \
     src/drv/h264_parse.c \
     src/drv/vdec_ion.c
 LOCAL_C_INCLUDES := $(VDEC_INCLUDES) $(LOCAL_PATH)/src/drv
+LOCAL_HEADER_LIBRARIES := liblog_headers
 LOCAL_CFLAGS := -std=c17 -Wall -Wextra -Werror -fvisibility=hidden
 include $(BUILD_STATIC_LIBRARY)
 
@@ -74,7 +75,7 @@ LOCAL_SRC_FILES := \
     src/drv/h264_parse.c \
     src/drv/vdec_ion.c
 LOCAL_C_INCLUDES := $(VDEC_INCLUDES) $(LOCAL_PATH)/src/drv
-LOCAL_SHARED_LIBRARIES := libion_mtk libion
+LOCAL_SHARED_LIBRARIES := libion_mtk libion liblog
 LOCAL_CFLAGS := -std=c17 -Wall -Wextra -Werror -fvisibility=hidden
 include $(BUILD_SHARED_LIBRARY)
 endif
@@ -96,7 +97,8 @@ LOCAL_SRC_FILES := \
     src/c2/MtkossStore.cpp \
     src/c2/MtkossAvcCore.cpp \
     src/c2/C2MtkossAvcDec.cpp \
-    src/c2/MtkossIonPool.cpp
+    src/c2/MtkossIonPool.cpp \
+    src/c2/mtkoss_detile.c
 LOCAL_C_INCLUDES := $(VDEC_INCLUDES) $(LOCAL_PATH)/src/c2 $(LOCAL_PATH)/src/drv
 # The tree's own Codec2 service (frameworks/av/media/codec2/hidl/services) takes
 # its libraries from the "libcodec2-hidl-defaults" soong default; this is that
@@ -132,7 +134,9 @@ LOCAL_SHARED_LIBRARIES := \
     libstagefright_foundation \
     libutils
 LOCAL_STATIC_LIBRARIES := libvcodecdrv_h264
-LOCAL_CFLAGS := -std=c++17 -Wall -Wextra -Werror
+LOCAL_CFLAGS := -Wall -Wextra -Werror
+LOCAL_CPPFLAGS := -std=c++17
+LOCAL_CONLYFLAGS := -std=c17
 include $(BUILD_EXECUTABLE)
 
 # The component list the framework reads, the init script, the manifest fragment

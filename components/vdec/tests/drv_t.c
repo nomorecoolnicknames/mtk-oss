@@ -9,7 +9,13 @@
  * driver did to the emulated registers at every picture, and the contents of
  * every ION buffer the hardware would have read.
  *
- *   drv_t <stream.h264>
+ *   drv_t [--order] <stream.h264>
+ *
+ * With --order the stream ends with the NULL ring buffer that flushes the
+ * driver instead of a repeated access unit, and the program collects what
+ * GetParam(DISP_FRAME_BUFFER) and GetParam(FREE_FRAME_BUFFER) return after
+ * every call: the display order and the buffer returns are printed at the end,
+ * so drivers that differ only in how long they hold a picture still compare.
  */
 #include "vdec_drv.h"
 
@@ -116,6 +122,37 @@ static void print_seq(const VDEC_DRV_SEQINFO_T *s)
            s->u4BitDepthLuma, s->u4BitDepthChroma, s->bIsHorizontalScaninLSB);
 }
 
+/* What GetParam handed back, by frame buffer index. */
+static int *g_disp_order, g_ndisp, *g_shown, *g_freed, g_nfbs, g_bad;
+
+static void poll_queues(VAL_HANDLE_T h, VDEC_DRV_FRAMEBUF_T *fbs)
+{
+    VDEC_DRV_FRAMEBUF_T *p;
+    int k;
+
+    for (k = 0; k < 64; k++) {
+        p = NULL;
+        if (eVDecDrvGetParam(h, VDEC_DRV_GET_TYPE_DISP_FRAME_BUFFER, NULL, &p) != 0 || !p)
+            break;
+        if (p < fbs || p >= fbs + g_nfbs || g_shown[p - fbs] || g_freed[p - fbs]) {
+            g_bad++;
+            continue;
+        }
+        g_shown[p - fbs] = 1;
+        g_disp_order[g_ndisp++] = (int)(p - fbs);
+    }
+    for (k = 0; k < 64; k++) {
+        p = NULL;
+        if (eVDecDrvGetParam(h, VDEC_DRV_GET_TYPE_FREE_FRAME_BUFFER, NULL, &p) != 0 || !p)
+            break;
+        if (p < fbs || p >= fbs + g_nfbs || g_freed[p - fbs]) {
+            g_bad++;
+            continue;
+        }
+        g_freed[p - fbs] = 1;
+    }
+}
+
 static void print_fb(const VDEC_DRV_FRAMEBUF_T *f)
 {
     printf(" fbpa=%08lx bw=%u bh=%u dw=%u dh=%u pitch=%u ts=%u ar=%u/%u fbt=%u ps=%u st=%u ufo=%u",
@@ -147,14 +184,15 @@ int main(int argc, char **argv)
     int nfbs;
     void *csdbuf;
     uint32_t *seqbuf;
+    int order = argc > 2 && strcmp(argv[1], "--order") == 0;
 
     if (argc < 2) {
-        fprintf(stderr, "usage: %s stream\n", argv[0]);
+        fprintf(stderr, "usage: %s [--order] stream\n", argv[0]);
         return 1;
     }
-    f = fopen(argv[1], "rb");
+    f = fopen(argv[argc - 1], "rb");
     if (!f) {
-        perror(argv[1]);
+        perror(argv[argc - 1]);
         return 1;
     }
     fseek(f, 0, SEEK_END);
@@ -260,6 +298,10 @@ int main(int argc, char **argv)
     nfbs = nframes + 6;
     fbs = calloc((size_t)nfbs, sizeof(*fbs));
     fbmem = calloc((size_t)nfbs, sizeof(void *));
+    g_nfbs = nfbs;
+    g_disp_order = calloc((size_t)nfbs, sizeof(int));
+    g_shown = calloc((size_t)nfbs, sizeof(int));
+    g_freed = calloc((size_t)nfbs, sizeof(int));
     memset(&fbs[0], 0, sizeof(fbs[0]));
     fbmem[0] = alloc_buf(512, 0x200000, NULL, 0);
     fbs[0].rBaseAddr.u4VA = (uint32_t)(uintptr_t)fbmem[0];
@@ -274,8 +316,10 @@ int main(int argc, char **argv)
     print_fb(&fbs[0]);
     printf("\n");
     fflush(stdout);
+    if (order)
+        poll_queues(h, fbs);
 
-    for (i = 0; i < nframes + 1; i++) {
+    for (i = 0; i < nframes + (order ? 0 : 1); i++) {
         int fi = (i < nframes) ? i : nframes - 1;
         int fi2 = i + 1;
         void *inbuf = alloc_buf(64, frames[fi].len + 256, frames[fi].data, frames[fi].len);
@@ -292,6 +336,33 @@ int main(int argc, char **argv)
         printf("Decode[%d]=%d", i, r);
         print_fb(&fbs[fi2]);
         printf("\n");
+        fflush(stdout);
+        if (order)
+            poll_queues(h, fbs);
+    }
+    if (order) {
+        int fe = nframes + 1, k;
+        memset(&fbs[fe], 0, sizeof(fbs[fe]));
+        fbs[fe].rBaseAddr.u4VA = (uint32_t)(uintptr_t)fbmem[0];
+        fbs[fe].rBaseAddr.u4PA = 0x1b100000u + (uint32_t)nframes * 0x100000u;
+        fbs[fe].rBaseAddr.u4Size = 0x200000u;
+        fbs[fe].u4BufWidth = seq.u4Width;
+        fbs[fe].u4BufHeight = seq.u4Height;
+        r = eVDecDrvDecode(h, NULL, &fbs[fe]);
+        printf("Flush=%d\n", r);
+        poll_queues(h, fbs);
+        printf("display:");
+        for (k = 0; k < g_ndisp; k++)
+            printf(" %d", g_disp_order[k]);
+        printf("\nnot shown:");
+        for (k = 0; k <= fe; k++)
+            if (!g_shown[k])
+                printf(" %d", k);
+        printf("\nnot returned:");
+        for (k = 0; k <= fe; k++)
+            if (!g_freed[k])
+                printf(" %d", k);
+        printf("\nbad returns: %d\n", g_bad);
         fflush(stdout);
     }
     r = eVDecDrvDeInit(h);

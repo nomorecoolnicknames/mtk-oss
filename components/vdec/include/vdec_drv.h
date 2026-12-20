@@ -53,11 +53,27 @@ typedef enum {
     VDEC_DRV_QUERY_MAX = 0x0FFFFFFF
 } VDEC_DRV_QUERY_TYPE_T;
 
-/* vdec_drv_if_public.h:290-314 */
+/* vdec_drv_if_public.h:290-314.  DISP and FREE return a P_VDEC_DRV_FRAMEBUF_T
+ * through the out parameter, NULL when nothing is queued
+ * (vdec_drv_if_private.h:297); the others used here return a uint32_t. */
 typedef enum {
     VDEC_DRV_GET_TYPE_REFERENCE_MEMORY_POOL_SIZE = 0,
+    VDEC_DRV_GET_TYPE_QUERY_DISP_POOL_SIZE = 1,
+    VDEC_DRV_GET_TYPE_DISP_FRAME_BUFFER = 2,
+    VDEC_DRV_GET_TYPE_FREE_FRAME_BUFFER = 3,
+    VDEC_DRV_GET_TYPE_GET_PIXEL_FORMAT = 15,
+    VDEC_DRV_GET_TYPE_QUERY_VIDEO_DPB_SIZE = 22,
     VDEC_DRV_GET_TYPE_MAX = 0x0FFFFFFF
 } VDEC_DRV_GET_TYPE_T;
+
+/* vdec_drv_if_public.h:323-329: what GET_PIXEL_FORMAT
+ * returns; the stock driver answers YUV_420_PLANER_MTK, the block format. */
+typedef enum {
+    VDEC_DRV_PIXEL_FORMAT_NONE = 0,
+    VDEC_DRV_PIXEL_FORMAT_YUV_420_PLANER = 1,
+    VDEC_DRV_PIXEL_FORMAT_YUV_420_PLANER_MTK = 2,
+    VDEC_DRV_PIXEL_FORMAT_MAX = 0x0FFFFFFF
+} VDEC_DRV_PIXEL_FORMAT_T;
 
 /* vdec_drv_if_public.h:360-381 */
 typedef enum {

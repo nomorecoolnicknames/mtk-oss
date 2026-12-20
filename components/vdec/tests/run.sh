@@ -13,9 +13,13 @@
 #   * the emulated kernel's record of opens, mmaps and ioctls (log.txt),
 #   * the register windows at the hardware lock, at every WAIT_ISR and at the
 #     unlock (reg.txt),
-#   * a hash of every ION buffer the hardware would have read (buf.txt).
+#   * a hash of every ION buffer the hardware would have read (buf.txt),
+#   * for drv-*, every register access, ioctl, cache flush and M4U port setting
+#     in program order (the .trace files, tests/trace_cmp.py).
 # Lines starting with "model:" in the kernel log are the hardware model and the
-# M4U/BWC shims; they are printed but not compared (AUDIT.md section 5).
+# M4U/BWC shims; they are printed but not compared (AUDIT.md section 5).  The
+# M4U port configuration is the exception: both drivers' settings are logged
+# and compared.
 #
 # Cases:
 #   queue, mem, bits-*       libvcodec_utility.so: command engine, memory, bit
@@ -23,8 +27,20 @@
 #   drv-*                    libvcodecdrv.so: the H.264 register program, the
 #                            pictures and the buffers for each stream (stock
 #                            driver against the open one),
+#   order-*                  drv-* with the stream ended by the NULL ring buffer
+#                            (drv_t --order):
+#                            the display order and the buffer returns of
+#                            GetParam(DISP/FREE_FRAME_BUFFER) (SPEC.md 7.10),
 #   core-*                   the Codec2 component's decode engine over the stock
-#                            driver and over the open one.
+#                            driver and over the open one,
+#   detile                   the MM21 to planar conversion against a per-sample
+#                            model (tests/detile_t.c),
+#   pic-*                    the engine's pictures, painted into the hardware's
+#                            block layout by the emulator from a reference decode
+#                            and converted back, against the reference in display
+#                            order, all three planes (tests/make_ref.py).  Needs
+#                            ffmpeg with libx264 on the PATH, or VCODEC_REF_DIR
+#                            pointing at the output of `make_ref.py make`.
 #
 # Exit status 0 only if every case is identical.
 set -u
@@ -50,8 +66,8 @@ ok() { echo "ok: $*"; }
 "$ARMCC" --so -O2 -std=c17 -Wall -Wextra -Werror -fvisibility=hidden \
     -I"$VDEC/include" "$VDEC"/src/hal/*.c -o "$OUT/libvcodec_utility.so" -lion_mtk || exit 1
 "$ARMCC" --so -O2 -std=c17 -Wall -Wextra -Werror -fvisibility=hidden \
-    -I"$VDEC/include" -I"$VDEC/src/drv" "$VDEC"/src/drv/*.c \
-    -o "$OUT/libvcodecdrv_open.so" -lion_mtk || exit 1
+    -DMTKOSS_VDEC_EMU -I"$VDEC/include" -I"$VDEC/src/drv" "$VDEC"/src/drv/*.c \
+    -o "$OUT/libvcodecdrv_open.so" -lion_mtk -llog || exit 1
 "$ARMCC" --so -O2 -std=c17 -Wall -Wextra -Werror -I"$VDEC/include" \
     "$HERE/emu.c" -o "$OUT/libemu_vcodec.so" -ldl || exit 1
 "$ARMCC" -O2 -std=c17 -Wall -Wextra -Werror -I"$VDEC/include" \
@@ -68,6 +84,10 @@ ok() { echo "ok: $*"; }
     -o "$OUT/pool_t" -lvcodec_utility -lion_mtk -lion -llog || exit 1
 "$ARMCC" -O2 -std=c17 -Wall -Wextra -Werror -I"$VDEC/include" \
     "$HERE/drv_t.c" -o "$OUT/drv_t" -lvcodecdrv || exit 1
+"$ARMCC" -O2 -c -std=c17 -Wall -Wextra -Werror -I"$VDEC/src/c2" \
+    "$VDEC/src/c2/mtkoss_detile.c" -o "$OUT/mtkoss_detile.o" || exit 1
+"$ARMCC" -O2 -std=c17 -Wall -Wextra -Werror -I"$VDEC/src/c2" \
+    "$HERE/detile_t.c" "$VDEC/src/c2/mtkoss_detile.c" -o "$OUT/detile_t" || exit 1
 for f in libvcodec_utility.so libvcodecdrv.so; do
     [ -f "$STOCK/$f" ] || { echo "missing stock library $STOCK/$f" >&2; exit 2; }
 done
@@ -78,15 +98,20 @@ cp "$OUT/libvcodecdrv_open.so" "$OUT/ours/libvcodecdrv.so"
 
 # ---- one run --------------------------------------------------------------
 # which = stock|ours.  EMU_LOG/EMU_REG/EMU_BUF are written into $OUT/$name-$which.*
+# EMU_ENV adds NAME=VALUE words to the program's environment.
 run_emu() {
-    local which=$1 name=$2 prog=$3
+    local which=$1 name=$2 prog=$3 extra=() e
     shift 3
-    timeout "$TIMEOUT" $RUN32 \
+    for e in ${EMU_ENV:-}; do
+        extra+=(-E "$e")
+    done
+    timeout "$TIMEOUT" $RUN32 "${extra[@]}" \
         -E LD_LIBRARY_PATH="$OUT/$which:$SYS" \
         -E LD_PRELOAD="$OUT/libemu_vcodec.so" \
         -E EMU_LOG="$OUT/$name-$which.log" \
         -E EMU_REG="$OUT/$name-$which.reg" \
         -E EMU_BUF="$OUT/$name-$which.buf" \
+        -E EMU_TRACE="$OUT/$name-$which.trace" \
         "$prog" "$@" > "$OUT/$name-$which.out" 2>&1
 }
 
@@ -103,9 +128,11 @@ compare_case() {
         shift
         fields="out"
     fi
+    # The stock driver prints its own "[Info] Flush buffer" line on stdout at
+    # the end-of-stream call.
     for f in $fields; do
-        if ! diff -u <(grep -v '^model:' "$OUT/$name-stock.$f") \
-                     <(grep -v '^model:' "$OUT/$name-ours.$f") \
+        if ! diff -u <(grep -v '^model:\|^\[Info\] Flush buffer' "$OUT/$name-stock.$f") \
+                     <(grep -v '^model:\|^\[Info\] Flush buffer' "$OUT/$name-ours.$f") \
                      > "$OUT/$name.$f.diff"; then
             note "$name: $f differs"
             cat "$OUT/$name.$f.diff" >&2
@@ -188,6 +215,16 @@ compare_drv() {
     run_emu ours "drv-$name" "$OUT/drv_t" "$OUT/streams/$name.h264" ||
         { note "drv-$name: replacement run failed"; return 1; }
     compare_case "drv-$name" || rc=1
+    # The hardware program itself, access by access, for every picture: the
+    # ports, the cache flush, the reset, the bit reader and the slice header read
+    # through it, the waits and the post-interrupt writes (SPEC.md 7.7.1,
+    # tests/trace_cmp.py).
+    if ! python3 "$HERE/trace_cmp.py" "$OUT/drv-$name-stock.trace" \
+            "$OUT/drv-$name-ours.trace" > "$OUT/drv-$name.trace.diff"; then
+        note "drv-$name: hardware program differs"
+        cat "$OUT/drv-$name.trace.diff" >&2
+        rc=1
+    fi
     # The expected registers are our own derived data, not a stock trace: they
     # catch a change in the open driver even if both sides move together.  Only
     # the generated streams have them; a real stream has no committed
@@ -208,13 +245,42 @@ compare_drv() {
     return $rc
 }
 
-# The engine's comparison is its conversation with the driver, not the
-# registers: in this harness the closed driver returns pictures without ever
-# programming the decoder (NOTES.md, "what the closed driver does only under the
-# emulator"), because it parses the slice header through the hardware bit reader
-# and only reaches it when it is driven one VCL NAL at a time, which is what the
-# drv-* cases do.  The replacement's register program is checked for the slice
-# programming instead.
+# The same stream ended the way a player ends it, by the NULL ring buffer, with
+# the display and free queues read after every call; the hardware program of
+# the last picture is the one the flush starts.
+compare_order() {
+    local name=$1 rc=0
+    if ! run_stock_retry "order-$name" "$OUT/drv_t" '^bad returns' \
+            '^DecodeCSD=1' --order "$OUT/streams/$name.h264"; then
+        echo "skip: order-$name (the stock driver did not complete a run)"
+        return 0
+    fi
+    run_emu ours "order-$name" "$OUT/drv_t" --order "$OUT/streams/$name.h264" ||
+        { note "order-$name: replacement run failed"; return 1; }
+    compare_case "order-$name" || rc=1
+    if ! python3 "$HERE/trace_cmp.py" "$OUT/order-$name-stock.trace" \
+            "$OUT/order-$name-ours.trace" > "$OUT/order-$name.trace.diff"; then
+        note "order-$name: hardware program differs"
+        cat "$OUT/order-$name.trace.diff" >&2
+        rc=1
+    fi
+    if ! grep -q '^not returned:$' "$OUT/order-$name-ours.out" ||
+            ! grep -q '^bad returns: 0$' "$OUT/order-$name-ours.out"; then
+        note "order-$name: a buffer was not returned, or returned twice"
+        rc=1
+    fi
+    [ $rc -eq 0 ] && ok "order-$name"
+    return $rc
+}
+
+# The engine's comparison is its conversation with the driver: the calls, their
+# results and the pictures in the order they came out.  The engine passes the
+# parameter sets through Decode once, as drv_t does, after which the closed
+# driver programs the decoder here too (NOTES.md section 5); the programs are
+# compared by the drv-* and order-* cases, because in the engine's runs the two
+# drivers return buffers at different calls (SPEC.md 7.10) and so put the same
+# picture in different buffers.  The replacement's register program is checked
+# for the slice programming.
 compare_core() {
     local name=$1 rc=0
     if ! run_stock_retry "core-$name" "$OUT/core_t" '^call release' '' \
@@ -282,15 +348,82 @@ python3 "$HERE/gen_h264.py" --all "$OUT/streams" > /dev/null || exit 1
 "$ARMCC" -O2 -std=c++17 -Wall -Wextra -Werror \
     -I"$VDEC/include" -I"$VDEC/src/c2" -I"$VDEC/src/drv" \
     "$HERE/core_t.cpp" "$VDEC/src/c2/MtkossAvcCore.cpp" "$VDEC/src/c2/MtkossIonPool.cpp" \
-    "$OUT/vdec_ion.o" \
+    "$OUT/vdec_ion.o" "$OUT/mtkoss_detile.o" \
     -o "$OUT/core_t" -lvcodecdrv -lion_mtk -lion -llog || exit 1
+
+if $RUN32 "$OUT/detile_t" > "$OUT/detile.out" 2>&1; then
+    ok detile
+else
+    note "detile: conversion differs from the model"
+    cat "$OUT/detile.out" >&2
+fi
 
 for f in "$OUT"/streams/*.h264; do
     compare_drv "$(basename "$f" .h264)" || true
 done
 for f in "$OUT"/streams/*.h264; do
+    compare_order "$(basename "$f" .h264)" || true
+done
+for f in "$OUT"/streams/*.h264; do
     compare_core "$(basename "$f" .h264)" || true
 done
+
+# ---- pictures against a reference decoder ---------------------------------
+# The emulator cannot decode, so the pictures are a reference decoder's: the
+# emulator writes picture N of the reference, in decode order and in the MM21
+# layout, where the program pointed the hardware at the Nth interrupt; the
+# engine must hand them out in display order and the conversion must restore
+# them exactly.  The stock driver's run checks the engine over the stock
+# display queue when that driver programs the decoder in this harness.
+compare_pictures() {
+    local name=$1 dir=$2 which rc=0 w h EMU_ENV=
+    read -r w h < "$dir/$name.size"
+    cp "$dir/$name.h264" "$OUT/streams/$name.h264"
+    compare_drv "$name" || rc=1
+    compare_order "$name" || rc=1
+    EMU_ENV="EMU_PIXELS=$dir/$name.dec.yuv:$w:$h"
+    for which in ours stock; do
+        rm -f "$OUT/pic-$name-$which.yuv"
+        if [ $which = stock ]; then
+            run_stock_retry "pic-$name" \
+                "$OUT/core_t" '^call release' '' "$OUT/streams/$name.h264" \
+                "$OUT/pic-$name-$which.yuv" || { echo "skip: pic-$name stock"; continue; }
+            if ! grep -q '^model: picture' "$OUT/pic-$name-stock.log"; then
+                echo "skip: pic-$name stock (the stock driver programmed no picture)"
+                continue
+            fi
+        else
+            run_emu ours "pic-$name" \
+                "$OUT/core_t" "$OUT/streams/$name.h264" "$OUT/pic-$name-$which.yuv" ||
+                { note "pic-$name: $which run failed"; rc=1; continue; }
+        fi
+        if ! python3 "$HERE/make_ref.py" check "$dir/$name.disp.yuv" \
+                "$OUT/pic-$name-$which.yuv" "$w" "$h" > "$OUT/pic-$name-$which.cmp"; then
+            note "pic-$name: $which pictures differ from the reference"
+            cat "$OUT/pic-$name-$which.cmp" >&2
+            rc=1
+        fi
+    done
+    # Both engines must hand out the same pictures in the same order.
+    if [ -f "$OUT/pic-$name-stock.yuv" ] && grep -q '^model: picture' "$OUT/pic-$name-stock.log"; then
+        compare_case "pic-$name" stdout || rc=1
+    fi
+    [ $rc -eq 0 ] && ok "pic-$name"
+    return $rc
+}
+
+REF_DIR=${VCODEC_REF_DIR:-}
+if [ -z "$REF_DIR" ] && command -v ffmpeg > /dev/null && command -v ffprobe > /dev/null; then
+    REF_DIR=$OUT/ref
+    python3 "$HERE/make_ref.py" make "$REF_DIR" || { note "make_ref.py failed"; REF_DIR=; }
+fi
+if [ -n "$REF_DIR" ]; then
+    for f in "$REF_DIR"/*.size; do
+        compare_pictures "$(basename "$f" .size)" "$REF_DIR" || true
+    done
+else
+    echo "skip: pic-* (no ffmpeg and no VCODEC_REF_DIR)"
+fi
 
 # Real AVC streams: VCODEC_REAL_STREAMS is a colon-separated list of MP4 or
 # Annex B files.  They are demuxed with tests/mp4_to_annexb.py so no stock
@@ -314,6 +447,7 @@ if [ -n "${VCODEC_REAL_STREAMS:-}" ]; then
             cp "$p" "$OUT/streams/$name.h264"
         fi
         compare_drv "$name" || true
+        compare_order "$name" || true
     done
 fi
 

@@ -309,15 +309,32 @@ always in the blob (both in `+16` and through the cached pointer), reproduced.
 
 ### 6.3 Cache maintenance
 
-`eVideoFlushCache` / `eVideoInvalidateCache` go through M4U on the stock library;
-the replacement's are explicit no-ops, listed in `NOTES.md` as a gap, and the
-tests exclude M4U traffic (`model:` lines) from the comparison for that reason.
+`eVideoFlushCache(rec, op, flag)` goes through ION, not M4U.  With a null
+record (0x4f64-0x4f74) it is `ion_custom_ioctl(fd, ION_CMD_SYSTEM, {sys_cmd =
+ION_SYS_CACHE_SYNC (0), sync_type = ION_CACHE_FLUSH_ALL (8)})`: the kernel's
+`ion_sys_cache_sync` (`drivers/staging/android/ion/mtk/ion_drv.c:120`) handles
+the `*_ALL` types without a handle and ends in `smp_inner_dcache_flush_all()`
+(`ion_drv.c:255-272`; enums `ion_drv.h:24-43`; the 32-bit layout is converted
+field by field in `compat_ion.c:417-433`).  The stock H.264 driver calls it that
+way once per picture, right after the hardware lock (0x14b8e).  An earlier
+reading of this call as an "unknown handle" GET_PHYS was wrong: the emulator
+did not look at `sys_cmd`.  The replacement utility's flush and invalidate are
+still no-ops (the open driver does not use the utility); the open driver makes
+the same FLUSH_ALL call itself (`vdec_ion_flush_all`, 7.7.1).
 
 ### 6.4 `eVideoSetParam`
 
-Only the HEVC path calls it in the stock driver; the replacement refuses
-everything (returns `VAL_RESULT_INVALID_PARAMETER`), which is what the open
-driver expects for H.264.
+The stock H.264 path calls it too: `H264_HAL_HWLock` (0x1f7c2-0x1f7d6) calls
+`eVideoSetParam(2, {1, -1, 0, 1})` after every successful lock.  In the stock
+utility (0x5770-0x57b6) that is `m4u_port_array_init`, `m4u_port_array_add(port,
+1, 0)` for the seven decoder ports 7..13 (`M4U_PORT_HW_VDEC_MC_EXT` ..
+`M4U_PORT_HW_VDEC_PPWRAP_EXT`, `m4u/mt6735/mt6735/m4u_port.h:17-23`) and
+`m4u_config_port_array`, which is ioctl `MTK_M4U_T_CONFIG_PORT_ARRAY`
+(`_IOW('g', 26, int)`, `m4u_priv.h:331`) on `/proc/m4u` with one attribute byte
+per port, EN | VIRTUAL = 3 (`m4u/2.0/m4u_v2.h:42-46`, handled at `m4u.c:2109`,
+written to `SMI_LARB_MMU_EN` by `m4u_hw.c:1289-1366`).  The replacement utility
+still refuses everything (returns `VAL_RESULT_INVALID_PARAMETER`); the open
+driver does the port configuration itself (7.7.1).
 
 ## 7. The open driver: `libvcodecdrv` for H.264
 
@@ -334,11 +351,12 @@ stock library, which therefore stays on the device (`component.mk`).
 |---|---|---|
 | `eVDecDrvCreate` | implemented | accepts `VDEC_DRV_VIDEO_FORMAT_H264` (1<<8) and nothing else; opens an ION client (`mt_ion_open("val_public")`) and allocates the 840-byte block the stock driver allocates first, so the ION handles and MVAs of the following allocations are the same |
 | `eVDecDrvInit` | implemented | opens `/dev/Vcodec` twice (one fd for the ioctls, one for the window mappings), sends `VCODEC_INC_PWR_USER` and `VCODEC_INC_DEC_EMI_USER`, allocates the 200-byte lock handle, maps the thirteen windows (2.4), parses the SPS/PPS out of `ringbuf->rBase`, allocates the hardware's buffers (7.2) and fills `VDEC_DRV_SEQINFO_T` |
-| `eVDecDrvDecode` | implemented | walks the NAL units in `ringbuf->rBase`; parameter sets update the sequence, a VCL NAL starts or extends a picture, and a picture is programmed on the call *after* the one that queued it.  A NULL or empty ring buffer flushes the queued picture |
+| `eVDecDrvDecode` | implemented | walks the NAL units in `ringbuf->rBase`; parameter sets update the sequence, a VCL NAL starts or extends a picture, and a picture is programmed on the call *after* the one that queued it into the frame buffer of the call that brought it.  A NULL ring buffer is the end of stream: the queued picture is decoded and everything is shown and returned (7.10) |
 | `eVDecDrvDecodeEx` | implemented | calls `eVDecDrvDecode`; the fourth argument is unused on this path |
 | `eVDecDrvDeInit` | implemented | discards a queued picture, frees the buffers in the order the stock driver frees them, unmaps the windows, frees the lock handle, sends `VCODEC_DEC_DEC_EMI_USER` and `VCODEC_DEC_PWR_USER`, closes both fds |
 | `eVDecDrvRelease` | implemented | frees the 840-byte block, closes the ION client, frees the state |
-| `eVDecDrvQueryCapability`, `eVDecDrvGetParam`, `eVDecDrvSetParam` | **stub** | return `VDEC_DRV_MRESULT_FAIL`.  The component does not call them; a caller that wants the stock profile/level tables or the H.264 frame-packing parameter gets a refusal instead of a guess |
+| `eVDecDrvGetParam` | partly | `DISP_FRAME_BUFFER` (2) and `FREE_FRAME_BUFFER` (3) pop the display and free queues (7.10), `GET_PIXEL_FORMAT` (15) answers `YUV_420_PLANER_MTK` (2) and `QUERY_VIDEO_DPB_SIZE` (22) the DPB size of 7.5, as the stock driver does for H.264 (probed under the emulator: 2, 7 and 16 for the streams of 7.10).  Every other type fails |
+| `eVDecDrvQueryCapability`, `eVDecDrvSetParam` | **stub** | return `VDEC_DRV_MRESULT_FAIL`.  The component does not call them; a caller that wants the stock profile/level tables or the H.264 frame-packing parameter gets a refusal instead of a guess |
 
 `readelf --dyn-syms` on the built library shows the nine entries with default
 visibility and nothing else (`-fvisibility=hidden`; the prototypes in
@@ -451,6 +469,70 @@ then `VCODEC_WAITISR`.  The registers, with what each carries:
 | AVC_VLD | 0x84, 0x88, 0x8c, 0x90, 0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xf0, 0x128, 0x1a8, 0x228, 0x22c, 0x230, 0x234, 0x238, 0x280, 0x28c, 0x2c8, 0x2d0, 0x2d4, 0x2d8 | the H.264 syntax: SPS word (0x88), PPS words (0x90, 0x94), slice control (0x98, 0x9c), frame-num wrap (0xa0, 0xa4), the P/B lists (0xa8, 0x128, 0x1a8), CABAC (0x234), the start and the interrupt |
 | AVC_MV | 0x00-0x7c, 0x80-0x1c4, 0x200, 0x204, 0x208, 0x20c, 0x220 | the reference slot numbers and picture order counts per list entry |
 
+### 7.7.1 What surrounds the program, and the reads inside it
+
+Matched against the stock driver access by access (`tests/trace_cmp.py`); the
+addresses are in the stock `libvcodecdrv.so`.  Each item was missing from the
+open driver before; the first three are the likely reasons the phone saw no
+interrupt (`VCODEC_WAITISR` -2 after the first lock).
+
+1. **M4U ports, after every lock** (6.4).  Without it the decoder's seven
+   ports may still be in physical mode, and every buffer address in the program
+   is an MVA: the decoder would fetch and write at the wrong physical
+   addresses and never finish.  The open driver opens `/proc/m4u` in `Init` and
+   sends the 51-byte array with ports 7..13 = 3 after each `VCODEC_LOCKHW`.
+2. **Cache flush, after the lock** (6.3).  The work buffer is cached ION
+   memory the CPU has just filled with the access unit; without the flush the
+   decoder can read stale bytes.
+3. **The slice header goes through the hardware bit reader.**  The stock
+   driver never tells the decoder where the slice data starts: it moves the
+   decoder's own reader there by reading the header through it.
+   * `H264_HAL_GetStartCode_8530` (0x1cc94): peek AVCVLD+0 and read +0x84; if
+     the reader is not on `00 00 01` (or +0x84 bit 31 is set), start the
+     search with AVCVLD+0x2d8 = 1, poll +0x2d8 until bit 0 clears (at most
+     2^20 reads) and read +0x2c8 (bit 11 set = found).  Then read +0x80, which
+     shifts 32 bits: the start code and the NAL header byte.
+   * `parseSliceHeaderHW` (0x224c0): every header element in syntax order,
+     through +0x23c (ue), +0x240 (se) and +0 / +4n (peek, then shift n bits),
+     up to the reference counts; then the slice registers through +0x98
+     (`Vdec_Drv_setDecPicInfo`); then for P/SP/B the decoder parses
+     `ref_pic_list_modification` itself (`H264_HAL_Reording` 0x1e6fc:
+     +0x22c = 1, poll until non-zero, 1.5 ms); for weighted tables
+     `H264_HAL_PredWeightTable` (0x1cd3c): MISC+0xf0 |= 1, +0x230 = 1, poll,
+     then AVCVLD+0xf0 = the MISC word with bit 0 cleared; then the rest of the
+     header (reference marking, `cabac_init_idc`, QP, deblocking).  The reader
+     then sits on `slice_data()`.
+   The open driver still parses the header in software (it needs the values
+   before the lock), and reads it through the hardware in the same order,
+   comparing each element: a difference is logged (`mtkoss-vdec`) and ends the
+   picture before the decoder is started.
+4. **Waits.**  Before the reset and before the shifter start, VLD+0xf4: if
+   bit 15 (busy) is set, poll for bit 0 (at most 50001 reads).  After the
+   shifter start, `bVDecWaitVldFetchOk` (0x1f1c0): VDEC_SYS reads 0x111 and
+   VLD+0xe8 bit 0 is set, at most 4097 tries; on failure the stock driver
+   resets and retries, five times, then unlocks and fails the picture.  After
+   AVCVLD+0x228 = 1 (`H264_HAL_InitPRefList` 0x1d23a), poll until bit 0 clears.
+   After the CABAC start (+0x234, CABAC only) poll +0x25c until bit 25 clears;
+   the stock driver polls for CAVLC too (0x1ebc0).
+5. **MISC+0 is read-modify-write**: bits 22-31 are kept (literal 0xff400000 at
+   0x1d10c), and the register is read back.
+6. **After the interrupt** (`H264_HAL_WaitISR` 0x1f87c builds a command list:
+   timeout 200, wait, MISC+0xc8 = 0xf7, MISC+0xcc = 0x53220180, VDEC_SYS =
+   (VDEC_SYS & ~1) | 1).  The utility checks VDEC_SYS bit 4 after the wait and,
+   if the decoder is still active, sets MISC+0x100 bit 0 and waits for
+   MISC+0x104 & 0x11 = 0x11 (0x941e-0x9470); the unlock does the same check
+   first (0x8e46, 20 ms).  The stock driver runs this on a timeout too, so the
+   open driver does as well.  The kernel's ISR returns without an event while
+   VDEC_SYS bit 4 is set (`videocodec_kernel_driver_D1.c:528-570`).
+7. **Reads the stock driver makes and the open driver repeats** although the
+   values only reach its log: VLD+0x120 (0x1e8c8), AVCVLD+0 (0x1ed84) and the
+   two list entries `H264_HAL_SetBRefPicListReg` reads back (0x1dff2).
+8. **Not repeated**: the stock driver paints the output buffer black before
+   decoding when its "no clear" flag is unset (Y 0x10, C 0x80, 0x14b62); the
+   decoded-macroblock position (MC+0x28/+0x2c) and the status block it reads
+   after the interrupt (checksums, error counters) only feed its log.  The
+   comparison skips those reads.
+
 `src/drv/h264_pic.c` holds the sequence; the value encoders above it fold the
 SPS (`0x88`), the PPS (`0x90`, `0x94`) and the slice header (`0x98`, `0x9c`) into
 single words.  Which bit carries which syntax element was read out of the stock
@@ -459,8 +541,10 @@ against the stock library for every stream (section 8.4 of `NOTES.md`).
 
 ### 7.8 Files, threads, properties
 
-The driver opens `/dev/Vcodec` twice and the ION client once, and touches no
-other node, file, socket or property.  It starts no thread: the caller decides
+The driver opens `/dev/Vcodec` twice, the ION client once and `/proc/m4u` once
+(7.7.1; the stock driver reaches the same node through libm4u), and touches no
+other node, file, socket or property.  It logs to the `mtkoss-vdec` tag only
+when the hardware bit reader disagrees with its own parse.  It starts no thread: the caller decides
 where the ioctls run.  Power is taken in `Init` and released in `DeInit`; the
 interrupt is waited for with a 200 ms timeout (`VCODEC_WAITISR.u4TimeoutMs`), the
 stock value.
@@ -474,7 +558,58 @@ stock value.
   explicit tables (`weighted_bipred_idc` 1 for B slices is signalled, the tables
   are not), reference-list reordering commands (the lists are built from the
   default order), field and MBAFF pictures, SP/SI slices, and scaling matrices.
-* `eVDecDrvQueryCapability`, `GetParam` and `SetParam` (7.1).
+  Since 7.7.1 the decoder's own parsers run on the modification commands and
+  the weight tables as in the stock driver; whether that makes either work is
+  not tested (no generated stream has them).
+* `eVDecDrvQueryCapability`, `SetParam`, and every `GetParam` type but the four
+  of 7.1.
+* `no_output_of_prior_pics_flag`: pictures before an IDR are always shown.
+
+### 7.10 Display order and buffer return
+
+The stock interface (`vdec_drv_if_private.h:297`: "output of type
+DISP_FRAME_BUFFER and FREE_FRAME_BUFFER is P_VDEC_DRV_FRAMEBUF_T (input is
+NULL)"), as the stock driver behaves under the emulator (probe of every
+`Decode` followed by `GetParam` 2 and 3 until NULL, `tests/drv_t.c` with
+`DRV_T_ORDER=1` is its committed form):
+
+* `GetParam` returns OK and writes a pointer to the *caller's own*
+  `VDEC_DRV_FRAMEBUF_T`, the one given with the access unit that carried the
+  picture, or NULL when the queue is empty.  DISP gives pictures in display
+  (POC) order; FREE gives buffers the driver will not touch again.
+* A buffer given with a call that starts no picture (parameter sets only)
+  comes back through FREE without being shown.
+* End of stream is `eVDecDrvDecode(handle, NULL, fb)`: the stock driver logs
+  "Flush buffer h264_dec_decode", decodes the queued picture, puts every
+  remaining picture on DISP in POC order and every buffer, references
+  included, on FREE; `fb` itself comes straight back on FREE.  An empty but
+  non-NULL ring buffer makes the stock driver drop the instance ("There is no
+  ID 0 instance"), so callers must pass NULL.
+* The stock driver's DPB size (`getDpbSize`, logged as "getDpbSize final
+  u4DpbSize") is the one of 7.5: 7 for 320x240 at level 1.3, 16 at level 3.0.
+
+The open driver keeps one entry per decoded picture whose buffer it still holds
+(`h264_out_t`).  After each picture: an IDR or MMCO 5 first shows everything
+waiting; the picture is added; then the waiting picture with the lowest POC is
+shown while more pictures wait than the reorder limit allows, or more frames
+are held (waiting or referenced) than the DPB size.  The reorder limit is 0 for
+POC type 2 (output order is decode order), the VUI's `max_num_reorder_frames`
+when present, else the DPB size (C.4.5.3).  A buffer goes to FREE once it is
+shown, not in the reference list and not the previous picture (which 7.7
+programs as the concealment source).  A picture the hardware did not finish is
+returned through FREE without being shown.
+
+What is the same as the stock driver: the interface, the display order (every
+`order-*` case prints the full order and it is identical), the end-of-stream
+behaviour and the set of returned buffers.  What differs: *when* a picture is
+shown.  The stock driver shows later: 3 pictures after decode for a
+`max_num_ref_frames` 3 baseline stream that our POC-type-2 rule shows at once, 5
+for a one-B-frame stream that declares one reorder frame.  Its rule was not
+reconstructed (it shows on reference marking as well as on DPB fullness, in an
+unnamed 6 KB function at 0x14970); ours is the standard's, with the VUI
+reorder bound that ffmpeg and libavc also use.  Nothing in the interface
+promises a delay, and Codec2 sizes its buffers by the output delay the
+component declares (8.2).
 
 ## 8. The component: c2.mtkoss.avc.decoder
 
@@ -492,26 +627,67 @@ is needed.
 
 Parameters (`src/c2/C2MtkossAvcDec.cpp`): picture size 2..1920x1088;
 max picture size; profile/level; max input buffer size; output pixel format
-`HAL_PIXEL_FORMAT_YV12`, const; coded colour info 4:2:0; output delay 1.
+`HAL_PIXEL_FORMAT_YV12`, const; coded colour info 4:2:0; output delay 8 by
+default (C2SoftAvcDec's value), set to the driver's DPB size plus one (at most
+17) once the SPS is known and sent to the framework as a config update with the
+picture size, the way the software decoders report theirs.
 
 ### 8.3 Access units and the ring buffer
 
 One `C2Work` buffer carries one access unit (Annex B, start codes included).
-The component copies it into an ION buffer and hands it to the driver through
+The engine copies it into one of three ION input buffers used round robin (the
+stock driver reads an access unit on the call after the one that brought it, so
+a buffer must outlive one call) and hands it to the driver through
 `VDEC_DRV_RINGBUF_T` (`vdec_drv_if_public.h:431-444`) with `u4Read`/`u4Write` as
-virtual addresses, `u4Timestamp` from the work item.  The driver finishes a
-picture on the call *after* the one that queued it, so the component keeps the
-fed work items in a queue and finishes the one whose timestamp the driver
-reports; flush feeds an empty access unit to push the last picture out.
+virtual addresses.  Each call also hands over a picture buffer: one the driver
+has returned through FREE, or a new one (at most 24) of the MM21 size of the
+sequence, `u4Width * u4Height * 3/2`.  After every call the engine reads the
+DISP and FREE queues (7.10).  The work item's frame index travels with the
+picture buffer, so a shown picture finishes the work whose access unit it came
+from, in display order; a buffer that comes back unshown finishes its work
+without output.  End of stream and drain call `eVDecDrvDecode` with a NULL ring
+buffer and finish the end-of-stream work last; a flush (seek) does the same and
+drops what comes out.
 
 ### 8.4 Output
 
-`VDEC_DRV_FRAMEBUF_T` (`vdec_drv_if_public.h:461-495`) carries the picture
-buffer and comes back with `u4DispWidth`, `u4DispHeight` and `u4DispPitch`.  The
-component copies the luma plane and de-interleaves the chroma into a gralloc
-buffer of format YV12 (`components/graphics/gralloc/gralloc.c:83-93,659-666` —
-NV12 is not in this gralloc's list, NV21 and YV12 are).  The layout the hardware
-writes is *not* part of the driver interface: see `NOTES.md`.
+The hardware writes MediaTek's block format, the one Linux calls
+`V4L2_PIX_FMT_MM21` and MediaTek's 3.18 kernel for the MT6750
+`V4L2_PIX_FMT_MT21` "Mediatek Block Mode" (`include/uapi/linux/videodev2.h:362`;
+the phone's own kernel has no V4L2 decoder and no such define): luma in 16x32 tiles of 512
+bytes, then chroma in 16x16 tiles of 256 bytes of interleaved CbCr, Cb first,
+tiles left to right and top to bottom.  Linux documents it in
+`Documentation/userspace-api/media/v4l/pixfmt-yuv-planar.rst` ("store luma pixel
+in 16x32 tiles, and chroma pixels in 16x16 tiles ... the number of luma and
+chroma tiles are identical"), and its "Tiled NV12" section gives the tile order
+and the CbCr interleave.  The program agrees: the pitch is the coded width
+(MC 0x22c in macroblocks), MC 0x224 holds the luma base in 512-byte units (one
+16x32 tile), MC 0x228 the chroma base `fb + pitch * align32(coded height)` in
+256-byte units (one 16x16 tile), and MISC 0x3c/0x40 and MC 0x854/0x850 bound the
+buffer at `fb` and `fb + 1.5 * luma`, which is why the picture buffer is exactly
+`u4Width * u4Height * 3/2` (`u4Height` is the coded height rounded up to 32;
+320x240 has 256 rows).  On the phone, luma converted this way from 240x320 and
+640x480 baseline streams is bit-exact with `c2.android.avc.decoder`.
+
+The stock stack does not have the decoder write anything else: the stock
+`libMtkOmxVdecEx.so` asks gralloc for `HAL_PIXEL_FORMAT_NV12_BLK` /
+`GRALLOC_EXTRA_BIT_CM_NV12_BLK` and converts with the MDP engine through the
+closed `libdpframework` ("Flush Cache Before MDP", "MDP iRet=%d" in its
+strings).  No linear-output mode of the decoder is used by the stock driver.
+
+The component therefore converts in software (`src/c2/mtkoss_detile.c`):
+`mtkoss_mm21_to_planar` walks the destination row by row, copying 16 bytes per
+luma tile and splitting 8 CbCr pairs per chroma tile with NEON `vld2`, into the
+planes and strides gralloc reports for the YV12 block (`view.layout()`: Y, Cb,
+Cr with their own `rowInc`/`colInc`; semi-planar layouts are handled too).
+Before it reads, the engine invalidates the CPU cache over the picture with
+`ION_SYS_CACHE_SYNC` / `ION_CACHE_INVALID_BY_RANGE` (1) on the buffer's
+handle (`drivers/staging/android/ion/mtk/ion_drv.c` `ion_sys_cache_sync` maps
+every page itself).  The `_USE_VA` variant (4) runs the maintenance on the
+user address and oopsed the phone kernel in `__dma_inv_range`: the
+pictures are cached ION memory written by the hardware.  Frame cropping is
+honoured on the right and bottom (the driver's `u4PicWidth`/`u4PicHeight`); a
+left or top crop offset is not.
 
 ### 8.5 Error paths
 
@@ -519,7 +695,10 @@ No driver handle when a work item arrives: `C2_NO_INIT`.  Driver refusal of an
 access unit: the work item fails with `C2_BAD_VALUE` and the component records
 that it is in error, so later work items fail rather than decode from a broken
 state.  No output buffer from the pool: the work item fails with the pool's
-status.
+status.  A buffer the driver returns unshown (a picture it could not decode)
+finishes its work item with no output buffer.  A layout gralloc reports that
+is not three YUV planes with equal Cb/Cr steps fails the work item with
+`C2_CORRUPTED`.
 
 ## 9. Files installed
 
