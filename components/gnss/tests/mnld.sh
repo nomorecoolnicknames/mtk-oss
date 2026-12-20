@@ -8,12 +8,10 @@
 # Exits non-zero on any difference.
 #
 # tests/mnld_tx_expected.txt is the frame structure the recording shows on
-# /dev/stpgps, as command id and payload size only: 08/106 for the start-up
-# configuration, the engine download in 1402-byte fragments (the recording
-# splits 61440 bytes into 45 fragments, two of them half-size mid-transfer; a
-# plain fixed-size split gives 44, the one difference in that file), the
-# post-download 05/5, the 1 Hz cycle (00/4, 01/17, 03/2, 03/94, 08/10, 1c/0,
-# 05/2) twice, and the 05/2 stop.
+# /dev/stpgps, as command id and payload size only: 08/106, the download in 45
+# fragments (chunk 17 in halves), 05/5, the engine start burst, two cycles with
+# 08/2 after the first, and the 05/2 stop.  Payload bytes are checked against
+# the stock daemon by tests/mnld_diff.sh.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMP=$(cd "$HERE/.." && pwd)
@@ -37,10 +35,10 @@ pass() { echo "PASS $*"; }
 # --- build ------------------------------------------------------------
 INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config")
 "$ARMCC" "${INC[@]}" -std=c11 -Wall -Werror -Wno-unused-parameter \
-    "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" \
-    "$SRC/mnld/mnld_main.c" "$SRC/mnld/mnld_chip.c" "$SRC/mnld/mnld_hal.c" \
+    "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" "$SRC/sha256.c" \
+    "$SRC/mnld/mnld_main.c" "$SRC/mnld/mnld_chip.c" "$SRC/mnld/mnld_frames.c" "$SRC/mnld/mnld_hal.c" \
     "$SRC/mnld/mnld_nmea.c" "$REPO/common/config/mtkoss_config.c" \
-    -o "$OUT/mnld" -llog || exit 1
+    -o "$OUT/mnld" -llog -lm || exit 1
 "$ARMCC" --so "${INC[@]}" -I"$HERE" -std=c11 -Wall -Werror -Wno-unused-parameter \
     "$HERE/mnld_shim.c" "$HERE/sky.c" "$SRC/chip_stream.c" "$SRC/ephemeris.c" \
     -o "$OUT/mnld_shim.so" -llog -lm || exit 1
@@ -52,7 +50,7 @@ INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config")
 # navigation files and the download image are generated here, never recorded.
 make_world() { # <work dir> <ticks>
 python3 - "$1" "$2" <<'PY'
-import os, sys
+import hashlib, os, sys
 work = sys.argv[1]
 ticks = int(sys.argv[2])
 os.makedirs(work + '/data/gps', exist_ok=True)
@@ -73,7 +71,32 @@ open(work + '/data/gps/mtkgps.dat', 'wb').write(bytes((i * 3) & 0xFF for i in ra
 open(work + '/data/gps/cache.dat', 'wb').write(bytes((i * 7) & 0xFF for i in range(28960)))
 
 # Engine download image: 61440 bytes, the size the recording transfers.
-open(work + '/download.bin', 'wb').write(bytes((i * 11 + 1) & 0xFF for i in range(61440)))
+# It sits at an offset inside a bigger file, as in the stock library, and
+# the daemon checks its hash.  Chunk 17 gets 20 extra 0xAA bytes, so the
+# daemon must split it in halves, as libmnl splits the phone's chunk 17.
+image = bytearray((i * 11 + 1) & 0xFF for i in range(61440))
+for k in range(20):
+    image[16 * 1400 + 60 * k + 3] = 0xAA
+image = bytes(image)
+esc = [sum(1 for b in image[c * 1400:(c + 1) * 1400] if b in (0xAA, 0xDE)) for c in range(44)]
+assert [c for c in range(44) if esc[c] >= 14] == [16], esc
+
+# Configuration tables in libmnl's layout (made-up numbers): rows, clock
+# thresholds, the listed clocks, three small tables, the image header.
+import struct
+tab = bytearray((i * 7 + 3) & 0xFF for i in range(720))
+tab += struct.pack('<10I', 10000000, 13000000, 15000000, 18000000, 22000000,
+                   26000000, 30000000, 36000000, 44000000, 48000000)
+tab += struct.pack('<5f', 26000000.0, 13000000.0, 30000000.0, 15000000.0, 18000000.0)
+tab += struct.pack('<15H', *range(101, 116)) + bytes(2)
+tab += bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+assert len(tab) == 820
+svo = bytes((i * 5) % 32 + 1 for i in range(32))
+open(work + '/download.bin', 'wb').write(bytes(100) + image + bytes(50) + tab + svo)
+image_sha = hashlib.sha256(image).hexdigest()
+tab_sha = hashlib.sha256(tab).hexdigest()
+svo_sha = hashlib.sha256(svo).hexdigest()
+tab_off = 100 + len(image) + 50
 
 conf = """# Test configuration for the mnld harness.
 chip.dev = /dev/stpgps
@@ -86,11 +109,19 @@ data.dir = {work}/data/gps
 hal.socket_dir = {work}/sock
 agps.socket_dir = {work}/sock
 chip.download_file = {work}/download.bin
+chip.download_offset = 100
+chip.download_size = 61440
+chip.download_sha256 = {image_sha}
+chip.config_table_offset = {tab_off}
+chip.config_table_sha256 = {tab_sha}
+chip.sv_order_offset = {svo_off}
+chip.sv_order_sha256 = {svo_sha}
 chip.ticks_max = {ticks}
 chip.tick_ms = 100
 
 log.verbose = 1
-""".format(work=work, ticks=ticks)
+""".format(work=work, ticks=ticks, image_sha=image_sha, tab_off=tab_off,
+           tab_sha=tab_sha, svo_off=tab_off + 820, svo_sha=svo_sha)
 open(work + '/gnss.conf', 'w').write(conf)
 PY
 [ -f "$1/gnss.conf" ] || { echo "world setup failed"; exit 1; }

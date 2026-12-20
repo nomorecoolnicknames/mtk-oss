@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The chip side of mnld: the power-on handshake, the frames the stock daemon
-// sends and the frame decoder for everything the chip sends back.
+// The chip side of mnld: the power-on handshake, the frames libmnl sends
+// (payloads from mnld_frames.c) and the decoder for what the chip sends back.
 // SPEC.md sections 1, 2 and 7.
 
 #include "mnld.h"
+#include "sha256.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
-#include <stdlib.h>
 
 /* The three numeric ioctls the stock daemon issues on /dev/stpgps, in this
  * order (stp_chrdev_gps.c:46-51, recording).  They are plain commands, not
@@ -198,91 +200,134 @@ int mnld_chip_read_frame(mnld_state_t *st, int timeout_ms,
     }
 }
 
-/* The start-up configuration frame.  The recorded frame is 106 bytes whose
- * fields come from the NVRAM record and from the engine's own state; the
- * layout is not recovered (SPEC.md section 7.2), so the payload is zero except
- * for the two fields that are known: the format version at offset 0 and the
- * zero terminator of the aiding strings.  Sending a full-size frame with
- * zeroed unknown fields is a deliberate, documented difference: it keeps the
- * frame structure the chip expects without inventing values. */
+/* The start-up configuration frame as libmnl's func_521c builds it
+ * (mnld_frames.c); without NVRAM record or tables its clock fields stay 0. */
 int mnld_chip_boot_config(mnld_state_t *st, uint32_t elapsed_ms)
 {
     uint8_t payload[MNLD_CFG_LEN];
-    memset(payload, 0, sizeof(payload));
     (void)elapsed_ms;
+    /* GNSS mode 3 (GPS + GLONASS) for chip 0x0321, from its key at 0x5330-0x598c */
+    if (mnld_build_cfg(&st->tab, &st->nv, 3, (uint16_t)st->nfrag, payload) != 0)
+        mnld_log(&st->cfg, "config frame: clock fields missing (NVRAM or tables)");
     return mnld_chip_send(st, MNLD_CFG_CMD, payload, sizeof(payload));
 }
 
-/* The engine download: numbered fragments of at most MNLD_DOWNLOAD_MAX bytes,
- * each answered with a 0x32.  The recording has 45 fragments carrying 61440
- * bytes; the image itself is opaque and its source is unknown, so it comes
- * from a file the device configuration names. */
+/* The engine download in libmnl's fragments (mnld_frag_plan), each with its
+ * LE16 number and answered by the chip with 0x32. */
 int mnld_chip_download(mnld_state_t *st, const uint8_t *image, size_t len)
 {
-    if (!image || !len)
+    if (!image || !len || st->nfrag <= 0)
         return 0;
     size_t off = 0;
-    uint16_t seq = 1;
-    while (off < len) {
-        size_t chunk = len - off;
-        if (chunk > (size_t)st->cfg.download_max)
-            chunk = (size_t)st->cfg.download_max;
-        uint8_t *payload = malloc(chunk + MNLD_DOWNLOAD_SEQ);
-        if (!payload)
-            return -1;
+    uint8_t *payload = malloc(MNLD_DOWNLOAD_SEQ + 1408);
+    if (!payload)
+        return -1;
+    for (int i = 0; i < st->nfrag && off < len; i++) {
+        uint16_t seq = (uint16_t)(i + 1);
+        size_t chunk = st->frag[i];
+        if (chunk > 1408 || off + chunk > len)
+            break;
         payload[0] = (uint8_t)(seq & 0xFF);
         payload[1] = (uint8_t)(seq >> 8);
         memcpy(payload + MNLD_DOWNLOAD_SEQ, image + off, chunk);
-        int rc = mnld_chip_send(st, MNLD_DOWNLOAD_CMD, payload,
-                                chunk + MNLD_DOWNLOAD_SEQ);
-        free(payload);
-        if (rc != 0)
+        if (mnld_chip_send(st, MNLD_DOWNLOAD_CMD, payload, chunk + MNLD_DOWNLOAD_SEQ) != 0) {
+            free(payload);
             return -1;
+        }
+        /* The stock daemon sends the next fragment only after the echo. */
+        mnld_chip_wait(st, 0x32, seq, MNLD_ANSWER_MS);
         off += chunk;
-        seq++;
     }
+    free(payload);
     return 0;
 }
 
-/* One 1 Hz cycle: the frame group the recording shows written as a single
- * 199-byte buffer, in this order.  Payload contents are unknown except for
- * the command ids and sizes (SPEC.md section 7.2). */
-int mnld_chip_periodic(mnld_state_t *st, uint32_t elapsed_ms)
+/* 0x05 with a subcommand and one 32-bit argument (func_91a6c, n = 2). */
+int mnld_chip_sub(mnld_state_t *st, uint8_t sub, uint32_t arg)
 {
-    static const struct {
-        uint8_t cmd;
-        uint8_t len;
-    } group[] = {
-        {0x00, 4}, {0x01, 17}, {0x03, 2}, {0x03, 94},
-        {0x08, MNLD_CFG_SMALL_LEN}, {MNLD_TICK_CMD, 0}, {0x05, 2},
-    };
-    uint8_t buf[256];
-    size_t used = 0;
-    uint8_t payload[128];
+    uint8_t p[5];
+    mnld_build_sub(sub, arg, p);
+    return mnld_chip_send(st, 0x05, p, sizeof(p));
+}
 
-    st->tick_count++;
-    memset(payload, 0, sizeof(payload));
+/* A two-byte frame: one byte and a zero (05/2, 08/2). */
+int mnld_chip_simple(mnld_state_t *st, uint8_t cmd, uint8_t b0)
+{
+    uint8_t p[2] = {b0, 0x00};
+    return mnld_chip_send(st, cmd, p, sizeof(p));
+}
+
+/* The frame group of one engine cycle (func_10a68, tail at 0x114e0), one
+ * write; the first group, after the download, adds 04/28 and 08/4. */
+int mnld_chip_periodic(mnld_state_t *st, int first)
+{
+    uint8_t buf[512];
+    size_t used = 0;
+    uint8_t p00[4], p01[17], p03a[2] = {0, 0}, p03b[94], p04[28];
+    static const uint8_t p0810[10] = {0x06, 0x00, 0x10, 0xa8, 0xe8, 0x03,
+                                      0xff, 0xff, 0xff, 0xff}; /* 0x10dc0-0x10e16 */
+    static const uint8_t p084[4] = {0x10, 0x00, 0x10, 0x00};  /* 0x10e94 */
+    static const uint8_t p052[2] = {0x29, 0x00};              /* 0x114f2 */
+
+    /* 00/4: last 0x2c tick + 1000 ms (0x10d7a), one period on if the chip was quiet */
+    pthread_mutex_lock(&st->lock);
+    uint32_t v = st->chip_tick + 1000u;
+    if (!first && (int32_t)(v - st->tick_sent) <= 0)
+        v = st->tick_sent + 1000u;
+    st->tick_sent = v;
+    pthread_mutex_unlock(&st->lock);
+    chip_wr_split32(p00, v); /* func_919b8: two halfwords, high first */
+
+    struct timespec ts;
+    int tv = clock_gettime(CLOCK_REALTIME, &ts) == 0;
+    mnld_build_time((double)ts.tv_sec + ts.tv_nsec / 1e9, tv, p01);
+    if (mnld_build_svlist(&st->tab, p03b) != 0 && first)
+        mnld_log(&st->cfg, "03/94: no search order table, PRNs in ascending order");
+    memset(p04, 0xff, sizeof(p04)); /* func_914e0 */
+
+    const struct {
+        uint8_t cmd;
+        const uint8_t *p;
+        uint8_t len;
+        int only_first;
+    } group[] = {
+        {0x00, p00, 4, 0},     {0x01, p01, 17, 0},   {0x03, p03a, 2, 0},
+        {0x03, p03b, 94, 0},   {0x04, p04, 28, 1},   {0x08, p0810, 10, 0},
+        {0x08, p084, 4, 1},    {MNLD_TICK_CMD, NULL, 0, 0}, {0x05, p052, 2, 0},
+    };
+    unsigned sent = 0;
     for (size_t i = 0; i < sizeof(group) / sizeof(group[0]); i++) {
-        uint8_t body[94];
-        memset(body, 0, sizeof(body));
-        if (group[i].len == 4) {
-            /* 32-bit millisecond counter: the only field of the 0x00 frame
-             * that changes every cycle in the recording. */
-            body[0] = (uint8_t)(elapsed_ms);
-            body[1] = (uint8_t)(elapsed_ms >> 8);
-            body[2] = (uint8_t)(elapsed_ms >> 16);
-            body[3] = (uint8_t)(elapsed_ms >> 24);
-        }
-        int n = chip_encode_frame(group[i].cmd, body, group[i].len, buf + used,
+        if (group[i].only_first && !first)
+            continue;
+        int n = chip_encode_frame(group[i].cmd, group[i].p, group[i].len, buf + used,
                                   sizeof(buf) - used);
         if (n < 0)
             return -1;
         used += (size_t)n;
+        sent++;
     }
     if (write_all(st->chip_fd, buf, used) != 0)
         return -1;
-    st->tx_frames += sizeof(group) / sizeof(group[0]);
+    st->tx_frames += sent;
+    if (!first)
+        st->tick_count++;
     return 0;
+}
+
+/* After the chip has answered the post-download 05/5: the engine start in
+ * libmnl's order, then the first cycle group. */
+int mnld_chip_burst(mnld_state_t *st)
+{
+    /* 05/9 subcommand 10, two zero words (0x112e4) */
+    uint8_t p9[9] = {0x0a, 0, 0, 0, 0, 0, 0, 0, 0};
+    int rc = mnld_chip_send(st, 0x05, p9, sizeof(p9));
+    rc |= mnld_chip_sub(st, 0x32, 0); /* 0x79b1e */
+    rc |= mnld_chip_sub(st, 0x36, 0); /* 0x79254: state byte == 1 */
+    rc |= mnld_chip_sub(st, 0x2a, 0); /* 0x781d8: func_4b750 */
+    rc |= mnld_chip_sub(st, 0x34, 1); /* 0x4f6e6 */
+    rc |= mnld_chip_sub(st, 0x15, 2); /* 0x1135a */
+    rc |= mnld_chip_periodic(st, 1);
+    return rc ? -1 : 0;
 }
 
 /* The recorded daemon opens and reads the state attribute once per cycle
@@ -302,8 +347,8 @@ int mnld_chip_state_read(mnld_state_t *st)
 
 int mnld_chip_stop(mnld_state_t *st)
 {
-    uint8_t payload[2] = {MNLD_STOP_SUB, 0x00};
-    return mnld_chip_send(st, MNLD_STOP_CMD, payload, sizeof(payload));
+    /* 05/2 "04 00", as libmnl ends a session (0x62c2, 0x68de, 0x19816) */
+    return mnld_chip_simple(st, MNLD_STOP_CMD, MNLD_STOP_SUB);
 }
 
 /* End of an epoch: solve from this epoch's channels and the ephemerides
@@ -362,8 +407,21 @@ static void nav_block(mnld_state_t *st, const uint8_t *payload, size_t len,
  * daemon consumes the epoch frames (0x28, 0x29, 0x2c) and the navigation
  * words (0x2b).  After the download the payloads arrive obfuscated, as
  * libmnl's func_958e undoes them (SPEC.md 5.5). */
+/* Wait until the receive thread has counted count frames of cmd. */
+int mnld_chip_wait(mnld_state_t *st, uint8_t cmd, unsigned count, int timeout_ms)
+{
+    for (int t = 0; t < timeout_ms; t++) {
+        if (st->rx_count[cmd] >= count)
+            return 0;
+        usleep(1000);
+    }
+    mnld_log(&st->cfg, "no 0x%02x answer (%u of %u)", cmd, st->rx_count[cmd], count);
+    return -1;
+}
+
 void mnld_chip_dispatch(mnld_state_t *st, const chip_frame_view_t *view)
 {
+    st->rx_count[view->cmd]++;
     uint8_t clear[CHIP_MSG_MAX_BYTES];
     const uint8_t *payload = view->payload;
     if (st->rx_obfuscated && view->payload_len <= sizeof(clear)) {
@@ -406,6 +464,7 @@ void mnld_chip_dispatch(mnld_state_t *st, const chip_frame_view_t *view)
         break;
     case 0x2C:
         pthread_mutex_lock(&st->lock);
+        st->chip_tick = chip_epoch_tick_ms(0x2C, payload, view->payload_len);
         epoch_close(st);
         pthread_mutex_unlock(&st->lock);
         break;
@@ -413,6 +472,85 @@ void mnld_chip_dispatch(mnld_state_t *st, const chip_frame_view_t *view)
         /* Received and validated; not consumed. */
         break;
     }
+}
+
+/* want bytes at off of path (the phone's libmnl.so), checked against a
+ * SHA-256 when one is given so another library version is rejected. */
+static uint8_t *read_region(const mnld_cfg_t *cfg, const char *what, const char *path,
+                            long off, size_t want, const char *sha, size_t *got)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        mnld_log(cfg, "%s: %s: %s", what, path, strerror(errno));
+        return NULL;
+    }
+    uint8_t *buf = malloc(want);
+    ssize_t n = buf ? pread(fd, buf, want, (off_t)off) : -1;
+    close(fd);
+    if (n <= 0) {
+        mnld_log(cfg, "%s: short read from %s", what, path);
+        free(buf);
+        return NULL;
+    }
+    if (sha && sha[0]) {
+        uint8_t md[32];
+        char hex[65];
+        sha256(buf, (size_t)n, md);
+        for (int i = 0; i < 32; i++)
+            snprintf(hex + 2 * i, 3, "%02x", md[i]);
+        if (strcasecmp(hex, sha) != 0) {
+            mnld_log(cfg, "%s: hash %.16s does not match, skipped", what, hex);
+            free(buf);
+            return NULL;
+        }
+    }
+    *got = (size_t)n;
+    return buf;
+}
+
+static void read_image(const mnld_cfg_t *cfg, uint8_t **image, size_t *image_len)
+{
+    size_t want = cfg->download_size ? (size_t)cfg->download_size : (1u << 20);
+    size_t n = 0;
+    uint8_t *buf = read_region(cfg, "download", cfg->download_file, cfg->download_offset,
+                               want, cfg->download_sha256, &n);
+    if (buf && cfg->download_size && n != want) {
+        mnld_log(cfg, "download: short read from %s", cfg->download_file);
+        free(buf);
+        return;
+    }
+    *image = buf;
+    *image_len = buf ? n : 0;
+}
+
+static void read_tables(mnld_state_t *st)
+{
+    const mnld_cfg_t *cfg = &st->cfg;
+    const char *file = cfg->tables_file[0] ? cfg->tables_file : cfg->download_file;
+    size_t n = 0;
+    uint8_t *b;
+    if (!file[0])
+        return;
+    if (cfg->config_table_offset &&
+        (b = read_region(cfg, "config table", file, cfg->config_table_offset,
+                         MNLD_TAB_CONFIG_SIZE, cfg->config_table_sha256, &n))) {
+        if (n == MNLD_TAB_CONFIG_SIZE) {
+            memcpy(st->tab.clock, b, n);
+            st->tab.clock_ok = 1;
+        }
+        free(b);
+    }
+    if (cfg->sv_order_offset &&
+        (b = read_region(cfg, "search order", file, cfg->sv_order_offset,
+                         MNLD_TAB_SV_ORDER_SIZE, cfg->sv_order_sha256, &n))) {
+        if (n == MNLD_TAB_SV_ORDER_SIZE) {
+            memcpy(st->tab.sv_order, b, n);
+            st->tab.sv_order_ok = 1;
+        }
+        free(b);
+    }
+    mnld_log(cfg, "tables: config %s, search order %s", st->tab.clock_ok ? "read" : "missing",
+             st->tab.sv_order_ok ? "read" : "missing");
 }
 
 /* Read the cached navigation data and the calibration block the stock daemon
@@ -426,12 +564,14 @@ int mnld_chip_read_aiding(mnld_state_t *st, uint8_t **image, size_t *image_len)
     /* The 52-byte NVRAM record: field 0 is the DSP device path. */
     int fd = open(st->cfg.nvram_file, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        uint8_t rec[52];
+        uint8_t rec[MNLD_NVRAM_LEN];
         ssize_t n = read(fd, rec, sizeof(rec));
         close(fd);
-        if (n == (ssize_t)sizeof(rec))
-            mnld_log(&st->cfg, "nvram: 52-byte GPS record read");
-        else
+        if (n == (ssize_t)sizeof(rec)) {
+            mnld_nvram_parse(rec, sizeof(rec), &st->nv);
+            mnld_log(&st->cfg, "nvram: tcxo %u Hz, lna mode %u", st->nv.tcxo_hz,
+                     st->nv.lna_mode);
+        } else
             mnld_log(&st->cfg, "nvram: short record (%zd bytes)", n);
     } else {
         mnld_log(&st->cfg, "nvram: %s: %s", st->cfg.nvram_file,
@@ -447,24 +587,16 @@ int mnld_chip_read_aiding(mnld_state_t *st, uint8_t **image, size_t *image_len)
         close(fd);
     }
 
-    if (st->cfg.download_file[0]) {
-        fd = open(st->cfg.download_file, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            uint8_t *buf = malloc(1u << 20);
-            if (buf) {
-                ssize_t n = read(fd, buf, 1u << 20);
-                if (n > 0) {
-                    *image = buf;
-                    *image_len = (size_t)n;
-                } else {
-                    free(buf);
-                }
-            }
-            close(fd);
-        } else {
-            mnld_log(&st->cfg, "download: %s: %s", st->cfg.download_file,
-                     strerror(errno));
-        }
+    if (st->cfg.download_file[0])
+        read_image(&st->cfg, image, image_len);
+    read_tables(st);
+    if (st->cfg.chip_id != MNLD_CHIP_ID)
+        mnld_log(&st->cfg, "chip id %#x: frames are derived for %#x only", st->cfg.chip_id,
+                 MNLD_CHIP_ID);
+    if (*image) {
+        st->nfrag = mnld_frag_plan(*image, *image_len, st->frag, MNLD_FRAG_MAX);
+        if (st->nfrag < 0)
+            st->nfrag = 0;
     }
     return 0;
 }

@@ -9,7 +9,8 @@
 //   open /dev/gps
 //   cached navigation data (ARC.BIN, mtkgps.dat, cache.dat), state "2"
 //   tty probe, start-up configuration frame, engine download
-//   stop subcommand, then the 1 Hz frame group, NMEA and the HAL socket
+//   05/5, and after the chip's 0x2c the engine start burst
+//   then one frame group per chip epoch (0x2c), NMEA and the HAL socket
 //
 // Shutdown reverses it: stop subcommand, close /dev/gps, close /dev/stpgps,
 // pwrctl "0", state "0", last HAL message.
@@ -31,16 +32,59 @@
 
 static volatile sig_atomic_t g_stop;
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
+/* Optional log file (log.file), cut back to empty when it passes log.file_max. */
+static FILE *g_logf;
+static long g_logf_max;
+
+static void log_file_open(const mnld_cfg_t *cfg)
+{
+    if (!cfg->log_file[0])
+        return;
+    g_logf = fopen(cfg->log_file, "ae");
+    g_logf_max = cfg->log_file_max;
+    if (g_logf)
+        setvbuf(g_logf, NULL, _IOLBF, 0);
+}
+
 void mnld_log(const mnld_cfg_t *cfg, const char *fmt, ...)
 {
     va_list ap;
+    if (cfg && !cfg->verbose)
+        return;
     va_start(ap, fmt);
-    if (!cfg || cfg->verbose) {
-        fprintf(stderr, "mnld: ");
-        vfprintf(stderr, fmt, ap);
-        fprintf(stderr, "\n");
-    }
+    fprintf(stderr, "mnld: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
     va_end(ap);
+#ifdef __ANDROID__
+    va_start(ap, fmt);
+    __android_log_vprint(ANDROID_LOG_INFO, "mnld", fmt, ap);
+    va_end(ap);
+#endif
+    if (g_logf) {
+        if (g_logf_max > 0 && ftell(g_logf) > g_logf_max) {
+            FILE *f = freopen(NULL, "we", g_logf);
+            if (!f) {
+                g_logf = NULL;
+                return;
+            }
+            g_logf = f;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm tm;
+        localtime_r(&ts.tv_sec, &tm);
+        fprintf(g_logf, "%02d-%02d %02d:%02d:%02d ", tm.tm_mon + 1, tm.tm_mday,
+                tm.tm_hour, tm.tm_min, tm.tm_sec);
+        va_start(ap, fmt);
+        vfprintf(g_logf, fmt, ap);
+        va_end(ap);
+        fputc('\n', g_logf);
+    }
 }
 
 static void on_signal(int sig)
@@ -71,7 +115,7 @@ static void config_load(mnld_cfg_t *cfg, const char *conf_path)
     snprintf(cfg->gps_dir, sizeof(cfg->gps_dir), "/data/misc/gps");
     snprintf(cfg->sock_dir, sizeof(cfg->sock_dir), "/data/gps_mnl");
     snprintf(cfg->agps_dir, sizeof(cfg->agps_dir), "/data/agps_supl");
-    cfg->download_max = MNLD_DOWNLOAD_MAX;
+    cfg->chip_id = MNLD_CHIP_ID;
     cfg->tick_ms = 1000;
     cfg->rx_buffer = 512;
 
@@ -100,11 +144,26 @@ static void config_load(mnld_cfg_t *cfg, const char *conf_path)
         snprintf(cfg->agps_dir, sizeof(cfg->agps_dir), "%s", s);
     if ((s = mtkoss_config_str(c, "chip.download_file", NULL)))
         snprintf(cfg->download_file, sizeof(cfg->download_file), "%s", s);
-    cfg->download_max = (int)mtkoss_config_int(c, "chip.download_max", 1402);
+    cfg->download_offset = mtkoss_config_int(c, "chip.download_offset", 0);
+    cfg->download_size = mtkoss_config_int(c, "chip.download_size", 0);
+    if ((s = mtkoss_config_str(c, "chip.download_sha256", NULL)))
+        snprintf(cfg->download_sha256, sizeof(cfg->download_sha256), "%s", s);
+    if ((s = mtkoss_config_str(c, "chip.tables_file", NULL)))
+        snprintf(cfg->tables_file, sizeof(cfg->tables_file), "%s", s);
+    cfg->config_table_offset = mtkoss_config_int(c, "chip.config_table_offset", 0);
+    if ((s = mtkoss_config_str(c, "chip.config_table_sha256", NULL)))
+        snprintf(cfg->config_table_sha256, sizeof(cfg->config_table_sha256), "%s", s);
+    cfg->sv_order_offset = mtkoss_config_int(c, "chip.sv_order_offset", 0);
+    if ((s = mtkoss_config_str(c, "chip.sv_order_sha256", NULL)))
+        snprintf(cfg->sv_order_sha256, sizeof(cfg->sv_order_sha256), "%s", s);
+    cfg->chip_id = (int)mtkoss_config_int(c, "chip.id", MNLD_CHIP_ID);
     cfg->tick_ms = (int)mtkoss_config_int(c, "chip.tick_ms", 1000);
     cfg->ticks_max = (int)mtkoss_config_int(c, "chip.ticks_max", 0);
     cfg->rx_buffer = (int)mtkoss_config_int(c, "chip.rx_buffer", 512);
     cfg->verbose = mtkoss_config_bool(c, "log.verbose", 1);
+    if ((s = mtkoss_config_str(c, "log.file", NULL)))
+        snprintf(cfg->log_file, sizeof(cfg->log_file), "%s", s);
+    cfg->log_file_max = mtkoss_config_int(c, "log.file_max", 1048576);
     mtkoss_config_free(c);
 }
 
@@ -196,6 +255,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     setvbuf(stderr, NULL, _IOLBF, 0);
+    log_file_open(&st.cfg);
 
     uint32_t t0 = now_ms();
 
@@ -233,49 +293,73 @@ int main(int argc, char **argv)
 
     /* 5. the chip conversation, in the recorded order: probe, the start-up
      * configuration frame, probe, the engine download, probe, the subcommand. */
+    /* The driver has no poll and its read blocks, so a thread reads from the
+     * start, as the stock daemon does: the chip answers the configuration and
+     * every download fragment, and stays silent if nobody is reading. */
+    pthread_t rx;
+    struct rx_arg ra = {&st};
+    pthread_create(&rx, NULL, rx_thread, &ra);
+
     mnld_chip_tty_probe(&st);
     mnld_chip_boot_config(&st, now_ms() - t0);
     mnld_chip_tty_probe(&st);
     if (image) {
-        mnld_log(&st.cfg, "download: %zu bytes in %zu-byte fragments", image_len,
-                 (size_t)st.cfg.download_max);
+        mnld_log(&st.cfg, "download: %zu bytes in %d fragments", image_len, st.nfrag);
         mnld_chip_download(&st, image, image_len);
         free(image);
     } else {
         mnld_log(&st.cfg, "download: no image configured, skipped");
     }
     mnld_chip_tty_probe(&st);
-    {
-        /* The stop-subcommand frame the recording sends right after the
-         * download (0x05, five payload bytes, contents not recovered). */
-        uint8_t sub[5] = {0, 0, 0, 0, 0};
-        mnld_chip_send(&st, 0x05, sub, sizeof(sub));
-    }
-
-    /* From here on the chip obfuscates every payload (libmnl stops skipping
-     * func_958e once the download is done, SPEC.md 5.5). */
+    /* 05/5 subcommand 50, argument 1, right after the download (0x19db8).
+     * From its answer on the chip obfuscates every payload (SPEC.md 5.5). */
+    pthread_mutex_lock(&st.lock);
+    uint32_t seen = st.epochs_closed;
+    pthread_mutex_unlock(&st.lock);
     st.rx_obfuscated = 1;
-    pthread_t rx;
-    struct rx_arg ra = {&st};
-    pthread_create(&rx, NULL, rx_thread, &ra);
+    mnld_chip_sub(&st, 0x32, 1);
+    mnld_chip_wait(&st, 0x2c, 1, MNLD_ANSWER_MS);
+    /* The receive thread counts a frame before it stores the 0x2c tick. */
+    for (int i = 0; i < 50; i++) {
+        pthread_mutex_lock(&st.lock);
+        uint32_t closed = st.epochs_closed;
+        pthread_mutex_unlock(&st.lock);
+        if (closed != seen) {
+            seen = closed;
+            break;
+        }
+        usleep(1000);
+    }
+    mnld_chip_burst(&st);
 
-    uint32_t next_tick = now_ms();
+    /* libmnl runs one engine cycle per chip epoch: each 0x2c brings one frame
+     * group.  A quiet chip still gets one every tick_ms * 1.5. */
+    uint32_t last_group = now_ms();
+    int sent_082 = 0;
     while (!g_stop) {
         uint32_t now = now_ms();
-        if ((int32_t)(now - next_tick) >= 0) {
-            /* One cycle, in the recorded order: frame group, NMEA to the HAL,
-             * state attribute read back. */
-            mnld_chip_periodic(&st, now - t0);
+        pthread_mutex_lock(&st.lock);
+        uint32_t closed = st.epochs_closed;
+        pthread_mutex_unlock(&st.lock);
+        if (closed != seen ||
+            now - last_group >= (uint32_t)st.cfg.tick_ms + (uint32_t)st.cfg.tick_ms / 2) {
+            seen = closed;
+            last_group = now;
+            /* One cycle: frame group, NMEA to the HAL, state read back. */
+            mnld_chip_periodic(&st, 0);
+            /* 08/2 "18 00" once, after the first cycle (0x67bc) */
+            if (!sent_082) {
+                mnld_chip_simple(&st, 0x08, 0x18);
+                sent_082 = 1;
+            }
             mnld_nmea_emit(&st, now - t0);
             mnld_chip_state_read(&st);
-            next_tick += (uint32_t)st.cfg.tick_ms;
         }
         if (mnld_hal_poll(&st, 20) < 0)
             break;
         if (st.cfg.ticks_max && st.tick_count >= (uint32_t)st.cfg.ticks_max)
             break;
     }
-
     /* HAL messages still queued are handled before the shutdown, so a slow
      * cycle cannot drop them. */
     while (mnld_hal_poll(&st, 0) > 0) {

@@ -257,7 +257,8 @@ static void *replay_thread(void *arg)
                 break;
             }
             case 0x05:
-                if (v.payload_len == 5) {
+                /* Only the 05/5 after the download is answered, as recorded. */
+                if (v.payload_len == 5 && !g_obfuscate) {
                     g_obfuscate = 1;
                     uint8_t reply[44];
                     memset(reply, 0, sizeof(reply));

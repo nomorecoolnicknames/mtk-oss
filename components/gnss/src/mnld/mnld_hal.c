@@ -12,6 +12,7 @@
 #include "mnld.h"
 
 #include <errno.h>
+#include <grp.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <unistd.h>
 #include <unistd.h>
 
 #define MNLD_HAL2MNLD "hal2mnld"
@@ -92,7 +94,17 @@ int mnld_hal_open(mnld_state_t *st)
                  strerror(errno));
         return -1;
     }
-    st->hal_peer = bind_socket(st->cfg.sock_dir, MNLD_MNLD2HAL);
+    /* The HAL runs as another user: give the socket the stock mode and group
+     * (0660, inet) or its datagrams are refused. */
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (sock_path(path, sizeof(path), st->cfg.sock_dir, MNLD_HAL2MNLD) == 0) {
+        struct group *gr = getgrnam("inet");
+        if (chmod(path, 0660) != 0 || (gr && chown(path, (uid_t)-1, gr->gr_gid) != 0))
+            mnld_log(&st->cfg, "hal: %s: mode/group: %s", path, strerror(errno));
+    }
+    /* mnld2hal belongs to the HAL, which binds it; binding it here would
+     * unlink the HAL's socket and cut it off.  Only send to it. */
+    st->hal_peer = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (st->hal_peer < 0) {
         mnld_log(&st->cfg, "hal: %s/%s: %s", st->cfg.sock_dir, MNLD_MNLD2HAL,
                  strerror(errno));
@@ -114,7 +126,6 @@ void mnld_hal_close(mnld_state_t *st)
         st->hal_peer = -1;
     }
     unlink_if_socket(st->cfg.sock_dir, MNLD_HAL2MNLD);
-    unlink_if_socket(st->cfg.sock_dir, MNLD_MNLD2HAL);
 }
 
 /* Send one buffered message: the id at offset 0, the body after it, and the

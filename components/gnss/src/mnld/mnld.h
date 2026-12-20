@@ -7,8 +7,8 @@
 // sockets the HAL talks to.  SPEC.md sections 7 and 8 are the contract.
 //
 // The engine behind /dev/stpgps is closed: this daemon speaks its frame
-// format (chip_stream.h), reproduces the start-up and the 1 Hz cycle the stock
-// daemon was recorded sending, decodes everything the chip sends back, and
+// format (chip_stream.h), builds the start-up and the 1 Hz cycle the way the
+// stock libmnl.so builds them (mnld_frames.c), decodes what the chip sends, and
 // turns the per-channel measurements and the navigation words into a
 // position (gnss_fix.c).  It reports a fix only when its own solution from the
 // chip's data passes the checks there; otherwise the NMEA stays "no fix".
@@ -37,10 +37,41 @@
 #define MNLD_CFG_WORD_LEN 4
 #define MNLD_DOWNLOAD_CMD 0x0C
 #define MNLD_DOWNLOAD_SEQ 2      /* LE16 sequence number at payload offset 0 */
-#define MNLD_DOWNLOAD_MAX 1402   /* largest recorded fragment payload */
+#define MNLD_ANSWER_MS 1000      /* longest wait for a chip answer */
 #define MNLD_TICK_CMD 0x1C
 #define MNLD_STOP_CMD 0x05
-#define MNLD_STOP_SUB 0x02
+#define MNLD_STOP_SUB 0x04      /* 05/2 "04 00" at the end of a session */
+#define MNLD_FRAG_MAX 128       /* download fragments, halves included */
+#define MNLD_NVRAM_LEN 52
+#define MNLD_CHIP_ID 0x0321     /* the combo chip the frames were derived for */
+
+/* Byte layout of the configuration tables read from libmnl.so
+ * (chip.config_table_*): ten 72-byte rows, ten u32 thresholds, five float
+ * clocks, three u16[5], two spare bytes, then the 8-byte header of the engine
+ * image, which ends where the image starts. */
+#define MNLD_TAB_ROWS 0
+#define MNLD_TAB_THRESH 720
+#define MNLD_TAB_FREQ 760
+#define MNLD_TAB_A 780
+#define MNLD_TAB_B 790
+#define MNLD_TAB_C 800
+#define MNLD_TAB_HEAD 812
+#define MNLD_TAB_CONFIG_SIZE 820
+#define MNLD_TAB_SV_ORDER_SIZE 32
+
+/* The fields of the 52-byte NVRAM GPS record the frames use. */
+typedef struct {
+    uint32_t tcxo_hz;   /* offset 0x18 */
+    uint8_t lna_mode;   /* offset 0x21 */
+    int valid;
+} mnld_nvram_t;
+
+typedef struct {
+    uint8_t clock[MNLD_TAB_CONFIG_SIZE];
+    int clock_ok;
+    uint8_t sv_order[MNLD_TAB_SV_ORDER_SIZE];
+    int sv_order_ok;
+} mnld_tables_t;
 
 typedef struct {
     char chip_dev[MNLD_PATH_MAX];
@@ -53,11 +84,21 @@ typedef struct {
     char sock_dir[MNLD_PATH_MAX];
     char agps_dir[MNLD_PATH_MAX];
     char download_file[MNLD_PATH_MAX];
-    int download_max;
+    long download_offset;
+    long download_size;
+    char download_sha256[65];
+    char tables_file[MNLD_PATH_MAX];
+    long config_table_offset;
+    char config_table_sha256[65];
+    long sv_order_offset;
+    char sv_order_sha256[65];
+    int chip_id;
     int tick_ms;
     int ticks_max;      /* stop after this many cycles; 0 = run until signalled */
     int rx_buffer;
     int verbose;
+    char log_file[MNLD_PATH_MAX];
+    long log_file_max;
 } mnld_cfg_t;
 
 /* Channels of the epoch being received: 0x28 opens it, 0x29 adds one
@@ -79,6 +120,12 @@ typedef struct {
     uint8_t split_raw[8192];
     uint8_t split_payload[CHIP_SPLITTER_PAYLOAD_MAX];
     int rx_obfuscated;    /* chip payloads arrive obfuscated (after download) */
+    mnld_nvram_t nv;
+    mnld_tables_t tab;
+    uint16_t frag[MNLD_FRAG_MAX];
+    int nfrag;
+    uint32_t chip_tick;   /* receiver tick of the last 0x2c */
+    uint32_t tick_sent;   /* last value sent in 00/4 */
     mnld_epoch_t epoch;   /* being received */
     mnld_epoch_t last;    /* last complete epoch */
     gps_eph_builder_t nav[33];
@@ -94,6 +141,7 @@ typedef struct {
     uint32_t nmea_epochs_seen;
     int nmea_idle;
     pthread_mutex_t lock;
+    volatile unsigned rx_count[256]; /* frames received per command id */
     uint32_t rx_frames, tx_frames, decode_errors, dropped;
     uint32_t nmea_writes, tick_count;
 } mnld_state_t;
@@ -108,7 +156,10 @@ int mnld_chip_tty_probe(mnld_state_t *st);
 int mnld_chip_read_aiding(mnld_state_t *st, uint8_t **image, size_t *image_len);
 int mnld_chip_boot_config(mnld_state_t *st, uint32_t elapsed_ms);
 int mnld_chip_download(mnld_state_t *st, const uint8_t *image, size_t len);
-int mnld_chip_periodic(mnld_state_t *st, uint32_t elapsed_ms);
+int mnld_chip_periodic(mnld_state_t *st, int first);
+int mnld_chip_burst(mnld_state_t *st);
+int mnld_chip_sub(mnld_state_t *st, uint8_t sub, uint32_t arg);
+int mnld_chip_simple(mnld_state_t *st, uint8_t cmd, uint8_t b0);
 int mnld_chip_send(mnld_state_t *st, uint8_t cmd, const uint8_t *payload,
                    size_t len);
 int mnld_chip_read_frame(mnld_state_t *st, int timeout_ms,
@@ -116,6 +167,16 @@ int mnld_chip_read_frame(mnld_state_t *st, int timeout_ms,
 void mnld_chip_dispatch(mnld_state_t *st, const chip_frame_view_t *view);
 int mnld_chip_state_read(mnld_state_t *st);
 int mnld_chip_stop(mnld_state_t *st);
+int mnld_chip_wait(mnld_state_t *st, uint8_t cmd, unsigned count, int timeout_ms);
+
+/* mnld_frames.c */
+void mnld_nvram_parse(const uint8_t *rec, size_t len, mnld_nvram_t *nv);
+int mnld_frag_plan(const uint8_t *img, size_t len, uint16_t *lens, int max);
+int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, int gnss_mode,
+                   uint16_t nfrag, uint8_t out[MNLD_CFG_LEN]);
+void mnld_build_sub(uint8_t sub, uint32_t arg, uint8_t out[5]);
+void mnld_build_time(double utc, int valid, uint8_t out[17]);
+int mnld_build_svlist(const mnld_tables_t *tab, uint8_t out[94]);
 
 /* mnld_nmea.c */
 int mnld_nmea_open(mnld_state_t *st);

@@ -8,8 +8,8 @@ here says "works on the phone".
 
 | Blob | State | Why |
 |---|---|---|
-| `xbin/mnld` | **replaced** | `src/mnld/` does what the recording shows the stock daemon doing: power-on handshake, NVRAM and calibration reads, `/dev/gps`, three numeric ioctls, three termios probes, the start-up frame, the engine download, the post-download burst, the 1 Hz frame group with its NMEA write and `state` read, and the shutdown.  It decodes the measurement and navigation frames and computes its own GPS fix (`SPEC.md` §10).  Install it with `MTKOSS_COMPONENTS := ... gnss`. |
-| `lib/libmnl.so` | **keep closed** | The navigation engine.  This component does not load it and does not export its symbols; the differential tests call it to check the codec byte for byte.  Replacing it means replacing the measurement and ephemeris math inside it, which is the point of `ephemeris.c`/`pvt.c` — but that is not a drop-in library yet. |
+| `xbin/mnld` | **replaced** | `src/mnld/` does what the recording shows the stock daemon doing: power-on handshake, NVRAM and calibration reads, `/dev/gps`, three numeric ioctls, three termios probes, the start-up frame, the engine download, the engine start burst, one frame group per chip epoch with its NMEA write and `state` read, and the shutdown.  The frame payloads are built as libmnl builds them (`SPEC.md` §7.2).  It decodes the measurement and navigation frames and computes its own GPS fix (`SPEC.md` §10).  Install it with `MTKOSS_COMPONENTS := ... gnss`. |
+| `lib/libmnl.so` | **keep closed** | The navigation engine.  This component does not load it and does not export its symbols; the daemon reads the engine image and two tables out of it at run time (offsets and hashes in `gnss.conf`), and the differential tests call it to check the codec and the transmitted frames byte for byte.  Replacing it means replacing the measurement and ephemeris math inside it, which is the point of `ephemeris.c`/`pvt.c` — but that is not a drop-in library yet. |
 | `lib/hw/gps.<platform>.so`, `bin/mtk_agpsd`, `bin/slpd`, `bin/wifi2agps` | not this stream | Owned by `components/gps`; the daemon talks to the HAL socket only. |
 | kernel `/dev/stpgps` driver, WMT/STP | unchanged | Specified in `SPEC.md` §1; no kernel edits. |
 | legacy `gps.c` driver (sysfs + `/dev/gps`) | **built on this phone**, unchanged | The recording and the kernel config settle it (`SPEC.md` §1.6): `CONFIG_MTK_GPS_SUPPORT=y` selects `MTK_GPS`.  The daemon uses its `pwrctl`, `state` and `/dev/gps`. |
@@ -36,20 +36,29 @@ Proven by execution, in `tests/`, on a host without a phone:
    before the first frame, stop frame before power-down, `state` off last, the
    three ioctls in the order 11/10/9 with the values 3/0/1) is checked against
    the recording.
-4. **The emulated kernel answers what the real one answers.**  Each answer the
+4. **The frames are the stock library's.**  `tests/mnld_diff.sh` runs the
+   stock `mnld` + `libmnl.so` and the open daemon under the emulator with the
+   same synthetic NVRAM record, chip (id `0x0321`) and date.  The 70 frames
+   from `0x08`/106 through the download, the burst and the first cycle to
+   the first `0x08`/2 are byte for byte the same, except the `0x01`/17 time
+   field, which agrees within 3 s; `0x08`/106 is also the same for five
+   other TCXO frequencies and LNA modes.  The download split (two halves for
+   a chunk with 14 or more escaped bytes) and the fragment count follow from
+   the image, as in `func_521c`.
+5. **The emulated kernel answers what the real one answers.**  Each answer the
    test shim gives is cited against the kernel source in `AUDIT.md` §8, and one
    of them found a real defect: the three numeric ioctls return their value as
    the syscall's return code, not through the parameter, so the daemon had to
    read the return value.
 
-5. **The measurement path reads the chip's fields as libmnl does.**  The
+6. **The measurement path reads the chip's fields as libmnl does.**  The
    stock dispatcher and parser (`0x95c4`, `0x7b40`) are fed random `0x29` and
    `0x28` payloads and every field `chip_meas_decode` returns is found in the
    engine's records; the stock transmit-time function `0x34170`, the
    sync-level function `0x345f4` and the word parity check `0x83d14` give the
    same results as `src/` on thousands of random inputs
    (`tests/test_meas.c`).
-6. **Frames of a made-up sky give the made-up position.**  `tests/sky.c`
+7. **Frames of a made-up sky give the made-up position.**  `tests/sky.c`
    builds the frames a chip would send for a made-up receiver and 24 made-up
    orbits (obfuscated as the chip does).  Decoding them, building the
    ephemerides from the navigation words and solving gives the position within
@@ -58,24 +67,26 @@ Proven by execution, in `tests/`, on a host without a phone:
    satellites, without ephemerides or without code lock there is no fix.  The
    daemon test runs the same sky through the emulated chip and checks the GGA
    and RMC sentences.
-7. **The stock engine forms the same pseudoranges.**  Outside the test suite,
+8. **The stock engine forms the same pseudoranges.**  Outside the test suite,
    the whole stock engine (`mnld` + `libmnl.so` under the emulator) was fed
    the same kind of made-up sky; 385 pseudoranges read in it with a debugger
    agree with `(t_rx - t_tx) * c` from the decoded fields within 0.5 mm
    (`SPEC.md` §10.4).  The engine itself did not produce a fix in that run, so
    its position output was not compared.
-8. **The recording agrees, by counts.**  With the receive obfuscation undone,
+9. **The recording agrees, by counts.**  With the receive obfuscation undone,
    every recorded `0x29` block has a valid system byte, every `0x28` tick is
    1000 ms after the last, and every cycle's `0x2c` repeats it
    (`NOTES-recording.md` §3.5).  No recorded value is used or reproduced.
 
 Proven by reading only (the blob's disassembly, cited in `SPEC.md`): the
-`0x14..0x4d` payload maps, the frame builder/serialiser, the `0x08` start-up
-builder and the HAL message handlers.
+`0x14..0x4d` payload maps, the frame builder/serialiser and the HAL message
+handlers.
 
-Not proven: that the phone boots and fixes.  The frames the daemon sends carry
-zero-filled payloads where the recording does not reveal the fields
-(`SPEC.md` §9.1), so the chip may reject them.  The measurement units are the
+Not proven: that the phone boots and fixes.  The transmitted frames are the
+stock library's for the same inputs, but what most of their fields mean to
+the chip is not known, the per-satellite fields stay empty because the daemon
+does not run libmnl's tracking state, and whether the chip then tracks has
+not been seen.  The measurement units are the
 ones libmnl applies; that the real chip, with satellites in view, fills them so
 (and sends `0x2a`/`0x2b` navigation words the way libmnl reads them) has not
 been seen: the recording is indoors, where no channel reaches the
@@ -113,16 +124,18 @@ components/gnss/tests/run.sh /tmp/out-gnss
 ```
 
 `tests/run.sh` calls `tests/run_codec.sh` (codec/ephemeris/PVT, the
-measurement path against the stock functions, the made-up sky) and
+measurement path against the stock functions, the made-up sky),
 `tests/mnld.sh` (the daemon against the emulated chip, then again with the
-emulated chip tracking the made-up sky).  The second one needs
-`python3` for the world setup and the order checks, and no phone.
+emulated chip tracking the made-up sky) and `tests/mnld_diff.sh` (the
+daemon's frames against the stock `mnld` + `libmnl.so` from
+`MTKOSS_SYSROOT`, both on `tests/stock_shim.c`).  They need `python3` for
+the world setup and the checks, and no phone.
 
 ## What is only read in the disassembly
 
 - the payload maps of command ids `0x14..0x4d` and their destination offsets;
-- the `0x08`/106 start-up builder's field layout (the sizes are known, the
-  fields are not);
+- what the fields of the transmitted frames mean to the chip (`SPEC.md`
+  §7.2 has where each byte comes from, not why);
 - the meanings of the source addresses the stock daemon passes to its
   builders;
 - the HAL message handlers on the stock side of the sockets (the replacement
@@ -139,19 +152,20 @@ emulated chip tracking the made-up sky).  The second one needs
    the missing smoothing can make it noisier than the stock one, not biased.
 3. What `0x37`, `0x3b`, `0x41`, `0x4b`, `0x4d` carry in a session with
    navigation data (none appear indoors).
-4. The payload fields of the periodic frames (`0x00`, `0x01`, `0x03`, `0x04`,
-   `0x05`, `0x08`, `0x1c`) if the daemon's debug log names them, or a
-   disassembly of the builders.
+4. Whether the chip tracks with the empty per-satellite fields of `0x01`/17
+   (the recording indoors never shows them filled, so it has not been seen
+   either way).
 
 ## Risks on the first boot
 
-1. **Zero-filled payloads.**  The chip may ignore or reject the start-up
-   configuration frame and the 1 Hz group, so the engine may not produce
-   measurements.  Symptom: no chip frames at all after the first writes.  The
-   fix is a recording, not a code change.
-2. **The engine download is skipped** unless the device names an image
-   (`chip.download_file`).  The stock daemon downloads 61440 bytes at every
-   start; without them the engine may stay idle.
+1. **Library version.**  The image and the tables are read from
+   `/system/lib/libmnl.so` and checked by hash.  A different library version
+   fails the check: the download is skipped and the table fields of
+   `0x08`/106 are zero (logged as `hash ... does not match` and
+   `config frame: clock fields missing`).  The chip will then stay silent.
+2. **Chip id.**  The frames are derived for `persist.mtk.wcn.combo.chipid`
+   `0x0321` (`chip.id`).  Another chip needs another image, fragment count,
+   GNSS mode and list; the daemon logs it and sends the `0x0321` frames.
 3. **The HAL may not talk.**  The daemon binds `/data/gps_mnl/hal2mnld` and
    `mnld2hal`; if the running HAL expects the stock daemon's exact message set
    and timing, callbacks may not fire.  The daemon accepts both HAL encodings

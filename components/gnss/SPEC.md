@@ -769,42 +769,116 @@ Start, as one sequence (each item is one syscall or a small group of them):
 10. `write(state, "2")`.
 11. termios probe round: `TCGETS`, `TCSETS`, `TCFLSH` (all `ENOTTY`).
 12. Frame `0x08`/106; the chip answers `0x31`/10.
-13. Engine download: frames `0x0c`, 2-byte sequence + up to 1402 bytes each,
-    each answered by `0x32`/2.
+13. Engine download: frames `0x0c`, 2-byte sequence + 1400 or 700 bytes
+    (the last one the rest), each answered by `0x32`/2; 45 frames for the
+    61440-byte image (§7.2).
 14. termios probe round; frame `0x05`/5; answer `0x2c`/44.
-15. Post-download burst: `0x05`/9, `0x05`/5 ×5, `0x00`/4, `0x01`/17, `0x03`/2,
-    `0x03`/94, `0x04`/28, `0x08`/10, `0x08`/4, `0x1c`/0, `0x05`/2.
-16. First NMEA write; then the cycle.
+15. Engine start burst: `0x05`/9, `0x05`/5 ×5, then the first cycle group with
+    two extra frames: `0x00`/4, `0x01`/17, `0x03`/2, `0x03`/94, `0x04`/28,
+    `0x08`/10, `0x08`/4, `0x1c`/0, `0x05`/2.
+16. First NMEA write; then the cycle: each chip epoch (`0x28` ... `0x2c`) is
+    followed by one group `0x00`/4, `0x01`/17, `0x03`/2, `0x03`/94, `0x08`/10,
+    `0x1c`/0, `0x05`/2; after the first of these groups, once, `0x08`/2
+    (answered by `0x14`/4).
 
-Stop: frame `0x05`/2, write the cached files back, close the NMEA device, close
+Stop: frame `0x05`/2 (`04 00`), write the cached files back, close the NMEA device, close
 the chip device, `write(pwrctl, "0")`, `write(state, "0")`, one `0x41` message
 to the HAL.
 
 The warm start is the same sequence; the engine download happens every time.
 
-### 7.2 The frames and what is known about them
+### 7.2 The frames and what libmnl puts in them
 
-| frame | payload | content |
-|---|---:|---|
-| `0x08` | 106 | start-up configuration; fields derived from NVRAM and engine state, layout **unknown** |
-| `0x0c` | 2 + n | engine download fragment: LE16 sequence from 1, then up to 1402 bytes of an opaque 61440-byte image; source **unknown** |
-| `0x05` | 5, 9, 2 | subcommands: 5 = post-download/periodic, 9 = first of the burst, 2 = stop.  Payloads **unknown** |
-| `0x00` | 4 | 32-bit little-endian millisecond counter (the only field that changes every cycle) |
-| `0x01` | 17 | **unknown** |
-| `0x03` | 2, 94 | **unknown** |
-| `0x04` | 28 | one-time, **unknown** |
-| `0x08` | 10, 4, 2 | periodic, one-time, and a 2-byte query answered by `0x14` |
-| `0x1c` | 0 | the tick: its arrival is followed by the measurement frames |
+Derived from the builders in the stock `libmnl.so` (addresses below) and
+checked by running the stock `mnld` + `libmnl.so` under the emulator
+(chip id `0x0321`, synthetic NVRAM records, a fixed date): the open daemon
+produces the same bytes (`tests/mnld_diff.sh`).  Run with the phone's own
+NVRAM record and chip answers, the stock code reproduces the recorded frames
+from `0x08`/106 through the burst, except the `0x01`/17 time field.  Split order below means a
+32-bit value `v` stored as bytes `v>>16, v>>24, v, v>>8` (two halfwords, high
+first; `chip_wr_split32`).
 
-Receive side per cycle: `0x28`/8, three to seven `0x29`/57, `0x30`/57, then
-`0x2c`/44; the `0x08`/2 query is answered by `0x14`/4.  Field meanings are in
-§5.2; the `0x29` field map is still open (`NOTES-recording.md` §3.5).
+**`0x08`/106, start-up configuration** (`func_521c`, sent at `0x61ee` through
+`func_22fe2`).  Inputs: the NVRAM GPS record (TCXO frequency at offset `0x18`,
+LNA mode at `0x21`; nothing else in the record changes the frame), the chip
+id, the image and two tables in `libmnl.so` (rodata `0xbb180`, 820 bytes: ten
+72-byte rows, ten u32 clock thresholds, five float clocks, three u16[5]
+tables, and the 8 bytes in front of the image).
+
+| offset | content | source |
+|---:|---|---|
+| 0 | 26 | constant, `0x5c74` |
+| 2..5 | 0 | download number and baud code (0 on the STP link), `0x5c70`.. |
+| 6..7, 8..9 | TCXO / 57600, TCXO / 38400 (288 and 426 for 16.368 MHz) | `func_4df0` `0x4fc8`, `0x4ee0` |
+| 10..13 | 0 | `0x5c9a`.. |
+| 14..21 | the 8 bytes in front of the engine image | `0x5ae8`; the download starts 8 bytes on (`0x5af0`) |
+| 22..23 | number of download frames, halves included (45) | `0x5c08` |
+| 28 | 5 | constant |
+| 30..57 | 14 halfwords from `func_4df0(flags, 0, TCXO)`: a step value per clock range (157 for 26 MHz exactly), 1571.328 MHz / TCXO as 8.24 fixed point, step / TCXO x 3142.656 / 16, `flags` (bit 2 = LNA mode 1, `0x5a4a`), two values from the u16 tables for listed clocks or computed for others, 2^24 x 4.092 / MHz, 2^24 x 3.069 / MHz, 2^26 x 1.023 / MHz (each as high, low halfword), TCXO / 1000 - 1; rounding by `func_2b670` | `0x4df0`-`0x5186` |
+| 58..59 | GNSS mode: 3 for chip `0x0321` (5 for `0x0335`, 0 for `0x6735`) | chip key, `0x5330`.. |
+| 60 | 1 if the configuration byte 23 is `0xfe` (not on this phone) | `0x4e7e` |
+| 62..97 | the table row whose threshold is within 2 ppm of the TCXO (`func_4d10`): halfwords 0-4 and 9-17 of the row's 4-byte entries, bytes 5-8 | `0x4d10`-`0x4dcc` |
+| 98..105 | `HIJKLMNO` | constants, `0x6002`-`0x6068` |
+
+A TCXO with no matching threshold makes `func_4d10` read past its table into
+the stack (16.368 MHz does); the open daemon leaves those bytes zero.
+
+**`0x0c`, download** (`func_521c` `0x5af4`-`0x5c06`, sender `0x6534`).  The
+image is cut into 1400-byte chunks (`(size + 1391) / 1400` of them, the last
+one takes the rest).  A chunk with 14 or more bytes that the framing has to
+escape (`0xAA`, `0xDE`, counted by `func_51e8`) goes as two 700-byte frames.
+The phone's image has one such chunk (the 17th, 14 escapes), hence 45 frames
+with frames 17 and 18 of 700 bytes and the last of 1240.  Each frame is the
+LE16 number from 1 and the bytes.
+
+**`0x05`, subcommands** (`func_91a6c`: subcommand byte, then one or two 32-bit
+arguments in split order).
+
+| frame | bytes | sender |
+|---|---|---|
+| after the download | `32` + 1 | `0x19db8` |
+| burst 1 | `0a` + 0 + 0 (05/9) | `0x112e4` |
+| burst 2..6 | `32`+0, `36`+0, `2a`+0, `34`+1, `15`+2 | `0x79b1e`, `0x79254`, `0x781d8`, `0x4f6e6`, `0x1135a` |
+| end of each group | `29 00` (05/2) | `0x114f2` |
+| stop | `04 00` (05/2) | `0x62c2`, `0x68de`, `0x19816` |
+
+**The cycle group** (`func_10a68`, called at `0x114e0` once per chip epoch):
+
+| frame | content | source |
+|---|---|---|
+| `0x00`/4 | next receiver tick: the tick of the last `0x2c` + 1000 ms, split order | `0x10d7a` -> `func_919b8` |
+| `0x01`/17 | `[4..5]` = `ed 24` (an engine word, constant in every run and on the phone); `[11..14]` = GPS time of week / 1.5 s, split order (system time, GPS = UTC + 18 s in every run, -1 when the engine has no time); `[6..10]`, `[15..16]` per-satellite fields, 0 with nothing tracked | `func_91b88` `0x91bc2`-`0x91d4c` |
+| `0x03`/2 | list type 0, empty: `00 00` | `0x921d2` |
+| `0x03`/94 | list type 1: `01 2e`, then 46 (id, system) pairs: the 32 GPS PRNs in libmnl's search order (rodata `0x1b7634`), system `0x01`; GLONASS 1..14, system `0x10` | `0x922a8` |
+| `0x04`/28 | 28 x `ff`, first group only | `func_914e0` |
+| `0x08`/10 | `06 00 10 a8 e8 03 ff ff ff ff` | `0x10dc0`-`0x10e16` |
+| `0x08`/4 | `10 00 10 00`, first group only | `0x10e94` |
+| `0x1c`/0 | empty | `0x114e8` |
+| `0x05`/2 | `29 00` | `0x114f2` |
+
+**`0x08`/2** `18 00` (`0x67bc`), once after the first group following the burst.
+
+What is proven and what is not:
+
+- Proven by execution: every frame above from the stock code for the same
+  inputs (the diff test, six NVRAM variants for `0x08`/106).
+- Read from the code and confirmed by runs, not understood: the meaning of
+  most fields (the chip's use of the clock block and table row, the constant
+  `0x24ed`, the `0x08`/10 words).  The GLONASS part of the `0x03`/94 list is
+  taken from the emulated output; the code that fills it was not located.
+- Time fields: the stock engine's `0x01`/17 time runs about 1.5 s ahead of the
+  system clock in the emulator; the diff test allows 3 s.  The 18 s offset is
+  what the library uses for every date tried (2007-2028).
+- The per-satellite fields of `0x01`/17 and the `0x02`/20 frames
+  (`0x91f5e`, `0x92020`) are only filled once the engine tracks satellites;
+  the open daemon sends the empty form.
 
 ### 7.3 Sizes
 
 - The receive side never exceeds 512 bytes per `read()`, and a frame is
   regularly split across two reads.
-- The seven 1 Hz frames are one `write()` of 199 or 200 bytes.
+- The seven 1 Hz frames are one `write()` of 199 or 200 bytes; the open
+  daemon writes the first group (nine frames) the same way.
 - Download frames are one `write()` each, 708..1424 wire bytes.
 
 ## 8. The two interfaces towards the rest of the system
@@ -869,23 +943,26 @@ the HAL in the 1024-byte form.  This daemon does not open that socket.
 
 `src/mnld/` builds the module `mnld`, installed as `/system/xbin/mnld` in place
 of the stock binary.  Files: `mnld_main.c` (configuration, the order of
-operations, the 1 Hz loop), `mnld_chip.c` (device, ioctls, termios probe,
-frames, download, receive dispatch), `mnld_hal.c` (the two sockets),
+operations, the cycle loop), `mnld_chip.c` (device, ioctls, termios probe,
+frames, download, receive dispatch), `mnld_frames.c` (the payloads of §7.2), `mnld_hal.c` (the two sockets),
 `mnld_nmea.c` (the sentence writer).  Everything is configuration-driven
 (`/vendor/etc/mtkoss/gnss.conf`; see `devices/ctyon-ct07/gnss/gnss.conf`).
 
 Deliberate differences, each one a place where the replacement does not behave
 like the blob:
 
-1. **Unknown payloads are zero-filled.**  The start-up configuration frame, the
-   burst frames, the periodic group and the stop subcommand carry the sizes the
-   recording shows with zero bytes where the layout is unknown.  The chip may
-   reject them; a recording outdoors (or a disassembly of the builders) is what
-   would fill them in.
+1. **Payloads come from libmnl's builders, for chip `0x0321`.**  The frames
+   of §7.2 are built as libmnl builds them; the tables and the image header
+   are read at run time from the phone's `libmnl.so`
+   (`chip.tables_file`, `chip.config_table_offset`/`_sha256`,
+   `chip.sv_order_offset`/`_sha256`).  Without them the table fields of
+   `0x08`/106 are zero and the `0x03`/94 list falls back to PRN order 1..32;
+   both are logged.  The per-satellite fields stay empty (the daemon does
+   not run libmnl's tracking state), and other chip ids get the `0x0321`
+   frames with a log line.
 2. **The engine download comes from a file.**  `chip.download_file` names an
-   image; without one the download is skipped and logged.  The stock daemon's
-   61440-byte image has no known source, so the file is the device's own
-   business.
+   image; without one the download is skipped and logged.  The CT07
+   configuration points at the phone's own `libmnl.so`, checked by hash.
 3. **The cached navigation data is read but never rewritten.**  The stock daemon
    truncates and rewrites `mtkgps.dat`, `cache.dat` and `mnl_nlp.dat` at every
    stop; this daemon has no fresh model to write and leaves the previous
@@ -897,9 +974,10 @@ like the blob:
    (§10.6): GPS L1 only, one epoch at a time, no filter, no aiding, no velocity
    (RMC/VTG speed and course stay empty).  The engine's own selection of the
    receive-time channel and its smoothing are not reproduced.
-6. **The frame group is built from its structure, not from a captured buffer.**
-   Sizes and order match; two escapes can make the group write 200 bytes
-   instead of 199.
+6. **Cycle timing.**  Like libmnl, the daemon sends one group per chip epoch
+   (`0x2c`); if the chip stays quiet for 1.5 x `chip.tick_ms` it sends one
+   anyway, with the tick one period on.  The burst follows the `0x2c`
+   answer at once (the stock engine waits about 240 ms in the emulator).
 7. **Aiding messages are accepted and not applied.**  The HAL's `0x46`
    (inject time), `0x47` (inject location) and `0x7d`..`0x89` (SUPL) messages
    are logged and dropped: the engine's aiding path is not recovered, and this

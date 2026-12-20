@@ -20,7 +20,8 @@ LOCAL_SRC_FILES := \
     src/chip_stream.c \
     src/ephemeris.c \
     src/pvt.c \
-    src/gnss_fix.c
+    src/gnss_fix.c \
+    src/sha256.c
 LOCAL_C_INCLUDES := $(GNSS_INCLUDES)
 LOCAL_EXPORT_C_INCLUDE_DIRS := $(LOCAL_PATH)/src
 LOCAL_CFLAGS := $(GNSS_CFLAGS)
@@ -36,6 +37,7 @@ LOCAL_MODULE_PATH := $(TARGET_OUT)/xbin
 LOCAL_SRC_FILES := \
     src/mnld/mnld_main.c \
     src/mnld/mnld_chip.c \
+    src/mnld/mnld_frames.c \
     src/mnld/mnld_hal.c \
     src/mnld/mnld_nmea.c
 LOCAL_C_INCLUDES := $(GNSS_INCLUDES)
