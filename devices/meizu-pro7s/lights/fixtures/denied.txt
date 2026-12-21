@@ -1,0 +1,11 @@
+# The nodes of backlights.txt with DAC refusing the writer: the LED core
+# creates every attribute 0644 root:root and the light HAL runs as uid system.
+# This is NOT the phone as it boots (init chowns the brightness nodes to the
+# HAL's uid) - it is a hypothetical world used to pin the error paths down.
+ro	/sys/class/leds/lcd-backlight/brightness	0
+ro	/sys/class/leds/sub-backlight/brightness	0
+ro	/sys/class/leds/mx-led/brightness	0
+ro	/sys/class/leds/mx-led/trigger	none
+ro	/sys/class/leds/rt5081_pmu_led2/brightness	0
+ro	/sys/class/leds/rt5081_pmu_led3/brightness	0
+ro	/sys/class/leds/rt5081_pmu_led4/brightness	0

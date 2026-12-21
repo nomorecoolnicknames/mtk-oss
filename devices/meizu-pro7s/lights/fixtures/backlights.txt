@@ -1,0 +1,7 @@
+rw	/sys/class/leds/lcd-backlight/brightness	0
+rw	/sys/class/leds/sub-backlight/brightness	0
+rw	/sys/class/leds/mx-led/brightness	0
+rw	/sys/class/leds/mx-led/trigger	none
+rw	/sys/class/leds/rt5081_pmu_led2/brightness	0
+rw	/sys/class/leds/rt5081_pmu_led3/brightness	0
+rw	/sys/class/leds/rt5081_pmu_led4/brightness	0

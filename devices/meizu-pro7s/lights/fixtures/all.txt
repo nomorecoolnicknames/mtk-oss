@@ -1,0 +1,29 @@
+# A hypothetical board that has everything: the Pro 7s nodes plus the
+# red/green/blue/jogball/keyboard/button nodes of the MT6735/MT6737 boards.
+# The Pro 7s kernel does NOT register those (their DT led_mode is 0 =
+# MT65XX_LED_MODE_NONE, skipped by mt65xx_leds_probe); this fixture exists to
+# exercise the replacement's RGB blink path under the Pro 7s configuration
+# (no blink preamble) and to compare it with the stock module on the same
+# world.
+rw	/sys/class/leds/lcd-backlight/brightness	0
+rw	/sys/class/leds/sub-backlight/brightness	0
+rw	/sys/class/leds/mx-led/brightness	0
+rw	/sys/class/leds/mx-led/trigger	none
+rw	/sys/class/leds/rt5081_pmu_led2/brightness	0
+rw	/sys/class/leds/rt5081_pmu_led3/brightness	0
+rw	/sys/class/leds/rt5081_pmu_led4/brightness	0
+rw	/sys/class/leds/keyboard-backlight/brightness	0
+rw	/sys/class/leds/button-backlight/brightness	0
+rw	/sys/class/leds/jogball-backlight/brightness	0
+rw	/sys/class/leds/red/brightness	0
+rw	/sys/class/leds/red/trigger	none
+rw	/sys/class/leds/red/delay_on	0
+rw	/sys/class/leds/red/delay_off	0
+rw	/sys/class/leds/green/brightness	0
+rw	/sys/class/leds/green/trigger	none
+rw	/sys/class/leds/green/delay_on	0
+rw	/sys/class/leds/green/delay_off	0
+rw	/sys/class/leds/blue/brightness	0
+rw	/sys/class/leds/blue/trigger	none
+rw	/sys/class/leds/blue/delay_on	0
+rw	/sys/class/leds/blue/delay_off	0

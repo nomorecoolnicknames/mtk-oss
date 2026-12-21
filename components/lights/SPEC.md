@@ -4,6 +4,12 @@ Blob under study: the stock `lights.mt6737t.so` from the Ctyon CT07 (MT6737T) fi
 (18052 bytes, ARM EABI5, Thumb-2, `.note.android.ident` API 23, built with
 clang 3.6 + gold, DT_NEEDED: `liblog.so libc++.so libdl.so libc.so libm.so`).
 
+A second blob is specified in §10-§12: the stock `lights.mt6757.so` from the
+Meizu Pro 7s (MT6757, kernel 4.4) Flyme 6 dump. The replacement serves both
+blobs from one source; the Pro 7s differences are run-time configuration
+(`devices/meizu-pro7s/lights/lights.conf`, keys documented in CONFIG.md),
+not a fork.
+
 Addresses below are virtual addresses in the blob's `.text` (0xd3c..0x2e74;
 the code above ~0x16ea is the linked-in libc++abi unwinder and is not part of
 the HAL). `.rodata` is 0x3040..0x3b07, `.data` 0x5000..0x508c,
@@ -468,3 +474,186 @@ source. It never executes on this phone because `g_trackball_exists == 0`.
 No `/dev` nodes, no ioctls, no `property_get`, no binder, no threads, no
 `epoll`. Anybody adding those to a replacement would be adding behaviour the
 stock module does not have.
+
+## 10. Second blob: the Meizu Pro 7s `lights.mt6757.so`
+
+Source: `system/vendor/lib/hw/lights.mt6757.so` in the Pro 7s stock dump
+(Flyme 6 / Android 7.0), 18076 bytes, ELF32 ARM EABI5. The LOS 20 device
+tree does not ship this blob (it has an open AIDL lights service instead);
+the dump is the only source. Addresses below are virtual addresses in its
+`.text` (0xd48..0x2f98); `HMI` is at `.data` 0x5008, `open_lights` at 0xedc
+(read from `HMI.methods`), `init_globals` 0xea9, `led_wait_delay` 0xe29.
+
+Method: both blobs were run under the same harness
+(`tests/harness.c` + `tests/sysfs_sim.so`) over the same fixtures and their
+traces diffed; every difference below was also read in the disassembly
+(capstone, Thumb). Function addresses are from the id->handler literal pools
+at 0xfb4..0xfe8.
+
+Id dispatch (pro7s): `backlight`→0xff8, `backlight1`→0x105c, `keyboard`→0x10a4,
+`buttons`→0x10d8, `battery`→0x110c, `notifications`→0x1178, `attention`→0x1342;
+anything else → `-EINVAL` (`mvn r0,#0x15` at 0xf36). The CT07 blob rejects
+`backlight1`; the pro7s blob accepts it (§10.4).
+
+### 10.1 D1 — per-write log lines
+
+pro7s `write_int` (0x13a4) logs `ALOGD("write %d to %s", value, path)`
+**before** `open`, then keeps the CT07 `ALOGD("write_int open fd=%d\n")`.
+pro7s `write_string` (0x18b4) logs `ALOGD("write %s to %s", value, path)`
+before `open` (O_WRONLY); the CT07 `write_string` logs nothing. Neither log
+line ends with `\n`. Evidence: every `WRITE` in the pro7s traces is preceded
+by its `LOG` line; the CT07 traces have no such line. Config key:
+`log_writes`.
+
+### 10.2 D2 — battery handler: no Allen logs, no blink preamble, reversed push order
+
+`set_light_battery` (0x110c) is structurally identical to CT07's (state copy,
+`if (g_trackball_exists) set_led_state(state)`, `update_battery_led()` — the
+guard was verified by counting `set_led_state` log lines with the jogball node
+present vs absent: 2 vs 1), but:
+
+* no `Allen:1`/`Allen:2` log lines anywhere in the pro7s traces;
+* the RGB blink path (`set_led_*`) drops the `<led>/brightness 0` preamble
+  write and the red-only 300 ms `led_wait_delay` before `trigger "timer"`:
+  pro7s goes straight to the trigger write. Evidence: differential traces for
+  timed red/green battery cases; CT07 has the preamble write + `NANOSLEEP
+  0.3`, pro7s has neither. Config keys: `allen_logs`, `blink_preamble`;
+* `update_battery_led` pushes the two stored states in the **opposite
+  order** when the battery colour is empty: the battery state first, the
+  notification state after it (CT07: notification state, then the battery
+  state as a tail call). Evidence: a battery call with an RGB-zero colour
+  logs the battery colour before the (zero) notification colour in the
+  stock trace, where CT07 logs them the other way round; a directed probe
+  (notifications `ff00ff00` timed, then battery `0`) shows three
+  `set_led_state` lines with the jogball node present — the guarded first
+  call, the battery state, the notification state — all `00000000`, which
+  also proves the mx-led notification handler (§12) does **not** store the
+  notification state anywhere a later battery call can see it. Config key:
+  `notification_first`.
+
+The steady path (trigger `none` + brightness 0xff) is unchanged.
+
+### 10.3 D3 — notifications: complete rewrite to the mx-led trigger
+
+See §12. Config keys: `notifications_backend=mxled`,
+`notification_trigger_node`.
+
+### 10.4 D4 — new id `backlight1` (sub-backlight)
+
+`set_light_backlight1` (0x105c): same RGB weighting as `backlight`
+(`muls 0x1d` on B, `mla 0x96` on G, `mla 0x4d` on R, `lsrs 8` — verified
+values: red 76, green 149, blue 28, white 255, 0xabcdef 198, 0x808080 128),
+written with `write_int` to `/sys/class/leds/sub-backlight/brightness`.
+`flashMode` and alpha are ignored (0xff000000 → 0), the trackball helper is
+not called, `g_backlight` is not stored, and the write's error is returned
+(-2 on ENOENT, verified with the node absent). The lock is held. Config key:
+`sub_backlight_node` (without it the id is rejected with -EINVAL, like CT07).
+
+### 10.5 Identical between the two blobs
+
+backlight/keyboard/buttons/attention device operations; the once-per-process
+`access(jogball-backlight/brightness, W_OK)` probe in `init_globals` (runs
+only after a successful open); all return values except `backlight1`; the
+battery steady path; the level-cache early return in `set_led_*`.
+
+## 11. Pro 7s kernel: which LED nodes exist
+
+Citations are against the pristine kernel drop (`pro7s-kernel-4.4-base`) and
+the decompiled stock boot DTB (`stock-boot-dtb.dts` in the dump); the
+`los20/kernel/meizu/pro7s` tree is a shared working tree other streams
+modify and was not used as evidence.
+
+* `drivers/misc/mediatek/leds/mt6757/mtk_leds.c:95-101` — class names
+  `red, green, blue, jogball-backlight, keyboard-backlight, button-backlight,
+  lcd-backlight` (same names as CT07).
+* `drivers/misc/mediatek/leds/mtk_leds_drv.c:631-633` — `mt65xx_leds_probe`
+  skips any DTS child whose `led_mode` is `MT65XX_LED_MODE_NONE` (0;
+  enum at `mt6757/mtk_leds_sw.h:32-38`).
+* Stock DTB `led@0..5` (red, green, blue, jogball, keyboard, button) all have
+  `led_mode = <0x00>` → **not registered**. `led@6` lcd-backlight has
+  `led_mode = <0x04>` (CUST_LCM) → registered. `led@7` has
+  `compatible = "mediatek,sub-backlight"`, `led_mode = <0x04>`.
+* `sub-backlight`: the string is present in the stock boot kernel binary, so
+  the stock kernel registers the node, but the registering driver is **not in
+  the released kernel source** (Meizu source drop is incomplete here) —
+  marked as binary evidence, not source evidence.
+* `mx-led`, `rt5081_pmu_led2/3/4`: registered by the RT5081 PMIC rgbled
+  driver, which takes the class names from the DT `rt,led_name` property
+  (`drivers/misc/mediatek/pmic/rt5081/rt5081_pmu_rgbled.c:1229`, registered
+  at `:1306-1313`); stock DTB `rgbled` node sets
+  `rt,led_name = "mx-led\0rt5081_pmu_led2\0rt5081_pmu_led3\0rt5081_pmu_led4"`.
+* `CONFIG_LEDS_TRIGGERS=y`, `CONFIG_LEDS_TRIGGER_TIMER=y`
+  (`arch/arm64/configs/N1_defconfig:461-462`), so every node has a `trigger`
+  attribute accepting `none`/`timer`; `delay_on`/`delay_off` exist only while
+  the timer trigger is active (`drivers/leds/trigger/ledtrig-timer.c`).
+
+Consequence for the fixtures: on the phone as it boots only `lcd-backlight`,
+`sub-backlight`, `mx-led` and `rt5081_pmu_led2/3/4` exist; every stock write
+to `red/green/blue/jogball/keyboard/button` fails ENOENT, and
+`g_trackball_exists` is 0. `devices/meizu-pro7s/lights/fixtures/` models
+exactly that world (`backlights.txt`), plus the EACCES world (`denied.txt`),
+a everything-present world (`all.txt`) and a mixed one (`readonly.txt`).
+
+## 12. The mx-led notification decode (pro7s)
+
+`set_light_notifications` (0x1178) in the pro7s blob, verified against the
+differential traces (every value below was produced by the stock blob under
+the harness; the bit chain was additionally swept one bit at a time):
+
+```
+lock
+on = off = (flashMode == TIMED && (color & 0x2800)) ? 5000 : 0
+if (flashMode == TIMED) {
+    ALOGD("flag_to_flashOnMs, flashOnMs=%d,state->color=%x", on, color)
+    ALOGD("flag_to_flashOffMs, flashOffMs=%d,state->color=%x", off, color)
+}
+/* first set bit of color among bits 9..15 wins: */
+bit9  0x0200 -> v = 0x1ff  (path A)     bit10 0x0400 -> v = 0x100  (path B)
+bit11 0x0800 -> v = 0x2ff  (path A)     bit12 0x1000 -> v = 0x200  (path B)
+bit13 0x2000 -> v = 0x4ff  (path A)     bit14 0x4000 -> v = 0x400  (path B)
+bit15 0x8000 -> v = 0x8ff  (path A)
+none set -> v = (color & 0x10000) ? 0x800 : (color & 0x00ffffff)   (path C)
+ALOGD("color_to_brightness, color=%x,state->color=%x", v, color)
+level = path A ? 0xff : (path B ? 0 : (v & 0xff))
+ALOGD("blink_notification_led, level=%d, onMS=%d, offMS=%d", level, on, off)
+write_string("/sys/class/leds/mx-led/trigger",
+             (path A && on && off) ? "timer" : "none")
+on failure: ALOGE("write_int failed to write %s none\n" / "...timer\n")
+            (the path is the %s argument), still return 0
+unlock; return 0 always
+```
+
+Details that are easy to get wrong, each pinned by a trace:
+
+* `0x2800` is green-byte bits 3 and 5 (colour bits 11 and 13). The on/off
+  mask is evaluated over the **whole colour**, independent of which bit wins
+  the chain: `ff000a00` (bits 9+11) gives on=off=5000, v=0x1ff (bit 9 wins)
+  and writes `timer`.
+* `flashOnMS`/`flashOffMS` of the request are **never read**; 5000 is
+  hardcoded. With `flashMode != TIMED`, on=off=0 and no `flag_to_flash*`
+  lines are logged.
+* path C level is `v & 0xff` directly (`ff000042` → level 66), not a
+  normalised 0/255.
+* the alpha byte is ignored entirely (`00000800` still writes `timer`).
+* path B wins over the mask: `ff000c00` (bits 10+11) → v=0x100, level 0,
+  trigger `none`, even though the mask bit 11 is set.
+* bit 15 is path A but not in the mask: `ff008000` → v=0x8ff, level 255,
+  on=off=0, trigger `none`.
+* only the trigger is written — never `mx-led/brightness`, never
+  `delay_on`/`delay_off`.
+* the failure log says `write_int` even though `write_string` was used
+  (stock quirk, kept).
+* log line termination is observable in the trace and kept exactly: the
+  `flag_to_flash*` and `color_to_brightness` lines have no trailing `\n`
+  (they glue to the next log line), `blink_notification_led` **does** end
+  with `\n`, and the `write <value> to <path>` line of `write_string` has
+  none (it glues to the following `OPEN`).
+* the handler does not store the request in `g_notification_state`: a
+  directed probe (notifications `ff00ff00` timed 300/700, then battery with
+  an RGB-zero colour) shows the battery path pushing a zero notification
+  state (§10.2).
+
+The replacement implements this as `set_light_notifications_mxled`
+(`lights.c`), selected by `notifications_backend=mxled`; the CT07 RGB path
+stays the default. `devices/meizu-pro7s/lights/fixtures/extra-states` carries
+the colour cases that exercise every branch above.

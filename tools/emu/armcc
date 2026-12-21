@@ -7,6 +7,16 @@ S=${MTKOSS_SYSROOT:?source tools/emu/env.sh first}
 C=$(ls -d "$T"/prebuilts/clang/host/linux-x86/clang-r383902b 2>/dev/null || ls -d "$T"/prebuilts/clang/host/linux-x86/clang-r* | sort | tail -1)
 crt() {
     local f
+    # MTKOSS_CRT_DIR: a directory with prebuilt crtbegin_so.o, crtend_so.o,
+    # crtbegin_dynamic.o, crtend_android.o, for sysroots whose own tree has
+    # not been built (a second phone's stock dump, say). The objects are
+    # toolchain crt, not libc code; any bionic build of the same vintage do.
+    if [ -n "${MTKOSS_CRT_DIR:-}" ]; then
+        f=$MTKOSS_CRT_DIR/$1.o
+        [ -f "$f" ] || { echo "armcc: $f not found in MTKOSS_CRT_DIR" >&2; exit 1; }
+        echo "$f"
+        return
+    fi
     # The platform variant (not an apex one); crtend_android's object is named crtend.o.
     f=$(find "${MTKOSS_OUT:-$T/out}"/soong/.intermediates/bionic/libc/"$1" -name "*.o" \
             -path "*/android_arm_*" -not -path "*_apex*" 2>/dev/null | head -1)

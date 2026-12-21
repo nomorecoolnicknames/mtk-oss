@@ -1,0 +1,30 @@
+# Extra set_light cases for the Pro 7s notification colour decode
+# ("color:flashMode:onMS:offMS", color in hex; flashMode 1 = TIMED).
+# The built-in table reaches only a few bits of the stock module's bits 9..15
+# chain; these cover every bit, the 0x2800 on/off mask, the first-set-wins
+# interaction between the chain and the mask, and the alpha byte (ignored by
+# the stock module).  Each was verified against the stock blob; SPEC.md
+# section 12 has the evidence.
+
+# one bit of the chain at a time, TIMED
+ff000200:1:100:100
+ff000400:1:100:100
+ff000800:1:100:100
+ff001000:1:100:100
+ff002000:1:100:100
+ff004000:1:100:100
+ff008000:1:100:100
+# chain bit vs mask bit interactions
+ff000a00:1:100:100
+ff000c00:1:100:100
+ff002800:1:100:100
+ff000900:1:100:100
+# path C (no chain bit set)
+ff000042:1:100:100
+ff010000:1:100:100
+ff000000:1:100:100
+# flashMode NONE / HARDWARE: on/off stay 0 whatever the colour
+ff000800:0:0:0
+ff000800:2:250:0
+# alpha byte 0: the stock mx-led handler ignores it
+00000800:1:100:100

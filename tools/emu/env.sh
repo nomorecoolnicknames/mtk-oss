@@ -6,6 +6,8 @@
 #   MTKOSS_PLATFORM the platform name your blobs use, e.g. mt6737t
 #   MTKOSS_OUT      optional: the tree's out/ directory if it is not $MTKOSS_TREE/out
 #   MTKOSS_DEVICE   optional: directory under devices/ with your phone's values (default ctyon-ct07)
+#   MTKOSS_CRT_DIR  optional: directory with prebuilt bionic crt objects (crtbegin_so.o etc.)
+#                   when the tree's own out/ has none (see tools/emu/armcc)
 #   MTKOSS_KERNEL_SRC the phone's kernel tree; the audio, fm and gps tests check the emulated
 #                   kernel against it
 : "${MTKOSS_TREE:?set MTKOSS_TREE to an Android 11 source tree}"
@@ -13,5 +15,5 @@
 : "${MTKOSS_PLATFORM:?set MTKOSS_PLATFORM, e.g. mt6737t}"
 MTKOSS_EMU=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MTKOSS_DEVICE=${MTKOSS_DEVICE:-ctyon-ct07}
-export MTKOSS_KERNEL_SRC MTKOSS_TREE MTKOSS_SYSROOT MTKOSS_PLATFORM MTKOSS_EMU MTKOSS_DEVICE
+export MTKOSS_KERNEL_SRC MTKOSS_TREE MTKOSS_SYSROOT MTKOSS_PLATFORM MTKOSS_EMU MTKOSS_DEVICE MTKOSS_CRT_DIR
 export ARMCC=$MTKOSS_EMU/armcc RUN32=$MTKOSS_EMU/run32
