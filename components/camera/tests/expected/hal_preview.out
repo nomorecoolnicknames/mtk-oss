@@ -1,0 +1,7 @@
+open ret=0
+start ret=0
+frames_ok=1
+geometry=240x320 fmt=0x32315659
+stopped=1 enqueued=1 cancelled=0
+yuv bad=0 pad_bad=0
+closed=1

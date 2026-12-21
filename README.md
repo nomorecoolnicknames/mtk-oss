@@ -29,6 +29,7 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | Component | Replaces | Status |
 |---|---|---|
 | vdec | the hardware H.264 decoder: libvcodecdrv (H.264 part), libvcodec_utility, the Codec2 component | **works on the phone**: every frame of baseline and main (CABAC, B-frames) test clips is bit-exact with the software decoder in all three planes, about 1.5x faster |
+| venc | the hardware H.264 encoder: the encoder half of libvcodecdrv, libMtkOmxVenc, as Codec2 component c2.mtkoss.avc.encoder; the engine runs a 16 KiB image that the driver reads at run time from the phone's own libvcodecdrv.so and checks by SHA-256 | tested in emulation: every ioctl, register write and engine buffer identical to the stock driver in 53 cases; the bitstream itself needs a phone run (tools/ct07_venctest) |
 | gnss | the GPS daemon mnld and its position engine libmnl | **runs the chip on the phone**: engine download, start-up and 1 Hz frames as libmnl sends them, satellites reported every second; a position fix still needs an outdoor run |
 | gps | the GPS HAL | tested in emulation |
 | nvram | libnvram and friends, nvram_daemon, nvram_agent_binder, libhwm (sensor calibration) | tested in emulation |
@@ -40,7 +41,8 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | connectivity | wmt_loader, 6620_launcher, libbt-vendor | tested in emulation |
 | fm | libfmcust, libfmjni | tested in emulation |
 | media | libm4u, libbwc | tested in emulation |
-| camera | sensor control and the ISP device of the camera path; the ISP register programs and tuning tables stay closed | first step: tested in emulation, stock-side comparison does not run on this host (its NOTES.md) |
+| camera | sensor control and the ISP device of the camera path, the pass-1 preview pipe, an open 3A (gray-world AWB, mean-luma AE driving the sensor's shutter/gain ioctls) and an open legacy HAL1 module (built, tested in emulation, not installed yet: its DMA buffer source is still test-only); the ISP register programs and tuning tables stay closed | tested in emulation, stock-side comparison does not run on this host (its NOTES.md) |
+| jpeg | the hardware JPEG encoder over /proc/mtk_jpeg with a stock-compatible C interface, plus a software codec through the platform libjpeg; the decoder direction and libmtkjpeg.so's extended ABI stay closed | differential test against the stock libJpgEncPipe.so runs and passes in emulation |
 | lights, sensors | the two HALs | tested in emulation |
 | fgauge, thermal | daemons that have nothing to do on this kernel; they are dropped or replaced by a no-op | tested in emulation |
 | stubs | libaed, libmrdump, libperfservicenative: libraries other blobs import, as stubs | tested in emulation |
@@ -54,7 +56,7 @@ components together build in a LineageOS 18.1 tree.
 
 Two parts read data that only exists inside a vendor library at run time, from the phone's own
 copy, and check it by SHA-256 before use: gnss takes the 60 KiB engine image and two small tables
-from libmnl.so. Nothing of it is in this repository.
+from libmnl.so, venc the 16 KiB encoder image from libvcodecdrv.so. Nothing of it is in this repository.
 
 Still closed: the Mali GPU userspace driver (Panfrost for the Mali-T720 is being worked on
 elsewhere and will land here when it is tested) and camera image processing (see

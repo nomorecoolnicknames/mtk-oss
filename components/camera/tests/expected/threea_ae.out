@@ -1,0 +1,7 @@
+sensor up chip=0x0a09
+init ret=0 frame=499 min_shutter=7 max_gain=960 shutter=249 gain=0x40
+dark ret=0 shutter=499 gain=0xa3
+bright ret=0 shutter=127 gain=0x40
+verdark ret=0 shutter=499 gain=0x3c0
+over ret=0 shutter=7 gain=0x40
+black ret=0 shutter=249 gain=0x40

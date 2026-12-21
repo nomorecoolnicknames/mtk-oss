@@ -14,14 +14,33 @@ hardware, and no claim says otherwise.
 | `libimageio.so` | 125 KB | **keep closed** | Pure C++ glue: it opens no device at all. |
 | `libcam.iopipe.so` | 220 KB | **keep closed** | The `NSCam::NSIoPipe` wrappers around the same machinery (`NormalPipe`, `HalPipeWrapper`), plus the module and port descriptor tables. |
 | `libcam.halsensor.so` | 219 KB | **partly replaced** | Its sensor half is what `libmtkoss_camera.so` now does openly: `ImgSensorDrv` sends the imgsensor ioctls, `SeninfDrvImp` programs the TG. Its TG register set is now *extracted* from it at test time (`tools/camera-extract.py`), so the replacement's TG writes are compared against the blob's own. A drop-in ABI replacement is still not attempted: the SENINF and MIPI-receiver register fields it programs are undocumented in this kernel. |
-| `lib3a.so`, `libcam.hal3a.v3.so`, `libcamalgo.so` | 450 KB / 780 KB / 6.7 MB | **keep closed** | AE/AWB/AF and tuning. Not needed for "preview with fixed exposure and white balance": the sensor's shutter and gain are already settable through the kernel ioctls, and pass-1 can be run from a captured program. |
-| `libJpgEncPipe.so`, `libJpgDecPipe.so`, `libSwJpgCodec.so` | 30/55/22 KB | **keep closed for now, specified** | Five commands on `/proc/mtk_jpeg` (`SPEC.md` §10). A photo can be produced from the raw frame in userspace instead, which is smaller than a JPEG driver client. |
+| `lib3a.so`, `libcam.hal3a.v3.so`, `libcamalgo.so` | 450 KB / 780 KB / 6.7 MB | **partly replaced** | The sensor-facing half of 3A is now open: `src/threea.c` computes exposure (mean-luma AE) and white balance (gray-world AWB) over the pass-1 frame and writes them through the same feature ioctls the stock path uses (3004/3006) with the same ranges (SPEC.md §12), tested against the emulated kernel, and the open HAL runs it per frame. What is not replaced: the libraries themselves — the stock HAL still links them, no tuning table is copied, and the stock 3A's per-scene decisions are unknown. |
+| `libJpgEncPipe.so`, `libJpgDecPipe.so`, `libSwJpgCodec.so` | 30/55/22 KB | **partly replaced (encoder), see `components/jpeg`** | The hardware JPEG encoder over `/proc/mtk_jpeg` is open in `components/jpeg` (`libmtkoss_jpeg`, differentially tested against `libJpgEncPipe.so`); the decoder and the software codec are still closed there. |
 | `libdpframework.so` | 415 KB | **keep closed, not needed** | A command-queue client (`/proc/mtk_cmdq`), not an MDP driver; this kernel has no MDP device. |
-| `hw/camera.mt6737t.so` (HAL 1.0 module) | 43 KB | **keep closed for now** | The camera service's entry point, and what a later component replaces. `NOTES.md` ends with the sketch. |
+| `hw/camera.mt6737t.so` (HAL 1.0 module) | 43 KB | **partly replaced** | The open HAL exists (`src/hal.c`, SPEC.md §13): a legacy HAL1 module on the open sensor library, pipe, 3A and JPEG, tested end to end in emulation. It is built but **not installed** (not in `MTKOSS_camera_PACKAGES`): its DMA buffer source is still the test-only malloc one, and a ROM build refuses to start preview rather than DMA to placeholder addresses. What is missing before it can replace the stock module: the device buffer source (ION + `/proc/m4u`, `src/hal_bufsrc.h`), the captured register program (the phone session above), and a phone run. |
 
 Nothing is deleted this round. What is finished: the sensor control library, the ISP device layer, the
-pass-1 preview pipe, and the tools that capture the register program the pipe needs from the phone
-(`tools/isp-dump.c`, `tools/dump2program.py`, `tools/phone-capture.sh`).
+pass-1 preview pipe, the open 3A (`src/threea.c`, SPEC.md §12), the open camera HAL (`src/hal.c`,
+SPEC.md §13, built but not installed), and the tools that capture the register program the pipe needs
+from the phone (`tools/isp-dump.c`, `tools/dump2program.py`, `tools/phone-capture.sh`).
+
+## Verdicts for the rest of the camera blob set
+
+The table above names the blobs on the preview path. The image carries more camera-named files; this
+section gives every one of them a verdict, with the check behind it. The check is mechanical: for each
+blob, a string scan of every ELF in `system/lib`, `system/lib/hw`, `system/vendor/lib` and `system/bin`
+(and of the APKs in `app/`/`priv-app/`) for its filename — which catches both `DT_NEEDED` entries and
+`dlopen` strings — lists who loads it. `bin/linker` matches everything and is ignored as a false
+positive. The scan says *who references the name*, not who successfully loads it; a phone run stays
+the final word.
+
+| Group | Blobs | Verdict | Evidence |
+|---|---|---|---|
+| AOSP framework camera libraries | `libcamera_client.so`, `libcameraservice.so`, `libcamera2ndk.so`, `libcamera_metadata.so`, `android.hardware.camera.*.so`, `vendor/lib/camera.device@*-impl.so`, `libjpeg.so`, `vendor.lineage.camera.motor@1.0.so` | **replaced by AOSP** | All build from the Android 11 tree's open source (frameworks/av, hardware/interfaces/camera, external/libjpeg-turbo, LineageOS); the ROM compiles them, the phone's copies are stock builds. Whether the MTK-patched stock `libcamera_client.so` carries extra symbols only the vendor blobs use is unverified — and moot once those blobs are gone (next row). |
+| The stock HAL module | `lib/hw/camera.mt6737t.so` | **partly replaced** | The open module exists and is tested in emulation (§13); not installed yet — the DMA buffer source is missing (above). The scan shows nothing else in the image references it by name: it is found by `hw_get_module` constructing `camera.<variant>.so` at run time. |
+| The vendor camera pipeline family | `libcam.camadapter/client/camnode/camshot/device1/device3/exif/exif.v3/iopipe/metadata/metadataprovider/paramsmgr/sdkclient/utils/utils.cpuctrl/utils.sensorlistener.so`, `libcam1_utils.so`, `libcam3_app/hwnode/hwpipeline/pipeline/utils.so`, `libcam_hwutils.so`, `libcam_mmp.so`, `libcam_platform.so`, `libcam_utils.so`, `libcamalgo.so`, `lib3a.so`, `lib3a_sample.so`, `libcam.hal3a.v3.so`, `libcam.hal3a.v3.dng.so`, `libn3d3a.so`, `libacdk.so`, `libfeatureio.so`, `libfeatureiodrv.so`, `libcameracustom.so`, `libmtkcamera_client.so`, `libmmsdkservice.so`, `libmmsdkservice.feature.so` | **still closed today; delete candidates the day the open HAL is installed** | The scan shows their only users are each other and `camera.mt6737t.so` — the stock HAL module is the single root of the whole family (`libacdk.so` is referenced by nothing at all; `libmmsdkservice.so` only by the stock module). No APK references any of them. Once the open module takes the slot, nothing in the image loads this family, and deleting it is the better result. Two caveats: `libcameracustom.so` is still read at *test* time by `tools/camera-extract.py` (from the sysroot, not the phone), so keep a copy outside the image; and the scan covers this system tree — a vendor app installed later could re-introduce a user, which the same scan would catch. |
+| JPEG family | `libJpgEncPipe.so`, `libJpgDecPipe.so`, `libSwJpgCodec.so`, `libmtkjpeg.so`, `libmhalImageCodec.so` | see `components/jpeg/NOTES.md` | Encoder partly replaced (open `libmtkoss_jpeg`, differential test passes); decoder, software codec and `libmhalImageCodec` still closed; `libmtkjpeg.so` replaced by AOSP libjpeg but not drop-in. The scan adds: `libmhalImageCodec.so` is also referenced by `libMtkOmxVdecEx.so` (video decoder, the media stream's blob), so its deletion is that stream's call, not this one's. |
+| Command-queue client | `libdpframework.so` | **keep closed, not needed** | Existing row above: this kernel has no MDP device; the open path does not use it. |
 
 ## What was compared against the blob, and what was only read
 
@@ -43,7 +62,24 @@ Compared, mechanically, in `tests/run.sh`:
   value it reports sits at the offset it reports it for (the emulated kernel answers with a value
   that carries its offset, so a wrong base is a mismatch and not a plausible number), that the MIPI
   analog window is mapped with `PROT_READ` alone, and that a capture converted to a program lands the
-  value read at 0x4004 back at 0x4004 in the register window `cam_pipe_start` would use.
+  value read at 0x4004 back at 0x4004 in the register window `cam_pipe_start` would use;
+- the open 3A: the AWB gains against hand-computed gray-world results (neutral, warm, clamped, and
+  the same scene under all four CFA arrangements), and the AE sensor writes against the hand-computed
+  control law — the emulated kernel's trace is checked for feature ids 3004/3006 carrying exactly the
+  shutter and gain values the law produces, including the clamp cases (minimum shutter, maximum gain,
+  all-black frame). This compares the replacement against the *kernel contract*, not against
+  `lib3a.so`: the stock 3A's decisions are unknown (SPEC.md §12);
+- the open HAL, driven through its public interface exactly like the camera service drives it
+  (dlopen + `HAL_MODULE_INFO_SYM`), with a fake preview window and a fake gralloc module preloaded
+  in place of the phone's: the module facts and open error paths; the parameter round trips including
+  the refused values; preview frames converted to a **hand-computed** uniform grey (the emulated
+  kernel fills every frame with a fixed RGGB pattern, so the gray-world gains are exactly 2.0/1.0/2.0
+  and every converted pixel is 128 — the test also checks the converter did not write into the
+  buffer padding); the 3A's sensor writes appearing in the emulated kernel's trace while the HAL
+  streams; the register program file being found and passed to the pipe; and a still JPEG that
+  arrives through the HAL1 callbacks and **decodes back to exactly the same grey** (640x480,
+  r=g=b=128). The JPEG byte size in `tests/expected/hal_picture.out` is a regression anchor for the
+  host's libjpeg, not a hand-computed value; every pixel value in these tests is.
 
 Only read in the disassembly, not compared by a running program:
 
@@ -122,6 +158,17 @@ After the capture, `tools/dump2program.py --stable capture/isp-frame.0*.txt -o p
 the configuration into a program for `cam_pipe_start` (`tests/fixtures/program.txt` says what such a
 file looks like, and what it is not). Nothing in the session writes a register or starts a stream.
 
+For the open HAL (§13) the program then goes to the first path the HAL looks for:
+
+    adb root && adb remount   # or build it into the image
+    adb push preview.prog /vendor/etc/mtkoss/camera_program.txt
+
+(`/system/etc/mtkoss/camera_program.txt` and `/data/misc/mtkoss/camera_program.txt` are the
+fallbacks; `MTKOSS_CAMERA_PROGRAM` overrides all of them for bring-up.) The HAL logs which file it
+took — `camera-hal: start: ISP register program ...` — or that it found none. Without the file the
+pipe still runs, but the ISP modules are unconfigured and the picture on the phone is not usable;
+the capture above is the step that produces the file.
+
 The script itself is checked here only as a dry run (`-n`), plus `sh -n`: it cannot be run without a
 phone. The trace it takes may be refused by SELinux on a production build - `strace -p` needs ptrace
 on the camera server - and the script says so when strace is missing; whether it is allowed is one of
@@ -143,41 +190,42 @@ The `phone-capture.sh` column says which file from the session in the section ab
 | Which `CAMERA_DATA_TYPE_ENUM` index is which NVRAM structure | the ALPS `nvram_camera_*.h` of the matching vendor drop. | - |
 | The real interrupt latency and the safe ring depth on this phone | a phone run: how many buffers the ring holds before pass-1 done arrives. The model has no timing. | `interrupts.txt` (frame rate), and a run of the open pipe itself |
 | Which addresses of the aperture the ISP decodes | the phone: a read that faults is a bus error in `dmesg.txt`, one that returns is a register. That is what `-a` is for. | `dmesg.txt` after `-a` |
+| The camera orientation the stock HAL reports (the open HAL ships a placeholder 0) | `dumpsys media.camera` or the stock HAL's `get_camera_info` on the phone; the panel is portrait and the sensor landscape, so 0 is almost certainly wrong. | `logcat.txt` / a `dumpsys` line added to `phone-capture.sh` |
+| The parameter set the stock HAL accepts (the open HAL implements four keys and stores the rest) | `camera.get_parameters` dump from the stock HAL on the phone. | `logcat.txt` |
+| Whether M4U-mapped malloc/ION memory needs explicit cache maintenance around each frame on this CPU | a phone run of the open pipe with the device buffer source: garbage or tearing in the frame means a missing cache sync (`MEDIA_M4U_T_CACHE_SYNC`, `media_m4u.h`). | a run of the open HAL itself |
 
-## The smallest camera HAL on top of this (sketch)
+## The open camera HAL: what exists and what is missing
 
-Two paths exist; the first is the smaller one and matches what the phone already ships.
+The sketch below was round 1's plan; **Path A is now implemented** (`src/hal.c`, SPEC.md §13) and
+tested end to end in emulation. Path B (HAL3) remains the better long-term target and is not started.
 
-**Path A - HAL 1.0 module, preview and JPEG.** The device tree already uses the stock
-`camera.mt6737t.so` as a HAL 1.0 module, and Android 11 still carries the legacy shim
-(`android.hardware.camera.provider@2.4` device 2.4 with `camera.device@1.0`), so a replacement module
-drops into the same slot. The module implements `camera_device` over one client:
+What the implemented HAL does: one camera (main sensor), preview at 240x320 YV12 through the open
+pipe with the open 3A running per frame, still capture at 640x480 encoded by `libmtkoss_jpeg` and
+delivered through the HAL1 callbacks, parameters (`preview-size`, `picture-size`, `jpeg-quality`,
+`preview-format`), and the ISP register program loaded from a file (the phone session above says how
+to produce it and where to put it).
 
-| HAL call | What it does |
-|---|---|
-| `open`/`initialize` | `cam_pipe_open`, plus a `ANativeWindow`-independent surface holder |
-| `set_preview_window` | keeps the window; `ANativeWindow_setBuffersGeometry(width, height, HAL_PIXEL_FORMAT_YV12)` |
-| `start_preview` | two threads: the pipe's frame loop and a display thread that dequeues from it. `cam_pipe_start`, then per frame: `cam_pipe_wait_frame` gives a raw frame, a userspace converter (demosaic + fixed white balance + gamma, from the sensor's `RAW_R` order) writes into the dequeued window buffer, the buffer is queued back |
-| `take_picture` | one frame from the same loop, converted, then either encoded by `/dev/mtk_jpeg` (`SPEC.md` §10) or by a small baseline encoder; the JPEG plus a hand-written EXIF block is handed to the `take_picture` callback |
-| `set_parameters` | exposure and gain through `cam_sensor_set_shutter`/`cam_sensor_set_gain` (already open); every other key ignored |
-| `stop_preview`/`release` | `cam_pipe_stop`, `cam_pipe_close` |
+What is missing before it can replace `hw/camera.mt6737t.so`, in order:
 
-What it still needs from outside this component: ION and M4U (both replaced already by
-`components/graphics` and `components/media`), a display path for the preview window (the open gralloc
-and the stock or open composer), and optionally the JPEG driver. It needs *nothing* from `libcam*`,
-`libimageio*` or `lib3a*` once a register program exists.
+1. **The DMA buffer source.** The pipe needs buffers with an MVA the ISP can write to. The HAL
+   currently uses the test-only malloc source (`src/hal_bufsrc.h`); a ROM build without
+   `CAM_HAL_ALLOW_MALLOC_BUFS` refuses to start preview rather than DMA to placeholder addresses.
+   The device source allocates with ION (components/graphics, `graphics_ion_client.h`) and turns the
+   buffer into an MVA for the camera's IMGO port through `/proc/m4u` — the kernel API takes a
+   userspace VA range and pins it (`m4u.c:595-617` `m4u_alloc_mva`; port `M4U_PORT_IMGO`,
+   `drivers/misc/mediatek/m4u/mt6735/m4u_port.h`; ioctl numbers in
+   `platform/mt6735-k3.18/media_m4u.h`), so it may not need libm4u at all. What would settle it: a
+   phone run of the open pipe with such buffers, watching `dmesg` for DMA faults.
+2. **The register program** (Unknowns row 1): without it the ISP modules are unconfigured and no
+   HAL code fixes that. The capture session above produces it.
+3. **A phone run** of the whole path, and then the install: add `camera.$(TARGET_BOARD_PLATFORM)` to
+   `MTKOSS_camera_PACKAGES` and `lib/hw/camera.$(TARGET_BOARD_PLATFORM).so` to
+   `MTKOSS_camera_REPLACES` (component.mk), with the jpeg component enabled too
+   (`MTKOSS_camera_REQUIRES` does not list it yet because the HAL is not installed).
 
-**Path B - HAL 3 with `LIMITED`.** `camera.device@3.4` behind `provider@2.4`, with
-`ANDROID_REQUEST_AVAILABLE_CAPABILITIES = [BACKWARD_COMPATIBLE, ...]` and one
-`HAL_PIXEL_FORMAT_YCbCr_420_888` output stream. It needs no legacy shim and no HAL 1.0 callbacks, but
-it needs the metadata plumbing (static and dynamic metadata, request/result queues, a 3A thread that
-does nothing but apply the fixed exposure) - a few thousand lines more than Path A. It is the better
-target for a camera that will grow, and it is what a LineageOS 18.1 device normally expects.
-
-Either path first needs §"Unknowns" row 1: without the module register program, pass-1 produces a frame
-with an unconfigured pipeline, and no amount of HAL code fixes that. The honest order is: capture the
-program on the phone with the stock stack running, replay it with `cam_pipe_start`, look at the raw
-frame, then write the converter and the HAL.
+Smaller gaps, all stated in the code: the reported camera orientation is a placeholder constant
+(Unknowns, new row below); recording, auto focus, preview callbacks and EXIF are not implemented;
+the sub sensor is not wired into the open pipe; `take_picture` needs a running preview.
 
 ## How to build
 
@@ -192,7 +240,13 @@ In a LineageOS 18.1 tree, as with every mtk-oss component:
     MTKOSS_BUILD_COMPONENTS := camera
 
 The result is `libmtkoss_camera.so` in `/system/lib` (32-bit): sensor control, the ISP device layer,
-the pass-1 pipe and the register-program loader. It needs nothing from the phone at build time.
+the pass-1 pipe, the register-program loader, the open 3A and the frame converter. It needs nothing
+from the phone at build time.
+
+The same `Android.mk` also defines the open HAL module `camera.$(TARGET_BOARD_PLATFORM).so` (into
+`/system/lib/hw`), but the component does not install it (component.mk explains why: the DMA buffer
+source is still test-only, and the module refuses to start preview in a ROM build). Building it
+requires the jpeg component enabled as well, for `libmtkoss_jpeg`.
 
 The same `Android.mk` builds `isp-dump` into `/system/xbin` as a static binary with no libc, no dynamic
 linker and no crt objects (`LOCAL_NO_CRT`, `-Wl,-e,_start`): it is the only file of this component that
@@ -218,13 +272,21 @@ properties on a built file:
     source tools/emu/env.sh
     components/camera/tests/run.sh /tmp/camera
 
-The run builds the library, the emulated kernel, five drivers and the two tool binaries; checks the ABI
+The run builds the library, the emulated kernel, the HAL module with its fake gralloc, seven drivers
+and the two tool binaries; checks the ABI
 against the platform headers, the kernel's register offsets and the stock constants; replays the sensor
-scenarios, the preview pipe, a timeout, a register program and a programmed preview; checks the call
+scenarios, the preview pipe, a timeout, a register program and a programmed preview; runs the 3A
+scenarios (AWB against hand-computed gains, AE against the hand-computed control law with the sensor
+writes checked in the emulated kernel's trace); drives the HAL through its public interface with a fake
+preview window and fake gralloc (module facts, parameters, preview frames against the hand-computed
+grey, the program file, a still JPEG decoded back to the same grey); checks the call
 order; runs `isp-dump` against the emulated kernel and checks what it asked for and what came back;
 converts a synthetic capture with `tools/dump2program.py` and compares it with the expected program;
 round-trips a whole dump through `cam_pipe_start`; dry-runs `phone-capture.sh`; and ends with the
 stock-library comparison (SKIP where the host cannot load it). It exits non-zero on any difference.
+The HAL scenarios need the jpeg component's test build (`components/jpeg/tests/build.sh`, invoked by
+the camera build script) and take a minute or two under qemu: the converter runs in software on an
+emulated CPU.
 
 Two of those checks are worth naming, because they are the ones that would catch a silent lie:
 
@@ -259,6 +321,17 @@ When a HAL starts using the pipe, the risks to watch are: a second client of `/d
 `T_CLOSE` from one process powers the module off under another, `SPEC.md` §3.4); an ISP reset while
 another pipe streams (`SPEC.md` §6.10); and a captured register program from a *different* sensor mode
 being replayed into a running stream - the program is data, so nothing validates its contents.
+
+The open HAL adds its own, all currently moot because the module is not installed:
+
+- if someone installs `camera.mt6737t.so` from this component before the device buffer source exists,
+  a ROM build refuses `start_preview` (no `CAM_HAL_ALLOW_MALLOC_BUFS`) rather than DMA to placeholder
+  addresses — the camera app would see an open failure, not a crash; a build that defines the macro
+  anyway would corrupt memory, which is exactly why the macro exists as a separate switch;
+- the HAL runs the open 3A every frame, so once it streams, the sensor's exposure and gain change
+  under the app's feet — intended, but the first phone run should watch the trace;
+- the AE target (512 on the 10-bit scale) and the AWB clamp range are chosen constants, not tuning
+  values: the first pictures will be exposed differently from stock.
 
 ## How to go back to the blob
 

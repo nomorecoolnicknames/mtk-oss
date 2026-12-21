@@ -1,0 +1,8 @@
+cameras=1
+info0 ret=0 facing=0 orient=0 version=0x100
+info1 ret=-22
+openlegacy3 ret=-22
+open1 ret=-22
+open0 ret=0
+devversion=0x100
+closed=1

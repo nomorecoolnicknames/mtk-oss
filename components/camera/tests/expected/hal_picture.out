@@ -1,0 +1,7 @@
+open ret=0
+start ret=0
+take ret=0
+pic_ok=1 shutter=1 data=1 getmem=1
+jpeg_size=5425 soi=0xffd8 eoi=0xffd9
+decoded=640x480 r=128..128 g=128..128 b=128..128
+closed=1

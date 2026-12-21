@@ -1,0 +1,9 @@
+open ret=0
+defaults=preview-size=240x320;picture-size=640x480;jpeg-quality=90;preview-format=yv12;
+set1 ret=0
+after=preview-size=160x120;picture-size=640x480;jpeg-quality=80;preview-format=yv12;foo=bar;
+odd ret=-22
+picsize ret=-22
+fmt ret=-22
+quality ret=-22
+closed=1

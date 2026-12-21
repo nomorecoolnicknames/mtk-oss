@@ -151,6 +151,102 @@ if [ "$FAIL" = 0 ]; then
     pass "call sequences, argument orders and error paths"
 fi
 
+# ---- 2b. the open 3A -------------------------------------------------------
+# AWB is pure math over the frame: no emulated kernel, no sensor. The expected gains are computed
+# by hand from the channel means (SPEC.md section 12).
+( cd "$OUT" && timeout 30 "$RUN32" -E LD_LIBRARY_PATH="$LP" "$OUT/threea_t" awb ) \
+    >"$OUT/threea_awb.out" 2>"$OUT/threea_awb.trace"
+if diff -u "$HERE/expected/threea_awb.out" "$OUT/threea_awb.out" >"$OUT/threea_awb.diff"; then
+    pass "3A awb: gray-world gains match the hand-computed values"
+else
+    fail "3A awb: results differ, see $OUT/threea_awb.diff"
+fi
+
+# AE drives the sensor through the same feature ioctls the stock path uses (SET_ESHUTTER 3004,
+# SET_GAIN 3006). The emulated kernel logs every write with its value; the printed state must
+# match the hand-computed control law, and the trace must show the writes actually happened.
+( cd "$OUT" && timeout 30 "$RUN32" -E LD_PRELOAD="$PRELOAD" -E LD_LIBRARY_PATH="$LP" \
+    "$OUT/threea_t" ae ) >"$OUT/threea_ae.out" 2>"$OUT/threea_ae.trace"
+if diff -u "$HERE/expected/threea_ae.out" "$OUT/threea_ae.out" >"$OUT/threea_ae.diff"; then
+    pass "3A ae: exposure states match the hand-computed control law"
+else
+    fail "3A ae: results differ, see $OUT/threea_ae.diff"
+fi
+check_trace threea_ae \
+    '^SENSOR ioctl FEATURE socket=1 id=3004 len_in=4$' \
+    '^SENSOR ioctl FEATURE socket=1 id=3006 len_in=4$' \
+    '^SENSOR shutter socket=1 value=499$' \
+    '^SENSOR shutter socket=1 value=127$' \
+    '^SENSOR shutter socket=1 value=7$' \
+    '^SENSOR gain socket=1 value=163$' \
+    '^SENSOR gain socket=1 value=960$' \
+    '^SENSOR gain socket=1 value=64$'
+if [ "$FAIL" = 0 ]; then
+    pass "3A ae: the sensor writes are the shutter/gain features with the expected values"
+fi
+
+# ---- 2c. the open camera HAL -------------------------------------------------
+# The HAL is driven through its public interface (dlopen + HAL_MODULE_INFO_SYM) with a fake preview
+# window and a fake gralloc (libhalstub.so, preloaded so the HAL's hw_get_module("gralloc") finds
+# it). The emulated kernel fills every frame with a fixed RGGB pattern (EMU_FRAME_FILL), which makes
+# the expected output hand-computable: gray-world gains 2.0/1.0/2.0, every converted pixel the same
+# grey 128, and the JPEG decoding back to exactly that grey.
+HAL_SO="$OUT/camera.$MTKOSS_PLATFORM.so"
+HAL_LP="$LP:$OUT/jpeg"
+run_hal() { # scenario outfile [environment...]
+    local scen=$1
+    local out=$2
+    shift 2
+    local envs=()
+    for e in "$@"; do envs+=(-E "$e"); done
+    ( cd "$OUT" && timeout 240 "$RUN32" "${envs[@]}" \
+        -E LD_PRELOAD="$PRELOAD:$OUT/libhalstub.so" -E LD_LIBRARY_PATH="$HAL_LP" \
+        -E EMU_FRAME_FILL=1 "$OUT/hal_t" "$HAL_SO" "$scen" ) \
+        >"$OUT/$out.out" 2>"$OUT/$out.trace"
+}
+
+for scen in info params; do
+    if run_hal "$scen" "hal_$scen" &&
+        diff -u "$HERE/expected/hal_$scen.out" "$OUT/hal_$scen.out" >"$OUT/hal_$scen.diff"; then
+        pass "HAL $scen: matches expected/hal_$scen.out"
+    else
+        fail "HAL $scen: see $OUT/hal_$scen.diff and $OUT/hal_$scen.trace"
+    fi
+done
+
+# Preview without a register program file: the HAL says so in its log, and the frames still come
+# out (the emulated kernel does not need the program; the phone would).
+if run_hal preview hal_preview &&
+    diff -u "$HERE/expected/hal_preview.out" "$OUT/hal_preview.out" >"$OUT/hal_preview.diff" &&
+    grep -q "no ISP register program found" "$OUT/hal_preview.trace"; then
+    pass "HAL preview: frames converted to the hand-computed grey, missing program reported"
+else
+    fail "HAL preview: see $OUT/hal_preview.diff and $OUT/hal_preview.trace"
+fi
+# The open 3A runs inside the HAL: its exposure writes reach the sensor as feature 3004/3006.
+check_trace hal_preview \
+    '^SENSOR ioctl FEATURE socket=1 id=3004 len_in=4$' \
+    '^SENSOR ioctl FEATURE socket=1 id=3006 len_in=4$'
+
+# With a register program file: the HAL finds it, passes it to the pipe, and the frames are
+# unchanged (the program configures ISP modules the emulated kernel does not model).
+if run_hal preview hal_preview_prog MTKOSS_CAMERA_PROGRAM="$HERE/fixtures/program.txt" &&
+    diff -u "$HERE/expected/hal_preview.out" "$OUT/hal_preview_prog.out" \
+        >"$OUT/hal_preview_prog.diff" &&
+    grep -q "start: ISP register program $HERE/fixtures/program.txt" "$OUT/hal_preview_prog.trace"; then
+    pass "HAL preview with a program file: found, passed to the pipe, frames unchanged"
+else
+    fail "HAL preview with a program file: see $OUT/hal_preview_prog.diff and .trace"
+fi
+
+# Still capture: the JPEG arrives through the HAL1 callbacks and decodes back to the same grey.
+if run_hal picture hal_picture &&
+    diff -u "$HERE/expected/hal_picture.out" "$OUT/hal_picture.out" >"$OUT/hal_picture.diff"; then
+    pass "HAL picture: JPEG delivered through the callbacks and decodes to the expected grey"
+else
+    fail "HAL picture: see $OUT/hal_picture.diff and $OUT/hal_picture.trace"
+fi
+
 # ---- 3. the preview pipe ---------------------------------------------------
 run_pipe() { # scenario outfile [environment...]
     local scen=$1

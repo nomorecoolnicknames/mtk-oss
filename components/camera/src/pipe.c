@@ -256,6 +256,15 @@ int cam_pipe_start(struct cam_pipe *p)
     return 0;
 }
 
+/* The sensor descriptor the pipe opened. A caller that needs to send sensor feature requests
+ * (exposure, gain) while the pipe streams must use this descriptor: a second open of
+ * /dev/kd_camera_hw is the second-client hazard of SPEC.md §3.4, and the kernel's imgsensor state
+ * is per-device, not per-fd. */
+int cam_pipe_sensor_fd(const struct cam_pipe *p)
+{
+    return p ? p->sensor_fd : -1;
+}
+
 int cam_pipe_wait_frame(struct cam_pipe *p, struct cam_pipe_frame *frame, int timeout_ms)
 {
     struct camera_isp_wait_irq irq;

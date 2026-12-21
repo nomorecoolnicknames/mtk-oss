@@ -17,9 +17,30 @@ LOCAL_MODULE_PATH := $(TARGET_OUT)/lib
 # The ABI it speaks is the 32-bit one: the structures carry 4-byte pointers and the sizes inside the
 # ioctl numbers are the 32-bit sizes.
 LOCAL_MULTILIB := 32
-LOCAL_SRC_FILES := src/sensor.c src/isp.c src/pipe.c src/program.c
+LOCAL_SRC_FILES := src/sensor.c src/isp.c src/pipe.c src/program.c src/threea.c \
+    src/hal_convert.c src/hal_buf.c
 LOCAL_C_INCLUDES := $(LOCAL_PATH)/src $(MTKOSS_PLATFORM_DIR)
 LOCAL_SHARED_LIBRARIES := libc
+LOCAL_CFLAGS := -std=c11 -Wall -Werror -Wno-unused-parameter
+include $(BUILD_SHARED_LIBRARY)
+
+# The open camera HAL: a legacy HAL1 module that drops into the camera.$(TARGET_BOARD_PLATFORM).so
+# slot (SPEC.md §13). It is deliberately NOT in MTKOSS_camera_PACKAGES yet: its DMA buffer source is
+# the test-only malloc one (src/hal_bufsrc.h), and without CAM_HAL_ALLOW_MALLOC_BUFS it refuses to
+# start preview rather than run the ISP DMA on placeholder addresses. When the device buffer source
+# (ION + /proc/m4u) exists, add camera.$(TARGET_BOARD_PLATFORM) to MTKOSS_camera_PACKAGES and
+# lib/hw/camera.$(TARGET_BOARD_PLATFORM).so to MTKOSS_camera_REPLACES in component.mk.
+include $(CLEAR_VARS)
+LOCAL_MODULE := camera.$(TARGET_BOARD_PLATFORM)
+LOCAL_MODULE_TAGS := optional
+LOCAL_MODULE_RELATIVE_PATH := hw
+LOCAL_MULTILIB := 32
+LOCAL_SRC_FILES := src/hal.c
+LOCAL_C_INCLUDES := $(LOCAL_PATH)/src $(MTKOSS_PLATFORM_DIR) \
+    $(MTKOSS_ROOT)/common/config $(MTKOSS_ROOT)/components/jpeg/src \
+    system/media/camera/include
+LOCAL_SHARED_LIBRARIES := libmtkoss_camera libmtkoss_jpeg libhardware libc
+LOCAL_STATIC_LIBRARIES := libmtkoss_config
 LOCAL_CFLAGS := -std=c11 -Wall -Werror -Wno-unused-parameter
 include $(BUILD_SHARED_LIBRARY)
 

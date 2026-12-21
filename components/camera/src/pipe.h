@@ -71,6 +71,10 @@ struct cam_pipe *cam_pipe_open(const struct cam_pipe_cfg *cfg);
  * this the sensor streams and cam_pipe_wait_frame returns frames. */
 int cam_pipe_start(struct cam_pipe *p);
 
+/* The sensor descriptor the pipe opened; see pipe.c for why a caller must use this one and not
+ * open the node again. Returns -1 for a NULL pipe. */
+int cam_pipe_sensor_fd(const struct cam_pipe *p);
+
 /* Waits for one pass-1-done interrupt, dequeues the buffer it finished, re-enqueues it and fills
  * *frame. timeout_ms bounds the wait (0 means the kernel's own immediate timeout). Returns 0 with a
  * frame, -1 with errno EAGAIN if no frame arrived in time, or -1 with another errno. */

@@ -51,9 +51,32 @@ INC=(-I"$PLAT" -I"$COMP/src" -I"$OUT/gen")
 
 # The replacement library.
 "$ARMCC" --so "${INC[@]}" "$COMP/src/sensor.c" "$COMP/src/isp.c" "$COMP/src/pipe.c" \
-    "$COMP/src/program.c" \
+    "$COMP/src/program.c" "$COMP/src/threea.c" "$COMP/src/hal_convert.c" "$COMP/src/hal_buf.c" \
     -o "$OUT/libmtkoss_camera.so" -std=c11 -Wall -Werror -Wno-unused-parameter \
     -Wl,-soname,libmtkoss_camera.so
+
+# The open JPEG encoder the HAL links against (components/jpeg; its own tests build the same
+# library the same way).
+"$REPO/components/jpeg/tests/build.sh" "$OUT/jpeg" >/dev/null
+
+# The open camera HAL module, built the way the ROM build defines it (Android.mk) plus the test
+# switches: the malloc DMA buffer source is allowed, and the per-phone configuration is read from
+# the test config directory instead of /vendor/etc/mtkoss. camera_common.h pulls in
+# system/camera_vendor_tags.h, which lives in system/media/camera/include.
+HAL_INC=("${INC[@]}" -I"$REPO/common/config" -I"$REPO/components/jpeg/src" \
+    -I"$MTKOSS_TREE/system/media/camera/include")
+mkdir -p "$OUT/config"
+cp "$DEV/camera.conf" "$OUT/config/camera.conf"
+"$ARMCC" --so "${HAL_INC[@]}" \
+    -DCAM_HAL_ALLOW_MALLOC_BUFS=1 -DMTKOSS_CONFIG_DIR="\"$OUT/config\"" \
+    "$COMP/src/hal.c" "$REPO/common/config/mtkoss_config.c" \
+    -o "$OUT/camera.$MTKOSS_PLATFORM.so" -std=c11 -Wall -Werror -Wno-unused-parameter \
+    -L"$OUT" -L"$OUT/jpeg" -lmtkoss_camera -lmtkoss_jpeg -lhardware \
+    -Wl,-soname,"camera.$MTKOSS_PLATFORM.so"
+
+# The fake gralloc module the HAL tests preload (hal_stub.c explains why it is a separate library).
+"$ARMCC" --so "${INC[@]}" "$HERE/hal_stub.c" -o "$OUT/libhalstub.so" -std=c11 -Wall \
+    -Wno-unused-parameter
 
 # The emulated kernel.
 "$ARMCC" --so "${INC[@]}" "$HERE/emu.c" -o "$OUT/libcamemu.so" -std=c11 -Wall \
@@ -66,6 +89,13 @@ INC=(-I"$PLAT" -I"$COMP/src" -I"$OUT/gen")
 "$ARMCC" "${INC[@]}" "${DEFS[@]}" "$HERE/pipe_t.c" -o "$OUT/pipe_t" \
     -L"$OUT" -lmtkoss_camera -std=c11 -Wall -Werror -Wno-unused-parameter \
     -Wl,-rpath,"$OUT"
+"$ARMCC" "${INC[@]}" "${DEFS[@]}" "$HERE/threea_t.c" -o "$OUT/threea_t" \
+    -L"$OUT" -lmtkoss_camera -std=c11 -Wall -Werror -Wno-unused-parameter \
+    -Wl,-rpath,"$OUT"
+"$ARMCC" "${INC[@]}" -I"$REPO/components/jpeg/src" -I"$MTKOSS_TREE/system/media/camera/include" \
+    "$HERE/hal_t.c" -o "$OUT/hal_t" \
+    -L"$OUT/jpeg" -lmtkoss_jpeg -ldl -std=c11 -Wall -Werror -Wno-unused-parameter \
+    -Wl,-rpath,"$OUT/jpeg"
 "$ARMCC" "${INC[@]}" "$HERE/abi.c" -o "$OUT/abi" -std=c11 -Wall -Werror
 "$ARMCC" "${INC[@]}" "$HERE/stock_probe.c" -o "$OUT/stock_probe" -ldl -std=c11 -Wall \
     -Wno-unused-parameter

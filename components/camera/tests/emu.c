@@ -181,6 +181,29 @@ static uint32_t env_u32(const char *name, uint32_t fallback)
     return (uint32_t)parsed;
 }
 
+/* Simulates the DMA write of a completed frame. The real kernel never touches the caller's vaddr -
+ * the ISP writes through the MVA - but a test that converts pixels needs to see some, so with
+ * EMU_FRAME_FILL set the model writes a fixed pattern into the buffer the interrupt completed:
+ * RGGB (the arrangement the sensor reports, SENSOR_OUTPUT_FORMAT_RAW_R) with R 0x100, G 0x200,
+ * B 0x100 as u16 samples, EMU_FRAME_WIDTH pixels per row (default 640). The values are chosen so
+ * the gray-world AWB gains are exactly 2.0/1.0/2.0 and the converted frame is uniform grey. */
+static void emu_fill_frame(struct emu_rtbuf *b)
+{
+    uint32_t width = env_u32("EMU_FRAME_WIDTH", 640);
+    uint16_t *px = (uint16_t *)(uintptr_t)b->vaddr;
+    uint32_t n = b->size / 2;
+
+    if (width == 0 || b->vaddr == 0)
+        return;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t x = i % width, y = i / width;
+        int c = ((y & 1u) == 0) ? ((x & 1u) == 0 ? 0 : 1) : ((x & 1u) == 0 ? 1 : 2);
+
+        px[i] = (uint16_t)(c == 1 ? 0x200 : 0x100);
+    }
+    logline("ISP dma frame filled mva=0x%x pixels=%u", b->paddr, n);
+}
+
 static void emu_init(void)
 {
     if (g_init)
@@ -824,6 +847,8 @@ static int isp_wait_irq(unsigned long arg)
             if (!g_ring[CAMERA_ISP_DMA_IMGO].buf[slot].filled) {
                 g_ring[CAMERA_ISP_DMA_IMGO].buf[slot].filled = 1;
                 g_ring[CAMERA_ISP_DMA_IMGO].empty--;
+                if (getenv("EMU_FRAME_FILL") != NULL)
+                    emu_fill_frame(&g_ring[CAMERA_ISP_DMA_IMGO].buf[slot]);
             }
             logline("ISP irq PASS1_DONE frame=%u mva=0x%x", g_frames,
                     g_ring[CAMERA_ISP_DMA_IMGO].buf[slot].paddr);

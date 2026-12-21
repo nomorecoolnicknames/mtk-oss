@@ -511,3 +511,114 @@ Deliberate differences from the stock layer:
 * the pipe refuses to write the registers the driver owns (§8) instead of letting a captured program
   overwrite the buffer ring's own base address;
 * a wait that times out is reported as `EAGAIN`, not as a frame.
+
+## 12. The open 3A: what it writes to the sensor, and what it deliberately does not copy
+
+`src/threea.c` is a small auto-exposure / auto-white-balance implementation over the pass-1 Bayer
+frame. It is **not** a replacement for `lib3a.so` / `libcam.hal3a.v3.so`: those carry tuning tables
+(in `libcameracustom.so`) that nobody can recompute without the vendor, and this component copies
+none of them. What it matches is the *interface* the stock 3A writes through, so the ranges agree.
+
+**What the stock 3A writes to the sensor** (the sensor HAL forwards these feature requests to the
+kernel's imgsensor driver, which calls the sensor driver's own functions):
+
+| what | feature id | payload | accepted range | evidence |
+|---|---|---|---|---|
+| exposure | `SENSOR_FEATURE_SET_ESHUTTER` = 3004 | u32, exposure in **lines** | clamped to [7, 0xffff] | `sp0a09mipi_Sensor.c:266-279` (`set_shutter`), min 7 at `:123` |
+| analogue gain | `SENSOR_FEATURE_SET_GAIN` = 3006 | u16 gain code, **0x40 = 1x** | [0x40, 15*0x40], anything else is logged and ignored | `sp0a09mipi_Sensor.c:308-340` (`set_gain`), `kd_imgsensor_define.h:40` (`BASEGAIN`) |
+| frame length (read) | `SENSOR_FEATURE_GET_PERIOD` = 3002 | out: u16 line, u16 frame | preview: line 806, frame 499 | `sp0a09mipi_Sensor.c:57-60`, enum at `kd_imgsensor_define.h:100-108` |
+
+The physical exposure maximum is the frame length of the current mode (499 lines in preview): a
+shutter longer than the frame length cannot be exposed. The sensor reports
+`SENSOR_OUTPUT_FORMAT_RAW_R` — first pixel red, i.e. an RGGB arrangement
+(`sp0a09mipi_Sensor.c:142`, enum `kd_imgsensor_define.h:231-243`).
+
+**AE control law** (`cam_3a_ae_mean_luma`): the mean sample value of the frame is compared with a
+target, and the total exposure is scaled by target/mean — on a linear sensor this converges in one
+step. The desired exposure is spent on shutter lines first (at 1x gain, up to the frame length);
+only what the shutter cannot carry goes to analogue gain (up to 15x), because gain costs
+signal-to-noise. Clamps: shutter [7, frame length], gain [0x40, 0x3c0]. A frame with no measurable
+signal leaves the state unchanged. The result is written through `cam_sensor_set_shutter` /
+`cam_sensor_set_gain`, i.e. feature 3004/3006 exactly as the stock path sends them.
+
+**AWB** (`cam_3a_awb_gray_world`): gray world — the mean of each colour channel is computed by CFA
+position, and the gains that equalise red and blue to the green mean are returned, clamped to
+[0.25, 4.0]. Green is the reference because it has twice the samples of either other channel in
+every Bayer arrangement. A channel with no measurable signal keeps gain 1.0. The gains are
+*computed* here and *applied* by the caller (the open HAL multiplies the Bayer channels before
+demosaic); the stock stack applies them in the ISP, whose gain registers are part of the captured
+register program (§8), not of this component.
+
+**Evidence status**: the ranges and feature ids above are from the kernel source (table above); the
+control law and the gray-world algorithm are this component's own design, not a reversal of
+`lib3a.so` — the stock 3A's per-scene behaviour (its convergence speed, its metering regions, its
+tuning tables) is **unknown** and would have to be captured on the phone to be matched. The
+differential test therefore compares the *sensor writes* (feature ids, payloads, ranges) against
+the kernel contract, not against the stock 3A's decisions.
+
+## 13. The open camera HAL (src/hal.c)
+
+**Why HAL1.** The device tree loads the stock `camera.mt6737t.so` as a legacy HAL 1.0 module, and
+Android 11 still serves such modules: `hardware/interfaces/camera/provider/2.4/default/
+LegacyCameraProviderImpl_2_4.cpp` finds the module with `hw_get_module(CAMERA_HARDWARE_MODULE_ID)`,
+opens it directly or through `open_legacy(..., CAMERA_DEVICE_API_VERSION_1_0, ...)`, and
+`hardware/interfaces/camera/device/1.0/default/CameraDevice.cpp` serves it as
+`android.hardware.camera.device@1.0`. A replacement module therefore drops into the existing slot
+with no metadata plumbing; a HAL3 device would additionally need static metadata, request/result
+queues and a 3A thread (§12 has the 3A, the metadata does not exist). The interface is
+`hardware/libhardware/include/hardware/camera.h` (A11): `camera_module_t` with module API 1.0,
+`camera_device_ops_t`, and `preview_stream_ops_t` for the preview window — note that
+`dequeue_buffer` hands out a `buffer_handle_t *` (a pointer to a stored handle, as
+`CameraDevice.cpp::sDequeueBuffer` does), and that the window's `lock_buffer` is a no-op in the
+HIDL wrapper, so the HAL maps buffers itself through the gralloc module's `lock_ycbcr`.
+
+**What the module reports.** One camera (the main sensor; the sub sensor is not wired into the open
+pipe), `CAMERA_FACING_BACK`, device version 1.0, no static metadata, no vendor tags (module API 1.0:
+the framework may not call `get_vendor_tag_ops`). The orientation is a placeholder constant
+(`CAM_HAL_ORIENTATION`, 0) — what the stock HAL reports is **unknown** and listed in NOTES.md.
+
+**Preview.** `start_preview` sets the window geometry to the requested preview size (default
+240x320, the panel) in `HAL_PIXEL_FORMAT_YV12`, opens the pipe (§6) with the register program from
+`find_program()` (below), initialises the 3A (§12) on the pipe's own sensor descriptor
+(`cam_pipe_sensor_fd` — a second open of `/dev/kd_camera_hw` would be the second-client hazard of
+§3.4), and starts a thread that per frame: waits for the pass-1 frame, runs gray-world AWB and
+mean-luma AE on it (the AE writes go to the sensor as feature 3004/3006), converts the frame with
+`src/hal_convert.c` into a dequeued window buffer (mapped with `lock_ycbcr`, usage
+`GRALLOC_USAGE_SW_WRITE_RARELY`), and enqueues it.
+
+**Still capture.** `take_picture` sets a flag; the preview thread picks it up on the next frame,
+converts the full-size frame to NV21, encodes it with `mtkoss_jpeg_encode` (components/jpeg:
+hardware encoder when physical addresses are handed in, software libjpeg otherwise), and delivers
+it through the HAL1 `get_memory`/`data` callbacks as `CAMERA_MSG_COMPRESSED_IMAGE`, with a
+`CAMERA_MSG_SHUTTER` notify first. Capture requires a running preview (the open pipe has one
+sensor mode); `take_picture` without preview returns `-EINVAL`.
+
+**The register program file.** `find_program()` tries, in order: the `MTKOSS_CAMERA_PROGRAM`
+environment variable (tests and bring-up), `/vendor/etc/mtkoss/camera_program.txt`,
+`/system/etc/mtkoss/camera_program.txt`, `/data/misc/mtkoss/camera_program.txt`. The file is
+produced on the phone from a stock-camera capture (`tools/phone-capture.sh` + `tools/dump2program.py`,
+§8/§9); NOTES.md gives the owner the exact steps. Without it the pipe runs but the ISP modules are
+unconfigured — on the phone that means no usable picture, which is why the capture comes first.
+
+**Parameters.** `set_parameters`/`get_parameters` keep a small key-value store. Known keys:
+`preview-size` (even, at most the sensor mode's 640x480), `picture-size` (must be 640x480 — the
+pipe's one mode), `jpeg-quality` (1-100, mapped to a `JPEG_ENC_QUALITY_*` index by
+`mtkoss_jpeg_quality_index`), `preview-format` (`yv12` only). Anything else is stored and returned
+verbatim; invalid values return `-EINVAL`.
+
+**Not implemented:** recording, auto focus, preview-frame callbacks, EXIF, the sub sensor, and —
+the big one — **DMA buffers on the phone**. The buffer source is the test-only malloc one
+(`src/hal_bufsrc.h`); a ROM build without `CAM_HAL_ALLOW_MALLOC_BUFS` refuses to start preview
+rather than run the ISP DMA on placeholder MVAs. The device source (ION from components/graphics +
+an MVA for the camera's IMGO port through `/proc/m4u`, whose kernel API takes a userspace VA range
+and pins it — `m4u.c:595-617` `m4u_alloc_mva`, port `M4U_PORT_IMGO` in
+`drivers/misc/mediatek/m4u/mt6735/m4u_port.h`) is the known remaining piece; NOTES.md lists what
+would settle it.
+
+**Evidence status.** The module interface, the provider's wrapping of HAL1 modules and the
+`preview_stream_ops` pointer conventions are from the Android 11 source named above. The behaviour
+is tested end to end in emulation (tests/run.sh section 2c): module facts and error paths, parameter
+round trips, preview frames converted to a hand-computed uniform grey through a fake window and
+fake gralloc, the 3A's sensor writes in the emulated kernel's trace, the program file being found
+and passed to the pipe, and a still JPEG that decodes back to the same grey. Nothing has run on the
+phone.

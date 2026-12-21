@@ -7,9 +7,14 @@ What this component contains today:
 
 - `libmtkoss_camera.so`: sensor power-up, chip id, mode selection, exposure and gain through
   `/dev/kd_camera_hw`; the `/dev/camera-isp` device - reference counting, resets, register pairs and
-  the pass-1 buffer ring; and the pass-1 preview pipe on top: TG window, port activation, the ring,
-  the pass-1-done wait and the dequeue, plus the loader for the register program that the phone's own
-  tuning data has to supply.
+  the pass-1 buffer ring; the pass-1 preview pipe on top: TG window, port activation, the ring,
+  the pass-1-done wait and the dequeue; the open 3A (gray-world AWB, mean-luma AE driving the
+  sensor's shutter/gain features); the raw-to-YUV converter; and the loader for the register program
+  that the phone's own tuning data has to supply.
+- `camera.<platform>.so` (defined in `Android.mk`, **not installed**): the open legacy HAL1 module on
+  top of all of it plus `libmtkoss_jpeg` — preview at 240x320, still capture at 640x480, the register
+  program from a file. `SPEC.md` §13 and `NOTES.md` say what is missing before it can replace the
+  stock module (chiefly the DMA buffer source).
 - the specification of the whole minimal preview path (`SPEC.md` §§5-8: the sensor's RAW output, the
   pipe in order, the interrupt and dequeue protocol, and the register program), with the kernel line or
   the blob address behind every claim;
@@ -27,7 +32,7 @@ What this component contains today:
 What it does not contain: the ISP module register values and the sensor tuning tables. They exist only
 inside the closed libraries and cannot be derived without a phone to measure against, so the pipe takes
 them as a data file and refuses the registers the kernel owns (`SPEC.md` §8). `NOTES.md` states the
-split, what would close it, and the smallest HAL that would sit on top.
+split, what would close it, and what the HAL still needs.
 
 ## Building
 

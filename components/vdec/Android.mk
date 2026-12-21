@@ -80,6 +80,19 @@ LOCAL_CFLAGS := -std=c17 -Wall -Wextra -Werror -fvisibility=hidden
 include $(BUILD_SHARED_LIBRARY)
 endif
 
+# When the venc component is built too, components/venc/Android.mk defines
+# this service binary and the config modules below itself — its store carries
+# the encoder next to the decoder, and two definitions of the same module
+# name would collide.  MTKOSS_BUILD_COMPONENTS unset means every component is
+# built.  The static driver library above stays defined either way: the
+# venc service links it.
+ifeq ($(origin MTKOSS_BUILD_COMPONENTS),undefined)
+VDEC_VENC_BUILT := 1
+else
+VDEC_VENC_BUILT := $(filter venc,$(MTKOSS_BUILD_COMPONENTS))
+endif
+ifeq ($(VDEC_VENC_BUILT),)
+
 # The Codec2 component and the service that carries it.
 #
 # It is a /system module, next to the blobs it replaces: the phone has one
@@ -179,3 +192,5 @@ LOCAL_MODULE_CLASS := ETC
 LOCAL_MODULE_PATH := $(TARGET_OUT)/etc/seccomp_policy
 LOCAL_SRC_FILES := configs/$(LOCAL_MODULE)
 include $(BUILD_PREBUILT)
+
+endif # VDEC_VENC_BUILT

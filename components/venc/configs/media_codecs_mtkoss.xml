@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The component list of the mtkoss Codec2 store, both directions.
+
+  Android 11 reads only media_codecs.xml (and media_codecs_c2.xml), so the
+  device includes this file from its own media_codecs.xml, before the platform
+  lists, so that these components rank first for video/avc.  When the venc
+  component is built, this file replaces components/vdec's fragment of the
+  same module name (components/vdec/Android.mk leaves its own out); it carries
+  the decoder entry unchanged plus the encoder.
+
+  The names must match what MtkossStore::listComponents() reports
+  (src/c2/MtkossStore.cpp).
+-->
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.mtkoss.avc.decoder" type="video/avc">
+            <!-- The hardware decodes one picture per call and the component
+                 takes the next call to collect it, so the output delay is 1
+                 (components/vdec/src/c2/C2MtkossAvcDec.cpp). -->
+            <Limit name="size" min="32x32" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-244800" />
+            <Limit name="bitrate" range="1-20000000" />
+            <!-- YV12: what the gralloc of this device accepts for a decoded
+                 frame that the display has to read (components/graphics). -->
+            <Limit name="frame-rate" range="1-960" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+    </Decoders>
+    <Encoders>
+        <MediaCodec name="c2.mtkoss.avc.encoder" type="video/avc">
+            <!-- The limits are the open driver's proven grid, not the stock
+                 OMX component's wider advertised ones (SPEC.md 8,
+                 src/venc_drv.c params_supported).  The frame rate is not
+                 listed because only exactly 15 and 30 fps are proven and a
+                 range cannot express that; the component interface refuses
+                 anything else (src/c2/C2MtkossAvcEnc.cpp). -->
+            <Limit name="size" min="128x100" max="1600x480" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-90000" />
+            <Limit name="bitrate" range="64000-2000000" />
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>
