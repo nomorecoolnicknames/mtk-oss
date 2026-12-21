@@ -581,17 +581,23 @@ the framework may not call `get_vendor_tag_ops`). The orientation is a placehold
 240x320, the panel) in `HAL_PIXEL_FORMAT_YV12`, opens the pipe (§6) with the register program from
 `find_program()` (below), initialises the 3A (§12) on the pipe's own sensor descriptor
 (`cam_pipe_sensor_fd` — a second open of `/dev/kd_camera_hw` would be the second-client hazard of
-§3.4), and starts a thread that per frame: waits for the pass-1 frame, runs gray-world AWB and
-mean-luma AE on it (the AE writes go to the sensor as feature 3004/3006), converts the frame with
-`src/hal_convert.c` into a dequeued window buffer (mapped with `lock_ycbcr`, usage
-`GRALLOC_USAGE_SW_WRITE_RARELY`), and enqueues it.
+§3.4), and starts a thread that per frame: waits for the pass-1 frame, invalidates the ring
+buffer's CPU copy through the buffer source (§14, matched by MVA the way pipe.c matches its ring),
+runs gray-world AWB and mean-luma AE on it (the AE writes go to the sensor as feature 3004/3006),
+converts the frame with `src/hal_convert.c` into a dequeued window buffer (mapped with
+`lock_ycbcr`, usage `GRALLOC_USAGE_SW_WRITE_RARELY`), and enqueues it.
 
 **Still capture.** `take_picture` sets a flag; the preview thread picks it up on the next frame,
-converts the full-size frame to NV21, encodes it with `mtkoss_jpeg_encode` (components/jpeg:
-hardware encoder when physical addresses are handed in, software libjpeg otherwise), and delivers
-it through the HAL1 `get_memory`/`data` callbacks as `CAMERA_MSG_COMPRESSED_IMAGE`, with a
-`CAMERA_MSG_SHUTTER` notify first. Capture requires a running preview (the open pipe has one
-sensor mode); `take_picture` without preview returns `-EINVAL`.
+converts the full-size frame to NV21 **in a buffer from the same DMA buffer source** (§14), so the
+hardware JPEG encoder can be handed the source and destination MVAs (the software fallback uses
+the CPU mappings), flushes the source before the encode and the destination before and after it
+(§14.2: FLUSH_BY_RANGE is clean+invalidate, which is correct for both the hardware and the
+software path), inserts a minimal EXIF APP1 (`src/hal_exif.c`: IFD0 with only the ExifIFD pointer,
+PixelXDimension/PixelYDimension; no orientation — a guessed value would launder the placeholder
+into every picture — and no GPS), and delivers the JPEG through the HAL1 `get_memory`/`data`
+callbacks as `CAMERA_MSG_COMPRESSED_IMAGE`, with a `CAMERA_MSG_SHUTTER` notify first. Capture
+requires a running preview (the open pipe has one sensor mode); `take_picture` without preview
+returns `-EINVAL`.
 
 **The register program file.** `find_program()` tries, in order: the `MTKOSS_CAMERA_PROGRAM`
 environment variable (tests and bring-up), `/vendor/etc/mtkoss/camera_program.txt`,
@@ -606,19 +612,209 @@ pipe's one mode), `jpeg-quality` (1-100, mapped to a `JPEG_ENC_QUALITY_*` index 
 `mtkoss_jpeg_quality_index`), `preview-format` (`yv12` only). Anything else is stored and returned
 verbatim; invalid values return `-EINVAL`.
 
-**Not implemented:** recording, auto focus, preview-frame callbacks, EXIF, the sub sensor, and —
-the big one — **DMA buffers on the phone**. The buffer source is the test-only malloc one
-(`src/hal_bufsrc.h`); a ROM build without `CAM_HAL_ALLOW_MALLOC_BUFS` refuses to start preview
-rather than run the ISP DMA on placeholder MVAs. The device source (ION from components/graphics +
-an MVA for the camera's IMGO port through `/proc/m4u`, whose kernel API takes a userspace VA range
-and pins it — `m4u.c:595-617` `m4u_alloc_mva`, port `M4U_PORT_IMGO` in
-`drivers/misc/mediatek/m4u/mt6735/m4u_port.h`) is the known remaining piece; NOTES.md lists what
-would settle it.
+**Not implemented:** recording, auto focus, preview-frame callbacks, and the sub sensor. The DMA
+buffer source is the device one (§14); the test-only malloc source that earlier rounds used for
+bring-up was removed once the emulated kernel could model `/dev/ion` and `/proc/m4u` — on the
+phone a placeholder MVA means the ISP DMAs to addresses nothing maps, so no placeholder source may
+be reachable from a ROM build.
 
 **Evidence status.** The module interface, the provider's wrapping of HAL1 modules and the
 `preview_stream_ops` pointer conventions are from the Android 11 source named above. The behaviour
-is tested end to end in emulation (tests/run.sh section 2c): module facts and error paths, parameter
-round trips, preview frames converted to a hand-computed uniform grey through a fake window and
-fake gralloc, the 3A's sensor writes in the emulated kernel's trace, the program file being found
-and passed to the pipe, and a still JPEG that decodes back to the same grey. Nothing has run on the
-phone.
+is tested end to end in emulation (tests/run.sh section 2c) **on the device buffer source**:
+module facts and error paths, parameter round trips, preview frames converted to a hand-computed
+uniform grey through a fake window and fake gralloc with the ring buffers allocated from the
+emulated ION heap, the per-frame cache invalidation and the 3A's sensor writes in the emulated
+kernel's trace, the program file being found and passed to the pipe, and a still JPEG — encoded
+from ION buffers with their MVAs handed to the encoder — that carries the minimal EXIF (parsed
+back by an independent implementation in the test driver) and decodes to the same grey. The buffer
+source's kernel-visible sequence is additionally compared command for command with the stock
+`libcamdrv.so` (§14.3). Nothing has run on the phone.
+
+## 14. The DMA buffer source: ION + M4U, the way `libcamdrv.so` does it
+
+The pipe (§6) needs buffers with two addresses: the CPU mapping (`vaddr`) and the address the
+ISP's DMA engine writes to (`mva`, an M4U IOVA). This section specifies where the stock stack gets
+them and what the open HAL's device buffer source (`src/hal_bufsrc_ion.c`) does. All binary
+references are into the phone's `system/lib/libcamdrv.so` (its `IMemDrvImp`, from
+`vendor/.../mtkcam/legacy/platform/mt6735/core/drv/imem/imem_drv.cpp` per the library's own log
+strings); kernel references are `file:line` in the 3.18 tree.
+
+### 14.1 The stock sequence
+
+**Init** (`IMemDrvImp::init` 0x24cc0), once per process, under a mutex:
+
+1. `new MTKM4UDrv` (0x24d26) — the constructor opens `/proc/m4u` (the open replacement in
+   components/media/src/m4u.cpp does exactly this).
+2. `mt_ion_open("imem_drv.cpp")` (0x24d32; the name string is at 0x30a6a) — opens `/dev/ion` and
+   names the client (components/graphics/ion_mtk/ion_mtk.c `mt_ion_open`).
+3. `open("/dev/camera-isp", O_RDONLY)` (0x24d8c) and `ioctl(fd, 0xc00c6b0f, {ctrl=1, id=0,
+   value=&count})` (0x24e00) — `CAMERA_ISP_IOCTL_REF_CNT` with `ISP_REF_CNT_INC` /
+   `ISP_REF_CNT_ID_IMEM` (platform `camera_isp.h`:218-233); the ISP stays clocked while a client
+   holds the reference.
+4. On the first user only (refcount 0→1, the `ldrex/strex` at 0x24e50): twenty
+   `m4u_config_port` calls (0x24e90-0x24fe0), each with a 24-byte `M4U_PORT_STRUCT`
+   `{ePortID, Virtuality=1, Security=0, domain=3, Distance=1, Direction=0}` built at
+   0x24e6e-0x24e8a, in this order (each load resolved through its GOT relocation):
+
+   | # | Port | Call site | # | Port | Call site |
+   |---|---|---|---|---|---|
+   | 1 | IMGO (14) | 0x24e88 | 11 | IMGI (25) | 0x24f42 |
+   | 2 | RRZO (15) | 0x24e9a | 12 | IMG2O (26) | 0x24f52 |
+   | 3 | AAO (16) | 0x24eac | 13 | IMG3O (27) | 0x24f66 |
+   | 4 | ESFKO (18) | 0x24eba | 14 | VIPI (28) | 0x24f76 |
+   | 5 | IMGO_S (19) | 0x24ed6 | 15 | VIP2I (29) | 0x24f8a |
+   | 6 | LSCI (20) | 0x24ee6 | 16 | VIP3I (30) | 0x24f9a |
+   | 7 | LSCI_D (21) | 0x24efa | 17 | LCEI (31) | 0x24fae |
+   | 8 | BPCI (22) | 0x24f0a | 18 | RB (32) | 0x24fbe |
+   | 9 | BPCI_D (23) | 0x24f1e | 19 | RP (33) | 0x24fd2 |
+   | 10 | UFDI (24) | 0x24f2e | 20 | WR (34) | 0x24fe0 |
+
+   (LCSO/17 is the one camera port not in the list.) The port values are the ones the stock
+   `libm4u.so` exports (read from its data: IMGO=14, IMGI=25, ...; they match
+   `platform/mt6735-k3.18/media_m4u.h`).
+
+**Allocation** (`IMemDrvImp::allocVirtBuf` 0x245ec, for an `IMEM_BUF_INFO` {+0 size, +4 memID,
++8 virtAddr, +0xc phyAddr, +0x10 security, +0x14 coherent, +0x18 uncached-flag}):
+
+1. `ion_alloc(ionfd, size, align=0, heap_mask=0x400, flags, &handle)` (0x24680) — heap mask 0x400
+   is `ION_HEAP_MULTIMEDIA_MASK` (heap id 10, platform `graphics_ion.h`:50-53), i.e. the
+   multimedia heap; `flags` is 3 (`ION_FLAG_CACHED|ION_FLAG_CACHED_NEEDS_SYNC`) when the info's
+   +0x18 field is 0, else 0 (0x24666-0x24678).
+2. `ion_share(ionfd, handle, &share_fd)` (0x246ba); the share fd becomes `info->memID`.
+3. `ion_mmap(ionfd, NULL, size, prot=3 (READ|WRITE), flags=1 (MAP_SHARED), share_fd, offset=0)`
+   (0x246fe) → `info->virtAddr`.
+
+**MVA** (`IMemDrvImp::mapPhyAddr` 0x25234). Two paths, chosen by `info->memID`:
+
+- `memID >= 0` (a share fd — including the one `allocVirtBuf` just stored): `ion_import(ionfd,
+  memID, &h)` (0x2538e); `ion_custom_ioctl(ionfd, cmd=1 (ION_CMD_MULTIMEDIA), {mm_cmd=0
+  (ION_MM_CONFIG_BUFFER), handle=h, eModuleID=25 (M4U_PORT_IMGI, loaded at 0x253d6),
+  security=info+0x10, coherent=info+0x14})` (0x253e2); `ion_custom_ioctl(ionfd, cmd=0
+  (ION_CMD_SYSTEM), {sys_cmd=1 (ION_SYS_GET_PHYS), handle=h, &phys})` (0x2543c);
+  `info->phyAddr = phys` (0x25472); `ion_free(ionfd, h)` (0x25476). A second config of the same
+  buffer answers `-0x10000` and is logged, not fatal (0x253e6-0x25402).
+- `memID < 0` (no share fd): a virtual call to `allocM4UMemory` (vtable+0x34 = 0x339c4, called at
+   0x25382) → `m4u_alloc_mva(port=IMGI, va=info->virtAddr, size=info->size, prot=3
+   (M4U_PROT_READ|WRITE), flags=1 (M4U_FLAGS_SEQ_ACCESS), &mva)` (0x2448c), then
+   `m4u_cache_sync(IMGI, sync=2 (M4U_CACHE_FLUSH_BY_RANGE), va, size, mva)` (0x24510).
+   `allocM4UMemory`'s fourth argument (an int, the memID) is only logged.
+
+**Cache maintenance** (`IMemDrvImp::cacheSyncbyRange` 0x24168; ctrl 0 = flush, 1 = invalidate):
+
+- `memID < 0`: `m4u_cache_sync(IMGI, ctrl ? ctrl : 2, va, size, mva)` (0x24230) — ctrl 0 maps to
+  `M4U_CACHE_FLUSH_BY_RANGE` (2), ctrl 1 to `M4U_CACHE_INVALID_BY_RANGE` (1).
+- `memID >= 0`: `ion_import` (0x2426a), `ion_custom_ioctl(ionfd, 0, {sys_cmd=0
+  (ION_SYS_CACHE_SYNC), handle, va, size, sync_type})` (0x242e2) with sync_type 2 for flush and
+  ctrl for invalidate, then `ion_free` (0x24318/0x24344).
+- ctrl 0 with `size >= 0x3200000`: `m4u_cache_flush_all` instead (0x2419a) — a whole-cache flush
+  for very large buffers.
+
+**Teardown.** `freeVirtBuf` (0x23e18): `memID < 0` → plain `free(virtAddr)` (0x23e7c); otherwise
+`ion_import` (0x23eac), `ion_free` (0x23ee2), `ion_munmap(ionfd, virtAddr, size)` (0x23f14),
+`ion_share_close(ionfd, memID)` (0x23f1c), `ion_free` again (0x23f24). The two `ion_free` calls
+are not a double free: the kernel's `ion_import_dma_buf` returns the *same* handle when the
+buffer is already imported in this client ("if a handle exists for this buffer just take a
+reference to it", `drivers/staging/android/ion/ion.c`, `ion_import_dma_buf`), so the first frees
+the import reference and the second the original allocation reference.
+`uninit` (0x248d4): `ioctl(REF_CNT, {ctrl=2 (DEC), ...})` (0x24954), `close(isp fd)` (0x249c8),
+`ion_close` (0x24a14), `delete MTKM4UDrv` (0x24a1e).
+
+### 14.2 What the kernel does with these calls
+
+- `ION_MM_CONFIG_BUFFER` only *records* `{eModuleID, security, coherent}` on the multimedia-heap
+  buffer (`drivers/staging/android/ion/mtk/ion_mm_heap.c:764-801`); a second config with
+  different security/coherent is refused with `-ION_ERROR_CONFIG_LOCKED`.
+- `ION_SYS_GET_PHYS` reaches `ion_mm_heap_phys` (`ion_mm_heap.c:340-366`), which lazily calls
+  `m4u_alloc_mva_sg(eModuleID, sg_table, size, security, coherent, &MVA)` and returns the MVA.
+  `m4u_alloc_mva_sg` (`drivers/misc/mediatek/m4u/2.0/m4u.c:719-740`) builds
+  `prot = M4U_PROT_READ|M4U_PROT_WRITE | (coherent ? M4U_PROT_SHARE|M4U_PROT_CACHE : 0) |
+  (security ? M4U_PROT_SEC : 0)` and maps the buffer's pages into
+  `m4u_get_domain_by_port(port)` (`m4u.c:655`).
+- **There is exactly one M4U domain on this platform**: `m4u_get_domain_by_port` returns
+  `&gM4uDomain` unconditionally and `m4u_get_domain_nr()` returns 1
+  (`drivers/misc/mediatek/m4u/mt6735/m4u_hw.c:1974-1988`). An MVA allocated under *any* port is
+  therefore valid for *every* port — which is why the stock can hardcode `M4U_PORT_IMGI` as the
+  eModuleID for buffers the IMGO port writes, and why the open HAL can do the same. The port
+  number only matters for bookkeeping and TLB operations.
+- Port translation is **not** on by default: `_m4u_config_port`
+  (`drivers/misc/mediatek/m4u/mt6735/m4u_hw.c:1147-1197`) writes the `SMI_LARB_MMU_EN` bit for
+  the port from `Virtuality`. Without the config calls of §14.1 step 4 the ISP would treat the
+  MVA as a physical address. The `domain` field is not written by the kernel (the write is
+  commented out at `m4u_hw.c:1183-1186`, with the comment "multimedia engines will should set
+  domain as 3" — where the stock's domain=3 comes from).
+- `MTK_M4U_T_CONFIG_PORT` copies `sizeof(M4U_PORT_STRUCT)` = 24 bytes from userspace
+  (`drivers/misc/mediatek/m4u/2.0/m4u.c:2073-2083`).
+- Cache sync **by handle**: `ion_sys_cache_sync` (`drivers/staging/android/ion/mtk/ion_drv.c:120-`
+  ) resolves the handle, walks the buffer's sg_table and maintains each page through a kernel
+  mapping. The `_USE_VA` sync types take the user-VA path instead — the variants that crashed
+  this phone's kernel in the venc stream (components/venc/NOTES.md); the open code never uses
+  them.
+- When the last handle of a configured buffer dies, the kernel deallocates the MVA itself
+  (`ion_mm_heap.c:279-280`, `ion_mm_heap_free_bufferInfo` → `m4u_dealloc_mva_sg`), so userspace
+  teardown is only munmap + share_close + free.
+
+### 14.3 What the open HAL implements
+
+`src/hal_bufsrc_ion.c` implements `struct cam_hal_bufsrc` (§13) with the stock sequence, minus
+the parts that exist only because the stock `IMEM_BUF_INFO` keeps a share fd instead of a handle:
+
+- **Open** (first `alloc`): `mt_ion_open("imem_drv.cpp")` — the same client name as the stock,
+  so the ION debugfs looks the same; `open("/proc/m4u", O_RDONLY)`; the twenty
+  `m4u_config_port` calls of §14.1 in the same order with the same 24-byte structs.
+- **alloc(size, count)**: per buffer `ion_alloc_mm(fd, size, 0, 3, &handle)` → `ion_share` →
+  `ion_mmap(NULL, size, READ|WRITE, MAP_SHARED, share_fd, 0)` →
+  `ion_custom_ioctl(ION_CMD_MULTIMEDIA, {ION_MM_CONFIG_BUFFER, handle, eModuleID=M4U_PORT_IMGI,
+  security=0, coherent=0})` → `ion_custom_ioctl(ION_CMD_SYSTEM, {ION_SYS_GET_PHYS, handle,
+  &mva})`. security=0/coherent=0 give `prot = READ|WRITE` (non-secure, non-coherent DMA with
+  explicit cache maintenance — the same combination components/venc runs on the phone).
+  eModuleID is `M4U_PORT_IMGI` exactly as the stock hardcodes it (libcamdrv.so+0x253d6); §14.2
+  says why that is valid for the IMGO writer.
+- **invalidate(buf)** (new `cam_hal_bufsrc` op): `ion_custom_ioctl(ION_CMD_SYSTEM,
+  {ION_SYS_CACHE_SYNC, handle, va, size, ION_CACHE_INVALID_BY_RANGE})` — by handle, never the
+  `_USE_VA` forms. The HAL calls it after `cam_pipe_wait_frame` and before any CPU read of the
+  frame (the 3A and the converter).
+- **flush(buf)** (new op): the same ioctl with `ION_CACHE_FLUSH_BY_RANGE` — clean+invalidate
+  (`__ion_cache_sync_kernel` maps it to `dmac_flush_range`, `ion_drv.c:77-84`). The HAL calls it
+  before a CPU-written buffer is handed to hardware (the still-capture NV21 source), on the JPEG
+  destination before the encode (a recycled buffer can hold dirty CPU lines that would clobber
+  the hardware's DMA), and after the encode before the CPU reads the destination — the one
+  operation that is correct for both encode paths: hardware-written data is fetched from memory,
+  software-written data is written back from the CPU's dirty lines and re-fetched
+  (`ION_CACHE_INVALID_BY_RANGE` alone would discard the software encoder's work).
+- **release**: `ion_munmap` → `ion_share_close` → `ion_free`; the kernel drops the MVA with the
+  buffer (§14.2).
+
+The malloc source that earlier rounds used for bring-up is **removed**: the emulated kernel now
+models `/dev/ion` and `/proc/m4u` (AUDIT.md), so every test — including the HAL's — runs on the
+device source, and no placeholder-MVA code is reachable from a ROM build.
+
+**What is not implemented:** the `m4u_alloc_mva` path of §14.1 (pinning a VA range the HAL does
+not own — the stock uses it for buffers with no share fd; the open HAL allocates every buffer
+itself, so it never needs it), the `size >= 0x3200000` whole-cache flush (the HAL's buffers are
+under 1 MB), and `IMemDrvImp`'s ISP reference count (the pipe takes its own reference, §6).
+
+**Findings from driving the stock library** (tests/stock_imem.c, this round):
+
+- The stock's by-handle `cacheSyncbyRange` **never writes the va/size fields** of the
+  `ION_SYS_CACHE_SYNC` parameter — they stay stack garbage (disassembly: the only stores to the
+  parameter are sys_cmd, handle and sync_type, at 0x2429e-0x242b0). This is harmless because the
+  kernel ignores va/size for the by-handle sync types and walks the buffer's pages itself
+  (`ion_drv.c:137-199`); the open source sets them explicitly, which is deterministic and no
+  less correct. The differential comparison normalizes the two fields away.
+- The stock's `unmapPhyAddr` on the ION path (memID >= 0) issues **no kernel calls at all**: it
+  only unlinks the stock's internal bookkeeping record (0x2575e-0x257c4). The MVA's lifetime is
+  the kernel's, tied to the last handle — which is exactly what the open source relies on.
+- The stock `libion.so` imports bionic's fortify wrapper `__open_2` rather than `open`, so an
+  LD_PRELOAD that interposes only `open`/`openat` never sees its `/dev/ion` open; the emulated
+  kernel interposes `__open_2` as well (tests/emu.c).
+
+**Evidence status.** Every address in §14.1 was read in the disassembly of the phone's
+`libcamdrv.so`; the kernel behaviour is cited line by line. The differential test (tests/run.sh
+section 2d) drives the stock library's own `IMemDrvImp` interface under `run32` against the
+emulated `/dev/ion` + `/proc/m4u` + `/dev/camera-isp` with the same call shape as the open source
+and compares the normalized kernel-visible commands: **34 commands, identical** — the twenty port
+configs in stock order with the same 24-byte arguments, `ALLOC len/align heap=0x400 flags=0x3`,
+`mmap prot=3`, `CONFIG_BUFFER module=25 (IMGI) sec=0 coh=0`, `GET_PHYS`, and `CACHE_SYNC` flush
+(2) / invalidate (1). Normalized away, per the list above: the stock's import/free reference
+dance, its ISP reference count, handle/fd/MVA/VA values, and the cache-sync va/size garbage.
+Nothing has run on the phone.

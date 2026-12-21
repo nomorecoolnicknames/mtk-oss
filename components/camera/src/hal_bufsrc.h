@@ -4,17 +4,20 @@
  *
  * The pipe does not allocate memory (pipe.h): the caller hands in buffers with a CPU mapping
  * (vaddr) and the address the ISP's DMA engine writes to (mva). Where those come from is the
- * buffer source's business, and it is the one part of the HAL that cannot be exercised without the
- * phone:
+ * buffer source's business. There is exactly one source, cam_hal_bufsrc_ion (hal_bufsrc_ion.c):
+ * ION multimedia-heap buffers with an MVA from the kernel's M4U, the way the stock libcamdrv.so
+ * does it (SPEC.md §14). An earlier malloc source with placeholder MVAs existed for bring-up and
+ * was removed once the emulated kernel could model /dev/ion and /proc/m4u: on the phone the ISP
+ * would DMA to addresses nothing maps, so a placeholder source must never be reachable from a
+ * ROM build.
  *
- *   - cam_hal_bufsrc_malloc (hal_buf.c) hands out malloc'd memory with placeholder MVAs. It is
- *     what the tests run against the emulated kernel, where the MVA is only logged. It must not
- *     be used on the phone: the ISP would DMA to an address nothing maps.
- *   - the device source still has to be written: allocate with ION (components/graphics,
- *     graphics_ion_client.h) and turn the buffer into an MVA for the camera's IMGO port through
- *     /proc/m4u (platform/mt6735-k3.18/media_m4u.h; the kernel takes a userspace VA range and pins
- *     it, m4u.c:595-617 m4u_alloc_mva, port M4U_PORT_IMGO in m4u_port.h). NOTES.md lists what
- *     would settle it.
+ * Cache maintenance is the source's job too, because only it knows which buffers are cached and
+ * how the kernel wants them synced (by ION handle, never the _USE_VA forms — SPEC.md §14.2):
+ * `flush` before hardware reads a buffer the CPU wrote, `invalidate` before the CPU reads a
+ * buffer hardware wrote.
+ *
+ * Serialization: alloc/release are called with the HAL's lock held; flush/invalidate run on the
+ * preview thread, which stop_preview joins before any release. A source may rely on that.
  */
 #ifndef MTKOSS_CAMERA_HAL_BUFSRC_H
 #define MTKOSS_CAMERA_HAL_BUFSRC_H
@@ -33,10 +36,18 @@ struct cam_hal_bufsrc {
     int (*alloc)(struct cam_hal_bufsrc *s, uint32_t size, int count, struct cam_pipe_buffer *out);
     /* Releases buffers allocated by alloc. */
     void (*release)(struct cam_hal_bufsrc *s, struct cam_pipe_buffer *bufs, int count);
+    /* Cleans the CPU copy of buf before hardware reads it. Returns 0 or -1 with errno set. */
+    int (*flush)(struct cam_hal_bufsrc *s, const struct cam_pipe_buffer *buf);
+    /* Discards the CPU copy of buf before the CPU reads what hardware wrote. 0 or -1 with errno. */
+    int (*invalidate)(struct cam_hal_bufsrc *s, const struct cam_pipe_buffer *buf);
+    /* Tears the source down: releases anything still allocated, closes what it opened, frees
+     * the source itself. Called from hal_close_dev after the pipe is stopped. */
+    void (*destroy)(struct cam_hal_bufsrc *s);
 };
 
-/* The malloc source: test and bring-up only, see the comment at the top. */
-struct cam_hal_bufsrc *cam_hal_bufsrc_malloc(void);
+/* The device source: ION + M4U (SPEC.md §14). The fds are opened lazily on the first alloc;
+ * creation itself only fails on out-of-memory. */
+struct cam_hal_bufsrc *cam_hal_bufsrc_ion(void);
 
 #ifdef __cplusplus
 }

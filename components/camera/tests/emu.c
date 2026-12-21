@@ -23,20 +23,26 @@
 
 #include "camera_isp.h"
 #include "camera_sensor.h"
+#include <graphics_ion.h>
+#include <media_m4u.h>
 
 #define MAX_FDS 32
 
-enum node { NODE_NONE, NODE_SENSOR, NODE_ISP };
+enum node { NODE_NONE, NODE_SENSOR, NODE_ISP, NODE_ION, NODE_M4U, NODE_ION_SHARE };
 
 struct fakefd {
     int used;
     int node;
     int ref;
+    int aux; /* NODE_ION_SHARE: index into g_ion, -1 otherwise */
 };
 
 static struct fakefd g_fd[MAX_FDS];
 static int g_init;
 static FILE *g_log;
+
+/* Defined with the /dev/ion model further down; close() needs it for share fds. */
+static void ion_share_fd_closed(int fd);
 
 static int (*real_open)(const char *, int, ...);
 static int (*real_openat)(int, const char *, int, ...);
@@ -243,6 +249,7 @@ static struct fakefd *alloc_fd(int node)
             g_fd[i].used = 1;
             g_fd[i].node = node;
             g_fd[i].ref = 200 + i;
+            g_fd[i].aux = -1;
             return &g_fd[i];
         }
     }
@@ -257,6 +264,10 @@ static int node_for(const char *path)
         return NODE_SENSOR;
     if (strcmp(path, CAMERA_ISP_DEV) == 0)
         return NODE_ISP;
+    if (strcmp(path, ION_DEVICE_PATH) == 0)
+        return NODE_ION;
+    if (strcmp(path, MEDIA_M4U_DEVICE) == 0)
+        return NODE_M4U;
     return NODE_NONE;
 }
 
@@ -319,6 +330,14 @@ int openat(int dirfd, const char *path, int flags, ...)
     return emu_open_at(dirfd, path, flags, mode);
 }
 
+/* Bionic's fortify wrapper for the two-argument open (libc/bionic/open.cpp). The stock
+ * libion.so imports __open_2 rather than open, and libc.so binds the wrapper internally, so
+ * without this interposition its /dev/ion open would reach the real kernel and fail. */
+int __open_2(const char *path, int flags)
+{
+    return emu_open_at(AT_FDCWD, path, flags, 0);
+}
+
 /* What the client left in the mapped register window. The kernel's own registers must hold what the
  * model wrote (the DMA base address of the last frame), and nothing may have touched the frame
  * counter or the reset register; the rest is the client's. */
@@ -351,6 +370,8 @@ int close(int fd)
     f = find_fd(fd);
     if (f != NULL) {
         logline("close fd=%d node=%d", fd, f->node);
+        if (f->node == NODE_ION_SHARE)
+            ion_share_fd_closed(f->ref);
         f->used = 0;
         return 0;
     }
@@ -1001,6 +1022,356 @@ static int isp_ioctl(unsigned int cmd, unsigned long arg)
     }
 }
 
+/* ---- /dev/ion and /proc/m4u --------------------------------------------------------------------
+ * The model behind the device buffer source (src/hal_bufsrc_ion.c) and the stock libcamdrv.so
+ * differential drive. Every answer is checked against the kernel source in AUDIT.md; the
+ * citation is repeated at each handler. One record per buffer: the handle with the reference
+ * count ion_import/ion_free maintain (ion.c), the share fd, the config ION_MM_CONFIG_BUFFER
+ * records (ion_mm_heap.c:764-801), and the MVA ION_SYS_GET_PHYS lazily allocates
+ * (ion_mm_heap.c:340-366). Only the multimedia heap is modelled past allocation; the other
+ * registered heaps (ion_drv.c:616-641: system_contig id 1, carveout id 2, multimedia id 10)
+ * are accepted at ALLOC and refuse the multimedia commands the way the kernel does. */
+
+#define EMU_ION_MAX_BUFS 16
+
+struct emu_ion_buf {
+    int used;
+    int handle;
+    int handle_refs;   /* references on the handle: ALLOC 1, each IMPORT +1, each FREE -1 */
+    uint32_t len;
+    uint32_t heap_mask;
+    uint32_t flags;
+    int share_fd;      /* fake fd ref of the open ION_IOC_SHARE, -1 when none or closed */
+    int32_t module;    /* eModuleID, -1 until configured (ion_mm_heap.c:346-349) */
+    uint32_t security;
+    uint32_t coherent;
+    uint32_t mva;      /* 0 until the first ION_SYS_GET_PHYS allocates it */
+    void *mapping;     /* client VA from mmap on the share fd */
+    size_t map_len;
+};
+
+static struct emu_ion_buf g_ion[EMU_ION_MAX_BUFS];
+static int g_ion_next_handle = 1;
+static uint32_t g_ion_next_mva = 0x60000000u;
+
+static struct emu_ion_buf *ion_buf_by_handle(int handle)
+{
+    for (int i = 0; i < EMU_ION_MAX_BUFS; i++)
+        if (g_ion[i].used && g_ion[i].handle == handle && g_ion[i].handle_refs > 0)
+            return &g_ion[i];
+    return NULL;
+}
+
+static struct emu_ion_buf *ion_buf_by_share_fd(int fd)
+{
+    for (int i = 0; i < EMU_ION_MAX_BUFS; i++)
+        if (g_ion[i].used && g_ion[i].share_fd == fd)
+            return &g_ion[i];
+    return NULL;
+}
+
+/* The kernel frees the buffer when the last handle reference and the last dma_buf fd are gone,
+ * and the MVA with it (ion_mm_heap.c:279-280). */
+static void ion_buf_gc(struct emu_ion_buf *b)
+{
+    if (b->handle_refs == 0 && b->share_fd < 0 && b->mapping == NULL) {
+        logline("ION buffer handle=%d freed, mva=0x%x released", b->handle, b->mva);
+        memset(b, 0, sizeof(*b));
+        b->share_fd = -1;
+        b->module = -1;
+    }
+}
+
+static void ion_share_fd_closed(int fd)
+{
+    struct emu_ion_buf *b = ion_buf_by_share_fd(fd);
+
+    if (b) {
+        logline("ION share fd=%d closed (handle=%d)", fd, b->handle);
+        b->share_fd = -1;
+        ion_buf_gc(b);
+    }
+}
+
+static int ion_alloc_ioctl(unsigned long arg)
+{
+    struct ion_allocation_data *d = (struct ion_allocation_data *)(uintptr_t)arg;
+    struct emu_ion_buf *b = NULL;
+
+    /* ion.c ion_alloc: a zero length is -EINVAL, a mask no registered heap matches is -ENODEV
+     * ("buffer is null"). The registered heap ids are 1, 2 and 10 (ion_drv.c:616-641). */
+    if (d->len == 0) {
+        logline("ION ioctl ALLOC len=0 -> -EINVAL");
+        errno = EINVAL;
+        return -1;
+    }
+    if (!(d->heap_id_mask & ((1u << 1) | (1u << 2) | ION_HEAP_MULTIMEDIA_MASK))) {
+        logline("ION ioctl ALLOC len=%u heap=0x%x -> -ENODEV (no registered heap matches)",
+                d->len, d->heap_id_mask);
+        errno = ENODEV;
+        return -1;
+    }
+    for (int i = 0; i < EMU_ION_MAX_BUFS; i++)
+        if (!g_ion[i].used) {
+            b = &g_ion[i];
+            break;
+        }
+    if (!b) {
+        logline("ION ioctl ALLOC len=%u -> -ENOMEM (model full)", d->len);
+        errno = ENOMEM;
+        return -1;
+    }
+    memset(b, 0, sizeof(*b));
+    b->used = 1;
+    b->handle = g_ion_next_handle++;
+    b->handle_refs = 1;
+    b->len = d->len;
+    b->heap_mask = d->heap_id_mask;
+    b->flags = d->flags;
+    b->share_fd = -1;
+    b->module = -1;
+    d->handle = b->handle;
+    logline("ION ioctl ALLOC len=%u align=%u heap=0x%x flags=0x%x -> handle=%d",
+            d->len, d->align, d->heap_id_mask, d->flags, b->handle);
+    return 0;
+}
+
+static int ion_free_ioctl(unsigned long arg)
+{
+    struct ion_handle_data *d = (struct ion_handle_data *)(uintptr_t)arg;
+    struct emu_ion_buf *b = ion_buf_by_handle(d->handle);
+
+    /* ion.c ion_ioctl ION_IOC_FREE: an unknown handle is -EINVAL. This is also the answer the
+     * libion legacy probe gets for handle 0, which is how it tells this kernel from the legacy
+     * ABI (ENOTTY). */
+    if (!b) {
+        logline("ION ioctl FREE handle=%d -> -EINVAL", d->handle);
+        errno = EINVAL;
+        return -1;
+    }
+    b->handle_refs--;
+    logline("ION ioctl FREE handle=%d refs=%d", d->handle, b->handle_refs);
+    ion_buf_gc(b);
+    return 0;
+}
+
+static int ion_share_ioctl(unsigned long arg)
+{
+    struct ion_fd_data *d = (struct ion_fd_data *)(uintptr_t)arg;
+    struct emu_ion_buf *b = ion_buf_by_handle(d->handle);
+    struct fakefd *f;
+
+    if (!b) {
+        logline("ION ioctl SHARE handle=%d -> -EINVAL", d->handle);
+        errno = EINVAL;
+        return -1;
+    }
+    f = alloc_fd(NODE_ION_SHARE);
+    if (!f) {
+        errno = EMFILE;
+        return -1;
+    }
+    f->aux = (int)(b - g_ion);
+    b->share_fd = f->ref;
+    d->fd = f->ref;
+    logline("ION ioctl SHARE handle=%d -> fd=%d", d->handle, f->ref);
+    return 0;
+}
+
+static int ion_import_ioctl(unsigned long arg)
+{
+    struct ion_fd_data *d = (struct ion_fd_data *)(uintptr_t)arg;
+    struct emu_ion_buf *b = ion_buf_by_share_fd(d->fd);
+
+    /* ion.c ion_import_dma_buf: if a handle exists for this buffer just take a reference to it;
+     * otherwise mint a new one for the same dma_buf. */
+    if (!b) {
+        logline("ION ioctl IMPORT fd=%d -> -EINVAL (not a dma-buf)", d->fd);
+        errno = EINVAL;
+        return -1;
+    }
+    if (b->handle_refs == 0)
+        b->handle = g_ion_next_handle++;
+    b->handle_refs++;
+    d->handle = b->handle;
+    logline("ION ioctl IMPORT fd=%d -> handle=%d refs=%d", d->fd, b->handle, b->handle_refs);
+    return 0;
+}
+
+static int ion_custom_mm(unsigned long arg)
+{
+    ion_mm_data_t *mm = (ion_mm_data_t *)(uintptr_t)arg;
+
+    switch (mm->mm_cmd) {
+    case ION_MM_CONFIG_BUFFER: {
+        struct emu_ion_buf *b;
+        int32_t handle = mm->config_buffer_param.handle;
+
+        /* ion_mm_heap.c:755-828: handle 0 is -EFAULT, an unknown handle -EINVAL; while the MVA
+         * does not exist the config is (re)recorded, once it exists a different
+         * security/coherent is refused with -ION_ERROR_CONFIG_LOCKED, returned raw. */
+        if (handle == 0) {
+            logline("ION ioctl CUSTOM mm=CONFIG_BUFFER handle=0 -> -EFAULT");
+            errno = EFAULT;
+            return -1;
+        }
+        b = ion_buf_by_handle(handle);
+        if (!b) {
+            logline("ION ioctl CUSTOM mm=CONFIG_BUFFER handle=%d -> -EINVAL", handle);
+            errno = EINVAL;
+            return -1;
+        }
+        if (!(b->heap_mask & ION_HEAP_MULTIMEDIA_MASK)) {
+            /* ion_mm_heap.c:820-823: not a multimedia/FB heap, logged and answered 0. */
+            logline("ION ioctl CUSTOM mm=CONFIG_BUFFER handle=%d -> 0 (not a multimedia heap)",
+                    handle);
+            return 0;
+        }
+        if (b->mva == 0) {
+            b->module = mm->config_buffer_param.eModuleID;
+            b->security = mm->config_buffer_param.security;
+            b->coherent = mm->config_buffer_param.coherent;
+            logline("ION ioctl CUSTOM mm=CONFIG_BUFFER handle=%d module=%d sec=%u coh=%u",
+                    handle, b->module, b->security, b->coherent);
+            return 0;
+        }
+        if (b->security != mm->config_buffer_param.security ||
+            b->coherent != mm->config_buffer_param.coherent) {
+            logline("ION ioctl CUSTOM mm=CONFIG_BUFFER handle=%d -> -0x10000 (config locked)",
+                    handle);
+            return -ION_ERROR_CONFIG_LOCKED;
+        }
+        logline("ION ioctl CUSTOM mm=CONFIG_BUFFER handle=%d -> 0 (same sec/coh, MVA exists)",
+                handle);
+        return 0;
+    }
+    default:
+        /* ion_mm_heap.c:989-991: an unknown mm_cmd is -EFAULT. */
+        logline("ION ioctl CUSTOM mm_cmd=%u -> -EFAULT (unmodelled)", mm->mm_cmd);
+        errno = EFAULT;
+        return -1;
+    }
+}
+
+static int ion_custom_sys(unsigned long arg)
+{
+    ion_sys_data_t *sys = (ion_sys_data_t *)(uintptr_t)arg;
+
+    switch (sys->sys_cmd) {
+    case ION_SYS_CACHE_SYNC: {
+        struct emu_ion_buf *b = ion_buf_by_handle(sys->cache_sync_param.handle);
+
+        /* ion_drv.c:120-134: an unknown handle is -EINVAL. For the by-handle sync types the
+         * kernel walks the buffer's pages through its own mapping and ignores the user va
+         * (ion_drv.c:137-199); the _USE_VA types use the user address instead - the variants
+         * that crashed the phone kernel, never sent here. */
+        if (!b) {
+            logline("ION ioctl CUSTOM sys=CACHE_SYNC handle=%d -> -EINVAL",
+                    sys->cache_sync_param.handle);
+            errno = EINVAL;
+            return -1;
+        }
+        logline("ION ioctl CUSTOM sys=CACHE_SYNC handle=%d va=0x%x size=%u type=%u",
+                b->handle, (uint32_t)(uintptr_t)sys->cache_sync_param.va,
+                sys->cache_sync_param.size, sys->cache_sync_param.sync_type);
+        return 0;
+    }
+    case ION_SYS_GET_PHYS: {
+        struct emu_ion_buf *b = ion_buf_by_handle(sys->get_phys_param.handle);
+
+        /* ion_drv.c:432-455 + ion_mm_heap.c:340-366: an unknown handle is -EINVAL; a buffer
+         * that was never configured (eModuleID == -1) fails ion_phys and the answer is
+         * -EFAULT with phy_addr/len zeroed; otherwise the MVA is allocated lazily on the
+         * first call and returned ever after, with len = the buffer size. */
+        if (!b) {
+            logline("ION ioctl CUSTOM sys=GET_PHYS handle=%d -> -EINVAL",
+                    sys->get_phys_param.handle);
+            errno = EINVAL;
+            return -1;
+        }
+        if (b->module == -1 || !(b->heap_mask & ION_HEAP_MULTIMEDIA_MASK)) {
+            sys->get_phys_param.phy_addr = 0;
+            sys->get_phys_param.len = 0;
+            logline("ION ioctl CUSTOM sys=GET_PHYS handle=%d -> -EFAULT (not configured)",
+                    b->handle);
+            errno = EFAULT;
+            return -1;
+        }
+        if (b->mva == 0) {
+            b->mva = g_ion_next_mva;
+            g_ion_next_mva += (b->len + 0xFFFu) & ~0xFFFu;
+            logline("ION ioctl CUSTOM sys=GET_PHYS handle=%d module=%d -> mva=0x%x (allocated)",
+                    b->handle, b->module, b->mva);
+        } else {
+            logline("ION ioctl CUSTOM sys=GET_PHYS handle=%d -> mva=0x%x", b->handle, b->mva);
+        }
+        sys->get_phys_param.phy_addr = b->mva;
+        sys->get_phys_param.len = b->len;
+        return 0;
+    }
+    case ION_SYS_SET_CLIENT_NAME:
+        /* ion_drv.c:458-460: always answered 0; the name lands in the debugfs listing. */
+        logline("ION client name '%.16s'", sys->client_name_param.name);
+        return 0;
+    default:
+        /* ion_drv.c:487-489: an unknown sys_cmd is -EFAULT. */
+        logline("ION ioctl CUSTOM sys_cmd=%u -> -EFAULT (unmodelled)", sys->sys_cmd);
+        errno = EFAULT;
+        return -1;
+    }
+}
+
+static int ion_ioctl(struct fakefd *f, unsigned int cmd, unsigned long arg)
+{
+    (void)f;
+    switch (cmd) {
+    case ION_IOC_ALLOC:
+        return ion_alloc_ioctl(arg);
+    case ION_IOC_FREE:
+        return ion_free_ioctl(arg);
+    case ION_IOC_SHARE:
+        return ion_share_ioctl(arg);
+    case ION_IOC_IMPORT:
+        return ion_import_ioctl(arg);
+    case ION_IOC_CUSTOM: {
+        struct ion_custom_data *d = (struct ion_custom_data *)(uintptr_t)arg;
+
+        if (d->cmd == ION_CMD_MULTIMEDIA)
+            return ion_custom_mm((unsigned long)(uintptr_t)d->arg);
+        if (d->cmd == ION_CMD_SYSTEM)
+            return ion_custom_sys((unsigned long)(uintptr_t)d->arg);
+        logline("ION ioctl CUSTOM cmd=%u -> -EFAULT (unmodelled)", d->cmd);
+        errno = EFAULT;
+        return -1;
+    }
+    default:
+        /* ION_IOC_MAP / ION_IOC_SYNC and anything else: not modelled; the kernel would answer
+         * them, nothing in the camera path sends them (AUDIT.md lists the gap). */
+        logline("ION ioctl cmd=0x%x -> -ENOTTY (unmodelled)", cmd);
+        errno = ENOTTY;
+        return -1;
+    }
+}
+
+static int m4u_ioctl(unsigned int cmd, unsigned long arg)
+{
+    if (cmd == MEDIA_M4U_T_CONFIG_PORT) {
+        M4U_PORT_STRUCT port;
+
+        /* m4u.c:2073-2083 copies the 24-byte struct; m4u_config_port (m4u_hw.c:1229-1267)
+         * writes the SMI_LARB_MMU_EN bit from Virtuality and returns 0 unconditionally - it
+         * does not validate the port id on this path. */
+        memcpy(&port, (void *)(uintptr_t)arg, sizeof(port));
+        logline("M4U ioctl CONFIG_PORT port=%d virt=%u sec=%u domain=%u dist=%u dir=%u",
+                port.ePortID, port.Virtuality, port.Security, port.domain, port.Distance,
+                port.Direction);
+        return 0;
+    }
+    logline("M4U ioctl cmd=0x%x -> -ENOTTY (unmodelled)", cmd);
+    errno = ENOTTY;
+    return -1;
+}
+
 int ioctl(int fd, int request, ...)
 {
     va_list ap;
@@ -1017,8 +1388,18 @@ int ioctl(int fd, int request, ...)
         return real_ioctl(fd, request, arg);
     if (f->node == NODE_SENSOR)
         ret = sensor_ioctl(f, (unsigned int)request, arg);
-    else
+    else if (f->node == NODE_ISP)
         ret = isp_ioctl((unsigned int)request, arg);
+    else if (f->node == NODE_ION)
+        ret = ion_ioctl(f, (unsigned int)request, arg);
+    else if (f->node == NODE_M4U)
+        ret = m4u_ioctl((unsigned int)request, arg);
+    else {
+        /* A share fd is a dma_buf: the camera path never ioctls it. */
+        logline("ION share fd=%d ioctl cmd=0x%x -> -ENOTTY", fd, request);
+        errno = ENOTTY;
+        ret = -1;
+    }
     return ret;
 }
 
@@ -1062,6 +1443,28 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
         errno = ENODEV;
         return MAP_FAILED;
     }
+    if (f->node == NODE_ION_SHARE) {
+        /* dma_buf mmap: the client maps the buffer the share fd stands for. The model hands
+         * back anonymous memory and records the mapping so munmap and the buffer GC can see
+         * it; there is no hardware behind it. */
+        struct emu_ion_buf *b = &g_ion[f->aux];
+        void *m = real_mmap(NULL, length, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (m == MAP_FAILED)
+            return MAP_FAILED;
+        b->mapping = m;
+        b->map_len = length;
+        logline("ION mmap share_fd=%d len=0x%lx prot=%d -> va=%p", fd, (unsigned long)length,
+                prot, m);
+        return m;
+    }
+    if (f->node == NODE_ION || f->node == NODE_M4U) {
+        /* Neither /dev/ion nor /proc/m4u admits a direct mmap; buffers are mapped through
+         * the share fd (ION_IOC_MAP is not modelled, AUDIT.md). */
+        logline("node=%d mmap len=0x%lx -> -ENODEV", f->node, (unsigned long)length);
+        errno = ENODEV;
+        return MAP_FAILED;
+    }
     if (!isp_window_admits((uint32_t)offset, (uint32_t)length)) {
         logline("ISP mmap len=0x%lx phys=0x%lx -> -EAGAIN (not a window)", (unsigned long)length,
                 (unsigned long)offset);
@@ -1100,6 +1503,16 @@ int munmap(void *addr, size_t length)
     int (*real_munmap)(void *, size_t);
 
     emu_init();
+    for (int i = 0; i < EMU_ION_MAX_BUFS; i++) {
+        if (g_ion[i].used && g_ion[i].mapping == addr) {
+            logline("ION munmap va=%p len=0x%lx (handle=%d)", addr, (unsigned long)length,
+                    g_ion[i].handle);
+            g_ion[i].mapping = NULL;
+            g_ion[i].map_len = 0;
+            ion_buf_gc(&g_ion[i]);
+            break;
+        }
+    }
     if (g_regs != NULL && (uint8_t *)addr == g_regs) {
         uint32_t copy = g_regs_len < sizeof(g_shadow) ? g_regs_len : (uint32_t)sizeof(g_shadow);
 

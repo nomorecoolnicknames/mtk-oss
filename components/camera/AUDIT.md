@@ -1,8 +1,10 @@
 # camera — audit of the emulated kernel
 
-`tests/emu.c` is the world the tests run in: it answers `open`, `ioctl` and `close` on
-`/dev/kd_camera_hw`, `/dev/kd_camera_hw_bus2` and `/dev/camera-isp`. This file checks every answer it
-gives against the kernel source, because two programs that agree in a wrong world prove nothing.
+`tests/emu.c` is the world the tests run in: it answers `open`, `ioctl`, `mmap` and `close` on
+`/dev/kd_camera_hw`, `/dev/kd_camera_hw_bus2`, `/dev/camera-isp`, `/dev/ion` and `/proc/m4u`. This
+file checks every answer it gives against the kernel source, because two programs that agree in a
+wrong world prove nothing. Kernel references are to the 3.18 tree (`drivers/staging/android/ion/`
+and `drivers/misc/mediatek/m4u/`).
 
 Two kinds of value appear below:
 
@@ -106,13 +108,84 @@ The emulator does not model the interrupt timeline (no timer, no SOF cadence), t
 counter checks, or the dual/`_D_` and CAMSV rings. A frame "arrives" whenever the client waits, which is
 enough to test the protocol and not enough to test timing; `NOTES.md` says so.
 
+## ION device (`/dev/ion`)
+
+The model keeps one record per buffer: the handle with its reference count, the share fd, the
+`CONFIG_BUFFER` record and the lazily assigned MVA. Every answer below is what the kernel gives a
+32-bit caller; the compat layer reads the 32-bit structs field by field
+(`drivers/staging/android/ion/compat_ion.c:26-137`, layouts in
+`platform/mt6735-k3.18/graphics_ion.h`), which is exactly what the model reads at the libc level.
+
+* **`ION_IOC_ALLOC`** — len 0 is `-EINVAL` and a mask no registered heap matches is `-ENODEV`
+  ("buffer is null", `ion.c` `ion_alloc`); the registered heap ids are 1 (system_contig), 2
+  (carveout) and 10 (multimedia) (`mtk/ion_drv.c:616-641`). The model accepts those masks and
+  hands out incrementing handles; only the multimedia heap is modelled past allocation (the
+  camera path never uses the others). *Model limitation:* a mask matching only system_contig or
+  carveout is accepted at ALLOC but the multimedia commands then answer the way
+  `ion_mm_heap.c:820-823` answers a non-multimedia buffer (CONFIG_BUFFER → 0 with a log;
+  GET_PHYS → `-EFAULT`), where the real heaps would have their own behaviour.
+* **`ION_IOC_FREE`** — an unknown handle (including 0) is `-EINVAL` (`ion.c` `ion_ioctl`
+  ION_IOC_FREE). This is also the answer the libion legacy probe gets for handle 0, which is how
+  it tells this kernel from the legacy ABI (ENOTTY). A known handle drops one reference; the
+  buffer is freed when the last reference and the last share fd are gone, MVA with it
+  (`mtk/ion_mm_heap.c:279-280`).
+* **`ION_IOC_SHARE`** — an unknown handle is `-EINVAL`; otherwise a new fd for the same buffer
+  (`ion.c` `ion_share` → dma_buf). The model's share fds are fake descriptors whose `mmap` hands
+  back anonymous memory (there is no hardware behind it) and records the mapping.
+* **`ION_IOC_IMPORT`** — "if a handle exists for this buffer just take a reference to it"
+  (`ion.c` `ion_import_dma_buf`): the model returns the same handle with the reference count
+  incremented, and mints a new handle only if the old one died. A fd that is not one of the
+  model's share fds is `-EINVAL`.
+* **`ION_IOC_CUSTOM`, cmd 1 (multimedia), `ION_MM_CONFIG_BUFFER`** — handle 0 is `-EFAULT`, an
+  unknown handle `-EINVAL` (`mtk/ion_mm_heap.c:755-771`, `:826-828`); while the buffer has no MVA
+  the {module, security, coherent} record is (re)written, and once the MVA exists a *different*
+  security/coherent is refused with `-ION_ERROR_CONFIG_LOCKED` returned **raw** (not through
+  errno — the value -65536 is outside the kernel's errno range, `mtk/ion_mm_heap.c:788-801`; the
+  model returns it the same way). The same security/coherent after the MVA exists is answered 0
+  without updating the record.
+* **`ION_IOC_CUSTOM`, cmd 0 (system), `ION_SYS_CACHE_SYNC`** — an unknown handle is `-EINVAL`
+  (`mtk/ion_drv.c:131-134`). For the by-handle types (< `ION_CACHE_CLEAN_BY_RANGE_USE_VA`) the
+  kernel walks the buffer's sg_table through its own mapping and **ignores the user va and size**
+  (`mtk/ion_drv.c:137-199`); the model logs them but does not act on them. The `_USE_VA` types take
+  the user address instead — the variants that crashed the phone kernel, never sent by the open
+  code. Sync type meanings: CLEAN → `dmac_map_area(TO_DEVICE)`, INVALID → `dmac_unmap_area`
+  (discard), FLUSH → `dmac_flush_range` = clean+invalidate (`mtk/ion_drv.c:56-88`).
+* **`ION_SYS_GET_PHYS`** — an unknown handle is `-EINVAL`; a buffer never configured
+  (eModuleID == -1) fails with `-EFAULT` and phy_addr/len zeroed (`mtk/ion_drv.c:432-455`,
+  `mtk/ion_mm_heap.c:340-366`); otherwise the MVA is allocated lazily on the first call
+  (`m4u_alloc_mva_sg`, `m4u/2.0/m4u.c:719-740`) and returned ever after with len = buffer size.
+  The model assigns MVAs from a fixed base (0x60000000) in allocation order.
+* **`ION_SYS_SET_CLIENT_NAME`** — always 0; the name lands in the debugfs listing
+  (`mtk/ion_drv.c:458-460`).
+* **Unknown sys_cmd / mm_cmd** — `-EFAULT` (`mtk/ion_drv.c:487-489`, `mtk/ion_mm_heap.c:989-991`).
+* **`ION_IOC_MAP` / `ION_IOC_SYNC` and unknown ioctl numbers** — *not modelled* (logged, ENOTTY);
+  nothing in the camera path sends them. Direct `mmap` on the /dev/ion or /proc/m4u fd is
+  `-ENODEV`; buffers are mapped through the share fd.
+
+## M4U device (`/proc/m4u`)
+
+* **`MTK_M4U_T_CONFIG_PORT`** — the kernel copies the 24-byte `M4U_PORT_STRUCT`
+  (`m4u/2.0/m4u.c:2073-2083`) and `m4u_config_port` writes the `SMI_LARB_MMU_EN` bit from
+  `Virtuality` (`m4u/mt6735/m4u_hw.c:1147-1197`) and **returns 0 unconditionally — it does not
+  validate the port id on this path** (`m4u_hw.c:1229-1267`). The model mirrors that: any port is
+  answered 0 and logged with all six fields, so a wrong port value shows up in the trace instead
+  of being silently accepted. The differential test compares the twenty camera-port configs
+  against the stock library's own.
+* **Every other m4u ioctl** — *not modelled* (logged, ENOTTY); the open camera path sends only
+  CONFIG_PORT. The stock library's `unmapPhyAddr` ION path sends none either (SPEC.md §14.3).
+
 ## What the tests can and cannot conclude
 
 * They can conclude that the replacement sends the kernel the commands the kernel defines, with the
   argument sizes and orders the kernel expects, and that its error paths agree with the driver's
   return values.
-* They can conclude that the commands it sends exist in the phone's own libraries.
-* They cannot conclude that a sensor answers on this phone: no I2C exists here, and the stock library
-  side of the comparison does not run on this host (see `NOTES.md`).
+* They can conclude that the ION/M4U command sequence the open buffer source sends is the same one
+  the stock `libcamdrv.so` sends: the differential run normalizes handles, fds, MVAs and user
+  addresses out of both traces and compares the rest, 34 commands, identical (run.sh §2d).
+* They cannot conclude that a sensor answers on this phone: no I2C exists here, and the stock
+  sensor library side of that comparison does not run on this host (see `NOTES.md`).
+* They cannot conclude that the port→larb translation tables the model logs are the ones the
+  phone's SMI uses; the model accepts any port because the kernel does (`m4u_hw.c:1229-1267`).
+  Only a phone run settles that.
 * The emulated world is the family's kernel, not the phone: a phone whose kernel differs from this
   tree must re-run the audit against its own sources.

@@ -18,31 +18,40 @@ LOCAL_MODULE_PATH := $(TARGET_OUT)/lib
 # ioctl numbers are the 32-bit sizes.
 LOCAL_MULTILIB := 32
 LOCAL_SRC_FILES := src/sensor.c src/isp.c src/pipe.c src/program.c src/threea.c \
-    src/hal_convert.c src/hal_buf.c
+    src/hal_convert.c
 LOCAL_C_INCLUDES := $(LOCAL_PATH)/src $(MTKOSS_PLATFORM_DIR)
 LOCAL_SHARED_LIBRARIES := libc
 LOCAL_CFLAGS := -std=c11 -Wall -Werror -Wno-unused-parameter
 include $(BUILD_SHARED_LIBRARY)
 
 # The open camera HAL: a legacy HAL1 module that drops into the camera.$(TARGET_BOARD_PLATFORM).so
-# slot (SPEC.md §13). It is deliberately NOT in MTKOSS_camera_PACKAGES yet: its DMA buffer source is
-# the test-only malloc one (src/hal_bufsrc.h), and without CAM_HAL_ALLOW_MALLOC_BUFS it refuses to
-# start preview rather than run the ISP DMA on placeholder addresses. When the device buffer source
-# (ION + /proc/m4u) exists, add camera.$(TARGET_BOARD_PLATFORM) to MTKOSS_camera_PACKAGES and
-# lib/hw/camera.$(TARGET_BOARD_PLATFORM).so to MTKOSS_camera_REPLACES in component.mk.
+# slot (SPEC.md §13). Its DMA buffers come from the device buffer source (src/hal_bufsrc_ion.c):
+# ION multimedia-heap allocations with M4U MVAs and the camera port configs, the sequence the
+# differential test compares against the stock libcamdrv.so (run.sh §2d, SPEC.md §14).
+# It is deliberately NOT in MTKOSS_camera_PACKAGES yet: the HAL is feature-incomplete against the
+# stock module (no recording, no auto focus, no preview callbacks) and has never run on a phone, so
+# installing it today would regress the camera app. NOTES.md lists exactly what is missing before
+# camera.$(TARGET_BOARD_PLATFORM) can join PACKAGES and lib/hw/camera.$(TARGET_BOARD_PLATFORM).so
+# can join REPLACES in component.mk.
 # Built only when the board asks for it (MTKOSS_CAMERA_HAL := true in BoardConfig.mk), because
 # the module name is the stock HAL slot and would clash with the stock file copied into the image.
+# It also needs the graphics component for libion_mtk, so a board that sets MTKOSS_BUILD_COMPONENTS
+# must list graphics next to camera.
 ifeq ($(MTKOSS_CAMERA_HAL),true)
 include $(CLEAR_VARS)
 LOCAL_MODULE := camera.$(TARGET_BOARD_PLATFORM)
 LOCAL_MODULE_TAGS := optional
 LOCAL_MODULE_RELATIVE_PATH := hw
 LOCAL_MULTILIB := 32
-LOCAL_SRC_FILES := src/hal.c
+LOCAL_SRC_FILES := src/hal.c src/hal_bufsrc_ion.c src/hal_exif.c
+# Two tree include dirs are needed, and the harness toolchain adds the first implicitly, which is
+# how a missing one would otherwise go unnoticed until the ROM build: <system/camera.h> and
+# <system/graphics.h> live in system/core/libsystem/include, and hardware/camera_common.h pulls in
+# <system/camera_vendor_tags.h>, which lives in system/media/camera/include.
 LOCAL_C_INCLUDES := $(LOCAL_PATH)/src $(MTKOSS_PLATFORM_DIR) \
     $(MTKOSS_ROOT)/common/config $(MTKOSS_ROOT)/components/jpeg/src \
-    system/media/camera/include
-LOCAL_SHARED_LIBRARIES := libmtkoss_camera libmtkoss_jpeg libhardware libc
+    system/core/libsystem/include system/media/camera/include
+LOCAL_SHARED_LIBRARIES := libmtkoss_camera libmtkoss_jpeg libion_mtk libhardware libc
 LOCAL_STATIC_LIBRARIES := libmtkoss_config
 LOCAL_CFLAGS := -std=c11 -Wall -Werror -Wno-unused-parameter
 include $(BUILD_SHARED_LIBRARY)

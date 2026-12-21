@@ -17,13 +17,15 @@
  *     default 240x320 (the panel), YV12, with the open 3A running per frame;
  *   - still capture: one full-size frame converted to NV21 and encoded with libmtkoss_jpeg
  *     (hardware encoder when the caller can hand in physical addresses, software libjpeg
- *     otherwise), handed to the framework through the HAL1 get_memory/data callbacks;
+ *     otherwise), with a minimal EXIF APP1 inserted by the HAL (no location, no orientation -
+ *     hal_exif.h says why), handed to the framework through the HAL1 get_memory/data callbacks;
+ *   - DMA buffers from the device buffer source (ION + M4U, hal_bufsrc_ion.c, SPEC.md §14);
  *   - the ISP register program comes from a file (find_program below), produced on the phone with
  *     tools/phone-capture.sh + tools/dump2program.py; without it the pipe runs but the ISP modules
  *     are unconfigured (SPEC.md section 8).
  *
- * What it deliberately does not do: recording, auto focus, preview callbacks, EXIF, the sub
- * sensor, and DMA buffers on the phone (the malloc buffer source is test-only, hal_bufsrc.h).
+ * What it deliberately does not do: recording, auto focus, preview callbacks, and the sub
+ * sensor.
  */
 #define _GNU_SOURCE /* strdup, strtok_r */
 #include <errno.h>
@@ -43,6 +45,7 @@
 
 #include "hal_bufsrc.h"
 #include "hal_convert.h"
+#include "hal_exif.h"
 #include "pipe.h"
 #include "sensor.h"
 #include "threea.h"
@@ -70,13 +73,6 @@
 
 #define CAM_HAL_BUF_COUNT 3
 #define CAM_HAL_FRAME_BYTES (CAM_HAL_STILL_W * CAM_HAL_STILL_H * 2u) /* RAW10, 2 bytes per pixel */
-
-/* The malloc buffer source hands out placeholder MVAs (hal_bufsrc.h). The tests define this to 1;
- * a ROM build must not: on the phone the ISP would DMA to addresses nothing maps. Until the device
- * buffer source (ION + /proc/m4u) exists, a ROM-built module refuses to start preview instead. */
-#ifndef CAM_HAL_ALLOW_MALLOC_BUFS
-#define CAM_HAL_ALLOW_MALLOC_BUFS 0
-#endif
 
 #define CAM_HAL_MAX_PARAMS 32
 
@@ -306,23 +302,41 @@ static int deliver_preview(struct hal_dev *d, const struct cam_pipe_frame *frame
     return 0;
 }
 
-/* One still capture on the preview stream: full-size NV21, JPEG through libmtkoss_jpeg, delivered
- * with the HAL1 get_memory/data callbacks. Runs on the preview thread. */
+/* One still capture on the preview stream: full-size NV21, JPEG through libmtkoss_jpeg, a
+ * minimal EXIF APP1, delivered with the HAL1 get_memory/data callbacks. Runs on the preview
+ * thread. The conversion source and the JPEG destination come from the same DMA buffer source
+ * as the preview ring, so the hardware encoder can be handed their MVAs; the software fallback
+ * uses the CPU mappings. */
 static void do_capture(struct hal_dev *d, const struct cam_pipe_frame *frame)
 {
     uint32_t w = frame->width, h = frame->height;
     size_t nv21_size = (size_t)w * h * 3 / 2;
-    size_t jpg_cap = (size_t)w * h * 3;
-    uint8_t *nv21 = NULL, *jpg = NULL;
+    size_t jpg_cap = (size_t)w * h * 3 + CAM_HAL_EXIF_APP1_BYTES;
+    struct cam_pipe_buffer src, dst;
+    int have_src = 0, have_dst = 0;
     size_t jpg_len = 0;
     struct cam_cnv_cfg cfg;
     struct mtkoss_jpeg_job job;
     camera_memory_t *mem = NULL;
 
-    nv21 = malloc(nv21_size);
-    jpg = malloc(jpg_cap);
-    if (!nv21 || !jpg)
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    if (d->bufsrc->alloc(d->bufsrc, (uint32_t)nv21_size, 1, &src) != 0) {
+        HAL_LOG("capture: source buffer allocation failed: %s", strerror(errno));
         goto out;
+    }
+    have_src = 1;
+    if (d->bufsrc->alloc(d->bufsrc, (uint32_t)jpg_cap, 1, &dst) != 0) {
+        HAL_LOG("capture: destination buffer allocation failed: %s", strerror(errno));
+        goto out;
+    }
+    have_dst = 1;
+    /* Clean+invalidate the destination before anything writes it: a recycled buffer can still
+     * hold dirty CPU lines in the cache, and those would clobber what the hardware encoder DMAs
+     * in (SPEC.md §14.2: FLUSH_BY_RANGE is dmac_flush_range, clean + invalidate). Harmless for
+     * the software fallback, which writes through the CPU afterwards. */
+    if (d->bufsrc->flush(d->bufsrc, &dst) != 0)
+        HAL_LOG("capture: destination pre-flush failed: %s", strerror(errno));
     cfg.src_w = w;
     cfg.src_h = h;
     cfg.src_stride_px = frame_stride_px(frame);
@@ -333,30 +347,49 @@ static void do_capture(struct hal_dev *d, const struct cam_pipe_frame *frame)
     cfg.dst_h = h;
     /* NV21: Y plane, then the interleaved VU plane; u points at the second byte of each pair. */
     if (cam_cnv_rggb_to_yuv420((const uint16_t *)frame->vaddr, &cfg,
-                               nv21, w,
-                               nv21 + (size_t)w * h + 1, nv21 + (size_t)w * h,
+                               (uint8_t *)src.vaddr, w,
+                               (uint8_t *)src.vaddr + (size_t)w * h + 1,
+                               (uint8_t *)src.vaddr + (size_t)w * h,
                                w, 2) != 0)
         goto out;
+    /* The CPU just wrote the source; clean it before the hardware encoder reads it. The
+     * software fallback re-reads through the CPU and sees the same data. */
+    if (d->bufsrc->flush(d->bufsrc, &src) != 0)
+        HAL_LOG("capture: source flush failed: %s", strerror(errno));
     memset(&job, 0, sizeof(job));
     job.width = w;
     job.height = h;
     job.format = JPEG_ENC_FORMAT_NV21;
     job.quality = (uint32_t)mtkoss_jpeg_quality_index(d->jpeg_quality);
     job.mem_stride = w;
-    job.src_luma_va = nv21;
-    job.src_chroma_va = nv21 + (size_t)w * h;
-    job.dst_va = jpg;
+    job.src_luma_va = (const uint8_t *)src.vaddr;
+    job.src_chroma_va = (const uint8_t *)src.vaddr + (size_t)w * h;
+    job.src_luma_pa = src.mva;
+    job.src_chroma_pa = src.mva + (uint32_t)w * (uint32_t)h;
+    job.dst_va = (uint8_t *)dst.vaddr;
     job.dst_size = jpg_cap;
+    job.dst_pa = dst.mva;
+    /* job.exif stays 0: what the hardware encoder would put in the header in EXIF mode is
+     * unknown (components/jpeg/NOTES.md); the HAL inserts its own minimal APP1 below. */
     if (mtkoss_jpeg_encode(&job, &jpg_len) != 0) {
         HAL_LOG("capture: jpeg encode failed: %s", strerror(errno));
         goto out;
     }
+    /* Clean+invalidate the destination before the CPU reads it. This is right for both encode
+     * paths: hardware-written data is fetched from memory (stale lines dropped), and
+     * software-written data is written back from the CPU's dirty lines and re-fetched
+     * (ION_CACHE_INVALID_BY_RANGE alone would discard the software encoder's work). */
+    if (d->bufsrc->flush(d->bufsrc, &dst) != 0)
+        HAL_LOG("capture: destination flush failed: %s", strerror(errno));
+    if (cam_hal_exif_insert((uint8_t *)dst.vaddr, jpg_len, jpg_cap, w, h, &jpg_len) != 0)
+        HAL_LOG("capture: no EXIF inserted (%s); delivering the picture without it",
+                strerror(errno));
     if ((d->msg_mask & CAMERA_MSG_SHUTTER) && d->notify)
         d->notify(CAMERA_MSG_SHUTTER, 0, 0, d->user);
     if ((d->msg_mask & CAMERA_MSG_COMPRESSED_IMAGE) && d->data_cb && d->get_memory) {
         mem = d->get_memory(-1, jpg_len, 1, d->user);
         if (mem && mem->data) {
-            memcpy(mem->data, jpg, jpg_len);
+            memcpy(mem->data, dst.vaddr, jpg_len);
             d->data_cb(CAMERA_MSG_COMPRESSED_IMAGE, mem, 0, NULL, d->user);
         } else {
             HAL_LOG("capture: get_memory failed, dropping the picture");
@@ -364,8 +397,10 @@ static void do_capture(struct hal_dev *d, const struct cam_pipe_frame *frame)
     }
 
 out:
-    free(nv21);
-    free(jpg);
+    if (have_dst)
+        d->bufsrc->release(d->bufsrc, &dst, 1);
+    if (have_src)
+        d->bufsrc->release(d->bufsrc, &src, 1);
 }
 
 static void *preview_thread(void *arg)
@@ -379,6 +414,16 @@ static void *preview_thread(void *arg)
         memset(&frame, 0, sizeof(frame));
         if (cam_pipe_wait_frame(d->pipe, &frame, 500) != 0)
             continue; /* timeout or error: re-check thread_running */
+        /* Drop the CPU's stale copy of the ring buffer before reading what the ISP wrote; the
+         * source syncs by ION handle (hal_bufsrc.h). Matched by MVA the way pipe.c matches its
+         * ring. */
+        for (int i = 0; i < CAM_HAL_BUF_COUNT; i++) {
+            if (d->bufs[i].mva == frame.mva) {
+                if (d->bufsrc->invalidate(d->bufsrc, &d->bufs[i]) != 0)
+                    HAL_LOG("preview: cache invalidate failed: %s", strerror(errno));
+                break;
+            }
+        }
         /* The open 3A, once per frame: white balance gains for the converter, exposure written
          * to the sensor through the same feature ioctls the stock path uses. */
         uint32_t stride_px = frame_stride_px(&frame);
@@ -493,12 +538,6 @@ static int hal_start_preview(struct camera_device *dev)
     }
     if (d->window->set_buffer_count)
         d->window->set_buffer_count(d->window, CAM_HAL_BUF_COUNT + 1);
-#if !CAM_HAL_ALLOW_MALLOC_BUFS
-    HAL_LOG("start: no device DMA buffer source yet (src/hal_bufsrc.h); refusing to run the ISP "
-            "DMA on placeholder addresses");
-    ret = -ENODEV;
-    goto out;
-#endif
     if (start_pipe_locked(d) != 0) {
         stop_pipe_locked(d);
         ret = -ENODEV;
@@ -690,7 +729,8 @@ static int hal_close_dev(hw_device_t *dev)
     hal_stop_preview(&d->base);
     if (d->cfg)
         mtkoss_config_free(d->cfg);
-    free(d->bufsrc);
+    if (d->bufsrc)
+        d->bufsrc->destroy(d->bufsrc);
     pthread_mutex_destroy(&d->lock);
     free(d);
     return 0;
@@ -739,14 +779,13 @@ static int hal_open(const hw_module_t *module, const char *id, hw_device_t **dev
     d->jpeg_quality = 90;
     d->grab_x = 4; /* the sensor's active window starts 4 pixels into its frame (SPEC.md §7) */
     d->grab_y = 4;
-    d->bufsrc = cam_hal_bufsrc_malloc();
+    d->bufsrc = cam_hal_bufsrc_ion();
     if (!d->bufsrc) {
         free(d);
         return -ENOMEM;
     }
     /* Per-phone values: /vendor/etc/mtkoss/camera.conf, with the platform defaults as fallback
-     * (common/config). The buffer source is the malloc one until the device source exists
-     * (hal_bufsrc.h) - test and bring-up only. */
+     * (common/config). */
     d->cfg = mtkoss_config_load("camera");
     d->main_index = d->cfg ? (uint32_t)mtkoss_config_int(d->cfg, "main_sensor_index", 0) : 0;
     d->sub_index = d->cfg ? (uint32_t)mtkoss_config_int(d->cfg, "sub_sensor_index", 1) : 1;

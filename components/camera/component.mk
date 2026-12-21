@@ -7,11 +7,15 @@
 # neither allocates memory nor maps it for the DMA engine: the HAL that drives it hands in buffers it
 # got from the graphics and media components, so nothing here depends on them.
 #
-# The open HAL module (camera.$(TARGET_BOARD_PLATFORM), Android.mk) is built but not installed:
-# its DMA buffer source is still the test-only malloc one (src/hal_bufsrc.h), and a ROM build
-# refuses to start preview without CAM_HAL_ALLOW_MALLOC_BUFS. NOTES.md lists what is missing before
-# camera.$(TARGET_BOARD_PLATFORM) can join PACKAGES and lib/hw/camera.$(TARGET_BOARD_PLATFORM).so
-# can join REPLACES. The HAL also needs the jpeg component (libmtkoss_jpeg).
+# The open HAL module (camera.$(TARGET_BOARD_PLATFORM), Android.mk) is built but not installed: it
+# is feature-incomplete against the stock module (no recording, no auto focus, no preview
+# callbacks, sub sensor unimplemented) and has never run on a phone, so installing it today would
+# regress the camera app. Its DMA buffer source is the device one (ION + /proc/m4u,
+# src/hal_bufsrc_ion.c), differential-tested against the stock libcamdrv.so (tests/run.sh §2d).
+# NOTES.md lists exactly what is missing before camera.$(TARGET_BOARD_PLATFORM) can join PACKAGES
+# and lib/hw/camera.$(TARGET_BOARD_PLATFORM).so can join REPLACES.
+#
+# REQUIRES graphics (the HAL links libion_mtk from components/graphics) and jpeg (libmtkoss_jpeg).
 MTKOSS_camera_PACKAGES := libmtkoss_camera isp-dump
 MTKOSS_camera_REPLACES :=
-MTKOSS_camera_REQUIRES :=
+MTKOSS_camera_REQUIRES := graphics jpeg

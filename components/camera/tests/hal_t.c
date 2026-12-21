@@ -361,6 +361,71 @@ static int scenario_preview(camera_module_t *mod)
     return rc;
 }
 
+/* ---- an independent EXIF check ---------------------------------------------------------------- */
+/* Parses the delivered JPEG's EXIF APP1 the way a decoder would - big-endian segment lengths,
+ * little-endian TIFF - and reports the pixel dimensions it finds. This is deliberately a second
+ * implementation: it cross-checks the HAL's inserter (src/hal_exif.c) instead of sharing its
+ * code. Prints "exif=1 px=<w> py=<h>" or "exif=0". */
+static uint16_t exif_u16le(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static uint32_t exif_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void check_exif(const uint8_t *jpg, size_t len)
+{
+    size_t off = 2; /* skip SOI */
+
+    while (off + 4 <= len && jpg[off] == 0xff) {
+        uint8_t m = jpg[off + 1];
+        size_t seglen;
+        const uint8_t *tiff, *ifd;
+        uint16_t count, i;
+        uint32_t exif_ifd = 0, px = 0, py = 0;
+
+        if (m == 0xda || m == 0xd8 || m == 0x01 || (m >= 0xd0 && m <= 0xd7))
+            break;
+        seglen = ((size_t)jpg[off + 2] << 8) | jpg[off + 3];
+        if (seglen < 2 || off + 2 + seglen > len)
+            break;
+        if (m != 0xe1 || seglen < 8 || memcmp(jpg + off + 4, "Exif\0\0", 6) != 0) {
+            off += 2 + seglen;
+            continue;
+        }
+        tiff = jpg + off + 10;
+        if (seglen < 8 + 8 || tiff[0] != 'I' || tiff[1] != 'I' || exif_u16le(tiff + 2) != 0x2a)
+            break;
+        ifd = tiff + exif_u32le(tiff + 4);
+        count = exif_u16le(ifd);
+        for (i = 0; i < count; i++) {
+            const uint8_t *e = ifd + 2 + i * 12;
+
+            if (exif_u16le(e) == 0x8769)
+                exif_ifd = exif_u32le(e + 8);
+        }
+        if (!exif_ifd)
+            break;
+        ifd = tiff + exif_ifd;
+        count = exif_u16le(ifd);
+        for (i = 0; i < count; i++) {
+            const uint8_t *e = ifd + 2 + i * 12;
+            uint16_t tag = exif_u16le(e);
+
+            if (tag == 0xa002)
+                px = exif_u32le(e + 8);
+            else if (tag == 0xa003)
+                py = exif_u32le(e + 8);
+        }
+        printf("exif=1 px=%u py=%u\n", px, py);
+        return;
+    }
+    printf("exif=0\n");
+}
+
 static int scenario_picture(camera_module_t *mod)
 {
     camera_device_t *cd = open_dev(mod);
@@ -391,6 +456,7 @@ static int scenario_picture(camera_module_t *mod)
         printf("jpeg_size=%zu soi=0x%02x%02x eoi=0x%02x%02x\n", g_cb.jpeg_len,
                g_cb.jpeg[0], g_cb.jpeg[1], g_cb.jpeg[g_cb.jpeg_len - 2],
                g_cb.jpeg[g_cb.jpeg_len - 1]);
+        check_exif(g_cb.jpeg, g_cb.jpeg_len);
         memset(&img, 0, sizeof(img));
         if (mtkoss_jpeg_decode(g_cb.jpeg, g_cb.jpeg_len, &img) == 0 && img.pixels) {
             int rmin = 255, rmax = 0, gmin = 255, gmax = 0, bmin = 255, bmax = 0;

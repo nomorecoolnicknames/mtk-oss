@@ -247,6 +247,57 @@ else
     fail "HAL picture: see $OUT/hal_picture.diff and $OUT/hal_picture.trace"
 fi
 
+# ---- 2d. the DMA buffer source: open vs the stock libcamdrv.so ---------------
+# The open source (bufsrc_t) and the phone's own IMemDrvImp (stock_imem) run through the same
+# emulated /dev/ion, /proc/m4u and /dev/camera-isp with the same call shape. The stock side must
+# use the phone's own libraries - among them the stock libion_mtk.so - so its LD_LIBRARY_PATH
+# deliberately excludes $OUT. The comparison keeps the commands both sides send to the kernel
+# (port configs, allocation arguments, config/get-phys/cache-sync commands, mmap protection) and
+# normalizes away what SPEC.md §14.3 documents as deliberately different: the stock's
+# import/free reference dance, its ISP reference count, handle/fd/MVA/VA values, and the
+# cache-sync va/size fields, which the stock leaves as stack garbage because the kernel ignores
+# them for by-handle sync types (ion_drv.c:137-199).
+norm_ion() { # tracefile -> the kernel-visible commands, normalized
+    sed -n -e 's/^M4U ioctl CONFIG_PORT \(.*\)$/M4U CONFIG_PORT \1/p' \
+        -e 's/^ION ioctl ALLOC len=\([0-9]*\) align=\([0-9]*\) heap=\(0x[0-9a-f]*\) flags=\(0x[0-9a-f]*\) -> handle=[0-9]*$/ION ALLOC len=\1 align=\2 heap=\3 flags=\4/p' \
+        -e 's/^ION ioctl CUSTOM mm=CONFIG_BUFFER handle=[0-9]* \(module=[0-9-]* sec=[0-9]* coh=[0-9]*\)$/ION CONFIG_BUFFER \1/p' \
+        -e 's/^ION ioctl CUSTOM sys=GET_PHYS handle=[0-9]* \(module=[0-9-]*\) -> mva=0x[0-9a-f]*.*$/ION GET_PHYS \1/p' \
+        -e 's/^ION ioctl CUSTOM sys=CACHE_SYNC handle=[0-9]* va=0x[0-9a-f]* size=[0-9]* \(type=[0-9]*\)$/ION CACHE_SYNC \1/p' \
+        -e 's/^ION mmap share_fd=[0-9]* len=\(0x[0-9a-f]*\) prot=\([0-9]*\) -> va=0x[0-9a-f]*$/ION mmap len=\1 prot=\2/p' \
+        "$1"
+}
+( cd "$OUT" && timeout 60 "$RUN32" -E LD_PRELOAD="$PRELOAD" -E LD_LIBRARY_PATH="$LP" \
+    "$OUT/bufsrc_t" ) >"$OUT/bufsrc.out" 2>"$OUT/bufsrc.trace"
+bufsrc_rc=$?
+( cd "$OUT" && timeout 60 "$RUN32" -E LD_PRELOAD="$PRELOAD" \
+    -E LD_LIBRARY_PATH="/system/lib:/system/vendor/lib" "$OUT/stock_imem" ) \
+    >"$OUT/stock_imem.out" 2>"$OUT/stock_imem.trace"
+stock_imem_rc=$?
+if [ $bufsrc_rc -ne 0 ]; then
+    fail "buffer source: the open source failed under the emulated kernel (exit $bufsrc_rc), see $OUT/bufsrc.out"
+elif ! diff -u "$HERE/expected/bufsrc.out" "$OUT/bufsrc.out" >"$OUT/bufsrc.diff"; then
+    fail "buffer source: see $OUT/bufsrc.diff"
+elif [ $stock_imem_rc -eq 3 ]; then
+    skip "the stock libcamdrv.so did not load here ($(head -1 "$OUT/stock_imem.out")); the stock side of the buffer comparison was not run, see NOTES.md"
+elif [ $stock_imem_rc -ne 0 ]; then
+    skip "the stock libcamdrv.so could not be driven here (exit $stock_imem_rc); the stock side of the buffer comparison was not run, see NOTES.md"
+else
+    norm_ion "$OUT/bufsrc.trace" >"$OUT/bufsrc.norm"
+    norm_ion "$OUT/stock_imem.trace" >"$OUT/stock_imem.norm"
+    if [ ! -s "$OUT/stock_imem.norm" ]; then
+        skip "the stock libcamdrv.so sent no modelled ion/m4u commands here; the stock side of the buffer comparison was not run, see NOTES.md"
+    elif diff -u "$OUT/stock_imem.norm" "$OUT/bufsrc.norm" >"$OUT/bufsrc_stock.diff"; then
+        pass "buffer source: the open ION+M4U sequence matches the stock libcamdrv.so command for command ($(wc -l <"$OUT/bufsrc.norm") commands)"
+    else
+        fail "buffer source: the open sequence differs from the stock libcamdrv.so, see $OUT/bufsrc_stock.diff"
+    fi
+    if diff -u "$HERE/expected/stock_imem.out" "$OUT/stock_imem.out" >"$OUT/stock_imem.diff"; then
+        pass "buffer source: the stock drive returned the expected values"
+    else
+        fail "buffer source: the stock drive returned unexpected values, see $OUT/stock_imem.diff"
+    fi
+fi
+
 # ---- 3. the preview pipe ---------------------------------------------------
 run_pipe() { # scenario outfile [environment...]
     local scen=$1

@@ -9,7 +9,7 @@ hardware, and no claim says otherwise.
 | Blob (phone's `system/lib`) | Size | State | Why |
 |---|---|---|---|
 | `libcameracustom.so` | 5.1 MB | **keep closed** | Almost entirely data: per-sensor ISP/3A/shading defaults (the SP0A09 ISP block alone is 0x28000 bytes), the tuning policy hooks (`refine_OB*, refine_CFA`, ...) and 3.3 MB of tables. Its *interface* is specified; its contents are measurements nobody can make without the part. |
-| `libcamdrv.so` | 213 KB | **keep closed; its kernel-facing half is now replaced** | Two different things live in it. The device layer - open, reference count, resets, register windows, the pass-1 ring, the interrupt - is kernel ABI and is now open (`src/isp.c`, `src/pipe.c`). The rest is the command-queue machinery and the virtual register image: `IspDrv::mIspCQModuleInfo` (134 records of `{module, offset, dwords}`) plus `cqAddModule`/`cqRingBuf`. The descriptor table is data and extractable; the *values* are not here. |
+| `libcamdrv.so` | 213 KB | **keep closed; its kernel-facing halves are now replaced** | Three different things live in it. The device layer - open, reference count, resets, register windows, the pass-1 ring, the interrupt - is kernel ABI and is now open (`src/isp.c`, `src/pipe.c`). The buffer-allocation half (`IMemDrvImp`: ION alloc, share/mmap, M4U MVA, cache sync, the twenty camera port configs) is now open too (`src/hal_bufsrc_ion.c`), and the differential test drives the stock blob's own `IMemDrvImp` on this host and compares the two command sequences (run.sh §2d, SPEC.md §14). The rest is the command-queue machinery and the virtual register image: `IspDrv::mIspCQModuleInfo` (134 records of `{module, offset, dwords}`) plus `cqAddModule`/`cqRingBuf`. The descriptor table is data and extractable; the *values* are not here. |
 | `libimageio_plat_drv.so` | 358 KB | **keep closed** | The pipe state machine (`CamPath_B`, `CamPathPass1`, `ISP_TOP_CTRL`, `IspDrv_B::cam_isp_*_cfg`) that turns an `IspTuningPackage` into register writes. It opens `/dev/camera-isp` exactly once, to send `ISP_SET_USER_PID` (`isp_trigger_signal` 0x322dc); everything else is arithmetic on a staged register image. |
 | `libimageio.so` | 125 KB | **keep closed** | Pure C++ glue: it opens no device at all. |
 | `libcam.iopipe.so` | 220 KB | **keep closed** | The `NSCam::NSIoPipe` wrappers around the same machinery (`NormalPipe`, `HalPipeWrapper`), plus the module and port descriptor tables. |
@@ -17,11 +17,13 @@ hardware, and no claim says otherwise.
 | `lib3a.so`, `libcam.hal3a.v3.so`, `libcamalgo.so` | 450 KB / 780 KB / 6.7 MB | **partly replaced** | The sensor-facing half of 3A is now open: `src/threea.c` computes exposure (mean-luma AE) and white balance (gray-world AWB) over the pass-1 frame and writes them through the same feature ioctls the stock path uses (3004/3006) with the same ranges (SPEC.md §12), tested against the emulated kernel, and the open HAL runs it per frame. What is not replaced: the libraries themselves — the stock HAL still links them, no tuning table is copied, and the stock 3A's per-scene decisions are unknown. |
 | `libJpgEncPipe.so`, `libJpgDecPipe.so`, `libSwJpgCodec.so` | 30/55/22 KB | **partly replaced (encoder), see `components/jpeg`** | The hardware JPEG encoder over `/proc/mtk_jpeg` is open in `components/jpeg` (`libmtkoss_jpeg`, differentially tested against `libJpgEncPipe.so`); the decoder and the software codec are still closed there. |
 | `libdpframework.so` | 415 KB | **keep closed, not needed** | A command-queue client (`/proc/mtk_cmdq`), not an MDP driver; this kernel has no MDP device. |
-| `hw/camera.mt6737t.so` (HAL 1.0 module) | 43 KB | **partly replaced** | The open HAL exists (`src/hal.c`, SPEC.md §13): a legacy HAL1 module on the open sensor library, pipe, 3A and JPEG, tested end to end in emulation. It is built but **not installed** (not in `MTKOSS_camera_PACKAGES`): its DMA buffer source is still the test-only malloc one, and a ROM build refuses to start preview rather than DMA to placeholder addresses. What is missing before it can replace the stock module: the device buffer source (ION + `/proc/m4u`, `src/hal_bufsrc.h`), the captured register program (the phone session above), and a phone run. |
+| `hw/camera.mt6737t.so` (HAL 1.0 module) | 43 KB | **partly replaced** | The open HAL exists (`src/hal.c`, SPEC.md §13): a legacy HAL1 module on the open sensor library, pipe, 3A and JPEG, tested end to end in emulation. Its DMA buffers now come from the **device buffer source** (`src/hal_bufsrc_ion.c`): ION multimedia-heap allocations with M4U MVAs and the twenty camera port configs, the same command sequence the stock `libcamdrv.so` sends — the differential test compares the two traces command by command and they are identical (run.sh §2d). It is built but **not installed** (not in `MTKOSS_camera_PACKAGES`, gate `MTKOSS_CAMERA_HAL` in Android.mk): the HAL is feature-incomplete against the stock module (no recording, no auto focus, no preview callbacks, sub sensor unwired), the ISP register program must still be captured on the phone, and nothing has run on hardware. NOTES.md below lists exactly what is missing. |
 
 Nothing is deleted this round. What is finished: the sensor control library, the ISP device layer, the
 pass-1 preview pipe, the open 3A (`src/threea.c`, SPEC.md §12), the open camera HAL (`src/hal.c`,
-SPEC.md §13, built but not installed), and the tools that capture the register program the pipe needs
+SPEC.md §13, built but not installed) with its device DMA buffer source (`src/hal_bufsrc_ion.c`,
+SPEC.md §14, differentially tested against the stock `libcamdrv.so`) and minimal EXIF
+(`src/hal_exif.c`), and the tools that capture the register program the pipe needs
 from the phone (`tools/isp-dump.c`, `tools/dump2program.py`, `tools/phone-capture.sh`).
 
 ## Verdicts for the rest of the camera blob set
@@ -37,7 +39,7 @@ the final word.
 | Group | Blobs | Verdict | Evidence |
 |---|---|---|---|
 | AOSP framework camera libraries | `libcamera_client.so`, `libcameraservice.so`, `libcamera2ndk.so`, `libcamera_metadata.so`, `android.hardware.camera.*.so`, `vendor/lib/camera.device@*-impl.so`, `libjpeg.so`, `vendor.lineage.camera.motor@1.0.so` | **replaced by AOSP** | All build from the Android 11 tree's open source (frameworks/av, hardware/interfaces/camera, external/libjpeg-turbo, LineageOS); the ROM compiles them, the phone's copies are stock builds. Whether the MTK-patched stock `libcamera_client.so` carries extra symbols only the vendor blobs use is unverified — and moot once those blobs are gone (next row). |
-| The stock HAL module | `lib/hw/camera.mt6737t.so` | **partly replaced** | The open module exists and is tested in emulation (§13); not installed yet — the DMA buffer source is missing (above). The scan shows nothing else in the image references it by name: it is found by `hw_get_module` constructing `camera.<variant>.so` at run time. |
+| The stock HAL module | `lib/hw/camera.mt6737t.so` | **partly replaced** | The open module exists and is tested in emulation (§13), with the device buffer source differentially tested against the stock `libcamdrv.so` (§14); not installed yet — feature parity and a phone run are missing (above). The scan shows nothing else in the image references it by name: it is found by `hw_get_module` constructing `camera.<variant>.so` at run time. |
 | The vendor camera pipeline family | `libcam.camadapter/client/camnode/camshot/device1/device3/exif/exif.v3/iopipe/metadata/metadataprovider/paramsmgr/sdkclient/utils/utils.cpuctrl/utils.sensorlistener.so`, `libcam1_utils.so`, `libcam3_app/hwnode/hwpipeline/pipeline/utils.so`, `libcam_hwutils.so`, `libcam_mmp.so`, `libcam_platform.so`, `libcam_utils.so`, `libcamalgo.so`, `lib3a.so`, `lib3a_sample.so`, `libcam.hal3a.v3.so`, `libcam.hal3a.v3.dng.so`, `libn3d3a.so`, `libacdk.so`, `libfeatureio.so`, `libfeatureiodrv.so`, `libcameracustom.so`, `libmtkcamera_client.so`, `libmmsdkservice.so`, `libmmsdkservice.feature.so` | **still closed today; delete candidates the day the open HAL is installed** | The scan shows their only users are each other and `camera.mt6737t.so` — the stock HAL module is the single root of the whole family (`libacdk.so` is referenced by nothing at all; `libmmsdkservice.so` only by the stock module). No APK references any of them. Once the open module takes the slot, nothing in the image loads this family, and deleting it is the better result. Two caveats: `libcameracustom.so` is still read at *test* time by `tools/camera-extract.py` (from the sysroot, not the phone), so keep a copy outside the image; and the scan covers this system tree — a vendor app installed later could re-introduce a user, which the same scan would catch. |
 | JPEG family | `libJpgEncPipe.so`, `libJpgDecPipe.so`, `libSwJpgCodec.so`, `libmtkjpeg.so`, `libmhalImageCodec.so` | see `components/jpeg/NOTES.md` | Encoder partly replaced (open `libmtkoss_jpeg`, differential test passes); decoder, software codec and `libmhalImageCodec` still closed; `libmtkjpeg.so` replaced by AOSP libjpeg but not drop-in. The scan adds: `libmhalImageCodec.so` is also referenced by `libMtkOmxVdecEx.so` (video decoder, the media stream's blob), so its deletion is that stream's call, not this one's. |
 | Command-queue client | `libdpframework.so` | **keep closed, not needed** | Existing row above: this kernel has no MDP device; the open path does not use it. |
@@ -77,9 +79,25 @@ Compared, mechanically, in `tests/run.sh`:
   and every converted pixel is 128 — the test also checks the converter did not write into the
   buffer padding); the 3A's sensor writes appearing in the emulated kernel's trace while the HAL
   streams; the register program file being found and passed to the pipe; and a still JPEG that
-  arrives through the HAL1 callbacks and **decodes back to exactly the same grey** (640x480,
-  r=g=b=128). The JPEG byte size in `tests/expected/hal_picture.out` is a regression anchor for the
+  arrives through the HAL1 callbacks, carries a minimal EXIF APP1 segment (parsed back by an
+  independent parser in the test, big-endian segment length, little-endian TIFF payload) and
+  **decodes back to exactly the same grey** (640x480, r=g=b=128). The JPEG byte size in
+  `tests/expected/hal_picture.out` is a regression anchor for the
   host's libjpeg, not a hand-computed value; every pixel value in these tests is.
+- the device buffer source against the **stock `libcamdrv.so` itself, driven on this host**:
+  `tests/stock_imem.c` dlopens the stock library, resolves `IMemDrvImp`'s mangled methods and runs
+  init → allocVirtBuf → mapPhyAddr → cacheSyncbyRange → unmapPhyAddr → freeVirtBuf → uninit against
+  the emulated `/dev/ion` and `/proc/m4u`, with `LD_LIBRARY_PATH` pointing at the phone's own
+  `libion_mtk.so` so the stock side uses stock ION. The open source (`tests/bufsrc_t.c`) runs the
+  same scenario against the open `libion_mtk`. run.sh §2d normalizes handles, fds, MVAs and user
+  addresses out of both traces and compares the rest: **34 commands, identical** — the twenty
+  `M4U_CONFIG_PORT` writes (same ports, same order, same 24-byte structs), the ALLOCs (same sizes,
+  heap mask and flags), CONFIG_BUFFER with `eModuleID = M4U_PORT_IMGI`, GET_PHYS, the per-frame
+  CACHE_SYNC types, share/mmap/munmap. Two deliberate differences, both normalized and both
+  explained in SPEC.md §14.3: the open source sets the `va`/`size` fields of the CACHE_SYNC param
+  that the stock leaves as stack garbage (the kernel ignores them for by-handle sync types,
+  `ion_drv.c:137-199`), and it skips the stock's share-fd import dance because it keeps the handle
+  where `IMEM_BUF_INFO` keeps the fd.
 
 Only read in the disassembly, not compared by a running program:
 
@@ -90,12 +108,14 @@ Only read in the disassembly, not compared by a running program:
   register offsets the kernel names, but no record was ever applied to hardware;
 - the SENINF, PLL and MIPI-receiver programming, which is why the pipe maps those windows and writes
   nothing into them;
-- the ION flags and M4U port set the stock layer uses, and everything about `libcameracustom.so`.
+- everything about `libcameracustom.so`.
 
-The stock side of the comparison is still SKIP on this host: `libcam.halsensor.so` loads and its
-constructor runs, but `ImgSensorDrv::getInstance()` faults at address 0x4 in the static-guard path.
-What would settle it: a host that provides the vendor graphics shim the phone uses, or `gdb` on an ARM
-target.
+The stock side of the sensor comparison is still SKIP on this host: `libcam.halsensor.so` loads and
+its constructor runs, but `ImgSensorDrv::getInstance()` faults at address 0x4 in the static-guard
+path. What would settle it: a host that provides the vendor graphics shim the phone uses, or `gdb`
+on an ARM target. The stock side of the **buffer-source** comparison is not a skip — `libcamdrv.so`'s
+`IMemDrvImp` is drivable here (above), which is what makes the §2d differential a comparison and not
+two traces agreeing with themselves.
 
 ## Reading the registers back: which way, and why
 
@@ -192,7 +212,8 @@ The `phone-capture.sh` column says which file from the session in the section ab
 | Which addresses of the aperture the ISP decodes | the phone: a read that faults is a bus error in `dmesg.txt`, one that returns is a register. That is what `-a` is for. | `dmesg.txt` after `-a` |
 | The camera orientation the stock HAL reports (the open HAL ships a placeholder 0) | `dumpsys media.camera` or the stock HAL's `get_camera_info` on the phone; the panel is portrait and the sensor landscape, so 0 is almost certainly wrong. | `logcat.txt` / a `dumpsys` line added to `phone-capture.sh` |
 | The parameter set the stock HAL accepts (the open HAL implements four keys and stores the rest) | `camera.get_parameters` dump from the stock HAL on the phone. | `logcat.txt` |
-| Whether M4U-mapped malloc/ION memory needs explicit cache maintenance around each frame on this CPU | a phone run of the open pipe with the device buffer source: garbage or tearing in the frame means a missing cache sync (`MEDIA_M4U_T_CACHE_SYNC`, `media_m4u.h`). | a run of the open HAL itself |
+| Whether the HAL's cache discipline around each frame is right on this CPU | the kernel semantics are now verified against the source (AUDIT.md, "ION device": FLUSH = clean+invalidate, INVALID = discard, by-handle types ignore the user va/size) and the HAL flushes the destination before and after encode and invalidates the ring buffer after each wait; what only a phone run shows is garbage or tearing in a frame, which would mean a sync is missing or misplaced | a run of the open HAL itself |
+| Whether the MVA the kernel hands out resolves for the ISP's write ports on this board | the model accepts any port because the kernel does (`m4u_hw.c:1229-1267` returns 0 unconditionally), and this platform has one M4U domain (`m4u_hw.c:1974-1988`), so an MVA allocated under `M4U_PORT_IMGI` should resolve for IMGO — but the port→larb translation tables the phone's SMI actually uses are not in this kernel tree. A phone run that DMA-faults in `dmesg` is what would settle it | `dmesg.txt` of a run of the open HAL itself |
 
 ## The open camera HAL: what exists and what is missing
 
@@ -200,32 +221,36 @@ The sketch below was round 1's plan; **Path A is now implemented** (`src/hal.c`,
 tested end to end in emulation. Path B (HAL3) remains the better long-term target and is not started.
 
 What the implemented HAL does: one camera (main sensor), preview at 240x320 YV12 through the open
-pipe with the open 3A running per frame, still capture at 640x480 encoded by `libmtkoss_jpeg` and
-delivered through the HAL1 callbacks, parameters (`preview-size`, `picture-size`, `jpeg-quality`,
-`preview-format`), and the ISP register program loaded from a file (the phone session above says how
-to produce it and where to put it).
+pipe with the open 3A running per frame, still capture at 640x480 encoded by `libmtkoss_jpeg`
+(hardware path with the software fallback) and delivered through the HAL1 callbacks with a minimal
+EXIF APP1 segment (`src/hal_exif.c`: orientation, dimensions, date-time — deliberately no location),
+parameters (`preview-size`, `picture-size`, `jpeg-quality`, `preview-format`), the ISP register
+program loaded from a file (the phone session above says how to produce it and where to put it), and
+**DMA buffers from the device buffer source** (`src/hal_bufsrc_ion.c`, SPEC.md §14): ION
+multimedia-heap allocations with M4U MVAs, the twenty camera port configs, and cache maintenance by
+handle only — the sequence the differential test proves identical to the stock `libcamdrv.so`'s
+(run.sh §2d). The earlier test-only malloc source was deleted; there is no build switch that can
+put placeholder addresses back.
 
 What is missing before it can replace `hw/camera.mt6737t.so`, in order:
 
-1. **The DMA buffer source.** The pipe needs buffers with an MVA the ISP can write to. The HAL
-   currently uses the test-only malloc source (`src/hal_bufsrc.h`); a ROM build without
-   `CAM_HAL_ALLOW_MALLOC_BUFS` refuses to start preview rather than DMA to placeholder addresses.
-   The device source allocates with ION (components/graphics, `graphics_ion_client.h`) and turns the
-   buffer into an MVA for the camera's IMGO port through `/proc/m4u` — the kernel API takes a
-   userspace VA range and pins it (`m4u.c:595-617` `m4u_alloc_mva`; port `M4U_PORT_IMGO`,
-   `drivers/misc/mediatek/m4u/mt6735/m4u_port.h`; ioctl numbers in
-   `platform/mt6735-k3.18/media_m4u.h`), so it may not need libm4u at all. What would settle it: a
-   phone run of the open pipe with such buffers, watching `dmesg` for DMA faults.
-2. **The register program** (Unknowns row 1): without it the ISP modules are unconfigured and no
+1. **The register program** (Unknowns row 1): without it the ISP modules are unconfigured and no
    HAL code fixes that. The capture session above produces it.
-3. **A phone run** of the whole path, and then the install: add `camera.$(TARGET_BOARD_PLATFORM)` to
-   `MTKOSS_camera_PACKAGES` and `lib/hw/camera.$(TARGET_BOARD_PLATFORM).so` to
-   `MTKOSS_camera_REPLACES` (component.mk), with the jpeg component enabled too
-   (`MTKOSS_camera_REQUIRES` does not list it yet because the HAL is not installed).
+2. **Feature parity.** Recording, auto focus, preview callbacks and the sub sensor are not
+   implemented; the stock module has them, so installing the open module today would regress the
+   camera app. This is the main reason the install gate stays.
+3. **A phone run** of the whole path — the first time any of this touches hardware — and then the
+   install: add `camera.$(TARGET_BOARD_PLATFORM)` to `MTKOSS_camera_PACKAGES` and
+   `lib/hw/camera.$(TARGET_BOARD_PLATFORM).so` to `MTKOSS_camera_REPLACES` (component.mk), remove
+   the `MTKOSS_CAMERA_HAL` gate in Android.mk, and add a `camera` part to the device tree's
+   `open/parts.mk` (packages `camera.mt6737t` + the file `lib/hw/camera.mt6737t.so`), which needs
+   the `gfx` part enabled too — `libion_mtk` comes from the graphics component
+   (`MTKOSS_camera_REQUIRES := graphics jpeg` now says so on the mtk-oss.mk side).
 
 Smaller gaps, all stated in the code: the reported camera orientation is a placeholder constant
-(Unknowns, new row below); recording, auto focus, preview callbacks and EXIF are not implemented;
-the sub sensor is not wired into the open pipe; `take_picture` needs a running preview.
+(`CAM_HAL_ORIENTATION=0`, stock value unknown — Unknowns table); the AE target (512) and AWB clamp
+range are chosen constants, not tuned values; the JPEG hardware path and the EXIF bytes have never
+been near a phone; `take_picture` needs a running preview.
 
 ## How to build
 
@@ -233,20 +258,31 @@ In a LineageOS 18.1 tree, as with every mtk-oss component:
 
     # device.mk
     MTKOSS_PLATFORM   := mt6737t
-    MTKOSS_COMPONENTS := camera
+    MTKOSS_COMPONENTS := camera graphics jpeg   # camera REQUIRES graphics (libion_mtk) and jpeg
     include hardware/mtk-oss/mtk-oss.mk
 
     # BoardConfig.mk
-    MTKOSS_BUILD_COMPONENTS := camera
+    MTKOSS_BUILD_COMPONENTS := camera graphics jpeg
 
 The result is `libmtkoss_camera.so` in `/system/lib` (32-bit): sensor control, the ISP device layer,
 the pass-1 pipe, the register-program loader, the open 3A and the frame converter. It needs nothing
 from the phone at build time.
 
 The same `Android.mk` also defines the open HAL module `camera.$(TARGET_BOARD_PLATFORM).so` (into
-`/system/lib/hw`), but the component does not install it (component.mk explains why: the DMA buffer
-source is still test-only, and the module refuses to start preview in a ROM build). Building it
-requires the jpeg component enabled as well, for `libmtkoss_jpeg`.
+`/system/lib/hw`), but the component does not install it (component.mk explains why: feature parity
+and a phone run are missing). It builds only when BoardConfig.mk sets `MTKOSS_CAMERA_HAL := true`,
+because the module name is the stock HAL slot and would clash with the stock file copied into the
+image; building it links `libion_mtk` (graphics component) and `libmtkoss_jpeg` (jpeg component), so
+both must be in `MTKOSS_BUILD_COMPONENTS` as well. Every library the HAL links was checked to exist
+as a module in the Android 11 tree: `libhardware` (hardware/libhardware/Android.bp),
+`libmtkoss_config` (common/config/Android.mk, static), `libion_mtk`
+(components/graphics/Android.mk), `libmtkoss_jpeg` (components/jpeg), and libc from the tree
+itself; the HAL sources use no libm or libdl symbols. The include paths were checked the same way:
+`<system/camera.h>` and `<system/graphics.h>` live in `system/core/libsystem/include`, and
+`hardware/camera_common.h` (pulled in by `<hardware/camera.h>`) needs
+`<system/camera_vendor_tags.h>` from `system/media/camera/include` — Android.mk lists both
+directories explicitly, because the harness toolchain adds the first one implicitly, which is how a
+missing path would otherwise go unnoticed until the ROM build.
 
 The same `Android.mk` builds `isp-dump` into `/system/xbin` as a static binary with no libc, no dynamic
 linker and no crt objects (`LOCAL_NO_CRT`, `-Wl,-e,_start`): it is the only file of this component that
@@ -268,22 +304,28 @@ properties on a built file:
 ## How to run the tests
 
     export MTKOSS_TREE=~/los18 MTKOSS_SYSROOT=~/ct07-root MTKOSS_PLATFORM=mt6737t
-    export ARMCC=~/…/tools/emu/armcc RUN32=~/…/tools/emu/run32
+    export MTKOSS_KERNEL_SRC=~/kernel-a64
     source tools/emu/env.sh
+    components/camera/tests/build.sh /tmp/camera     # run.sh builds too, but shows errors clearer
     components/camera/tests/run.sh /tmp/camera
 
-The run builds the library, the emulated kernel, the HAL module with its fake gralloc, seven drivers
-and the two tool binaries; checks the ABI
+The run builds the library, the emulated kernel (now including `/dev/ion` and `/proc/m4u` models
+whose every answer is cited to the kernel source in AUDIT.md), the HAL module with its fake gralloc,
+the open `libion_mtk`, the buffer-source drivers and the two tool binaries; checks the ABI
 against the platform headers, the kernel's register offsets and the stock constants; replays the sensor
 scenarios, the preview pipe, a timeout, a register program and a programmed preview; runs the 3A
 scenarios (AWB against hand-computed gains, AE against the hand-computed control law with the sensor
 writes checked in the emulated kernel's trace); drives the HAL through its public interface with a fake
 preview window and fake gralloc (module facts, parameters, preview frames against the hand-computed
-grey, the program file, a still JPEG decoded back to the same grey); checks the call
+grey, the program file, a still JPEG with EXIF decoded back to the same grey); runs the buffer-source
+scenario against the emulated ION/M4U; checks the call
 order; runs `isp-dump` against the emulated kernel and checks what it asked for and what came back;
 converts a synthetic capture with `tools/dump2program.py` and compares it with the expected program;
-round-trips a whole dump through `cam_pipe_start`; dry-runs `phone-capture.sh`; and ends with the
-stock-library comparison (SKIP where the host cannot load it). It exits non-zero on any difference.
+round-trips a whole dump through `cam_pipe_start`; dry-runs `phone-capture.sh`; then runs the
+**differential against the stock `libcamdrv.so`** (§2d: the stock `IMemDrvImp` driven on this host
+through its mangled methods, traces normalized and compared command by command — SKIP only if the
+stock library cannot be driven here, which currently it can); and ends with the stock sensor-library
+comparison (SKIP where the host cannot load it). It exits non-zero on any difference.
 The HAL scenarios need the jpeg component's test build (`components/jpeg/tests/build.sh`, invoked by
 the camera build script) and take a minute or two under qemu: the converter runs in software on an
 emulated CPU.
@@ -324,10 +366,17 @@ being replayed into a running stream - the program is data, so nothing validates
 
 The open HAL adds its own, all currently moot because the module is not installed:
 
-- if someone installs `camera.mt6737t.so` from this component before the device buffer source exists,
-  a ROM build refuses `start_preview` (no `CAM_HAL_ALLOW_MALLOC_BUFS`) rather than DMA to placeholder
-  addresses — the camera app would see an open failure, not a crash; a build that defines the macro
-  anyway would corrupt memory, which is exactly why the macro exists as a separate switch;
+- the port configs are the precondition for everything else: without the twenty `M4U_CONFIG_PORT`
+  writes the ISP treats MVAs as physical addresses and DMAs to the wrong memory
+  (`src/hal_bufsrc_ion.c` sends them on first alloc, SPEC.md §14.1); a phone run that faults in
+  `dmesg` is the sign to look at the port→larb tables (Unknowns);
+- a missing or misplaced cache sync shows up as garbage or tearing in frames; the HAL flushes the
+  encode destination before and after encoding (a recycled buffer's dirty lines would otherwise
+  clobber the hardware DMA's output, and invalidate alone would discard the software encoder's
+  output) and invalidates the ring buffer after each wait — by handle only, never the `_USE_VA`
+  forms that crashed this phone's kernel (components/venc/NOTES.md);
+- without the captured register program the ISP runs unconfigured: the HAL logs that it found no
+  program file, and the picture is not usable — that is a data problem, not a code one;
 - the HAL runs the open 3A every frame, so once it streams, the sensor's exposure and gain change
   under the app's feet — intended, but the first phone run should watch the trace;
 - the AE target (512 on the 10-bit scale) and the AWB clamp range are chosen constants, not tuning
@@ -337,6 +386,9 @@ The open HAL adds its own, all currently moot because the module is not installe
 
 Nothing was replaced, so there is nothing to restore: drop `camera` from `MTKOSS_COMPONENTS` and
 rebuild. `isp-dump` disappears with the component; it holds no state on the device, so nothing else
-has to be undone. If a later step does replace stock files, they are listed in `MTKOSS_camera_REPLACES`; dropping
+has to be undone. The open HAL module is not even built unless BoardConfig.mk sets
+`MTKOSS_CAMERA_HAL := true`, so removing that line is enough to keep the stock
+`lib/hw/camera.mt6737t.so` as the only HAL in the image. If a later step does replace stock files,
+they are listed in `MTKOSS_camera_REPLACES`; dropping
 the component puts the vendor blobs back, because `mtk-oss.mk` only filters the stock copies out for
 listed components.

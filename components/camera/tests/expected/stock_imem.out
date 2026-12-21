@@ -1,0 +1,18 @@
+stock: init ret=1
+stock: alloc A ret=0
+stock: map A ret=0
+stock: alloc B ret=0
+stock: map B ret=0
+stock: A memID=203 va_set=1
+stock: A phyAddr=0x60000000 B phyAddr=0x60001000
+stock: flush A ret=0
+stock: invalidate B ret=0
+stock: unmap A ret=0
+stock: unmap B ret=0
+stock: free A ret=0
+stock: free B ret=0
+stock: alloc C ret=0
+stock: map C ret=0
+stock: C phyAddr=0x60002000
+stock: free C ret=0
+stock: uninit ret=1

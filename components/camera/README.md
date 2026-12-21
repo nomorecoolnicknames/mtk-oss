@@ -11,10 +11,14 @@ What this component contains today:
   the pass-1-done wait and the dequeue; the open 3A (gray-world AWB, mean-luma AE driving the
   sensor's shutter/gain features); the raw-to-YUV converter; and the loader for the register program
   that the phone's own tuning data has to supply.
-- `camera.<platform>.so` (defined in `Android.mk`, **not installed**): the open legacy HAL1 module on
-  top of all of it plus `libmtkoss_jpeg` — preview at 240x320, still capture at 640x480, the register
-  program from a file. `SPEC.md` §13 and `NOTES.md` say what is missing before it can replace the
-  stock module (chiefly the DMA buffer source).
+- `camera.<platform>.so` (defined in `Android.mk`, **not installed**, built only with
+  `MTKOSS_CAMERA_HAL := true`): the open legacy HAL1 module on top of all of it plus
+  `libmtkoss_jpeg` — preview at 240x320, still capture at 640x480 with minimal EXIF, the register
+  program from a file, and DMA buffers from the device buffer source (`src/hal_bufsrc_ion.c`: ION
+  multimedia-heap allocations with M4U MVAs and the camera port configs, cache maintenance by handle
+  only). `SPEC.md` §13/§14 and `NOTES.md` say what is missing before it can replace the stock module
+  (chiefly feature parity, the captured register program and a phone run); the buffer-source
+  sequence is differentially tested against the stock `libcamdrv.so` (`tests/run.sh` §2d).
 - the specification of the whole minimal preview path (`SPEC.md` §§5-8: the sensor's RAW output, the
   pipe in order, the interrupt and dequeue protocol, and the register program), with the kernel line or
   the blob address behind every claim;
@@ -38,8 +42,8 @@ split, what would close it, and what the HAL still needs.
 
 The library builds in a LineageOS 18.1 tree like any other module; it needs nothing from the phone:
 
-    MTKOSS_COMPONENTS := camera      # in device.mk, with MTKOSS_PLATFORM := mt6737t
-    MTKOSS_BUILD_COMPONENTS := camera
+    MTKOSS_COMPONENTS := camera graphics jpeg      # in device.mk, with MTKOSS_PLATFORM := mt6737t
+    MTKOSS_BUILD_COMPONENTS := camera graphics jpeg
 
 ## Testing
 
@@ -50,8 +54,10 @@ The library builds in a LineageOS 18.1 tree like any other module; it needs noth
 `tools/camera-extract.py` reads the sensor table out of the phone's `libcameracustom.so`, the TG
 register offsets out of its `libcam.halsensor.so` and the ioctl constants out of its camera libraries;
 the run fails if the device's `camera.conf`, the platform headers or the registers the pipe writes
-disagree with them. The stock library is also loaded into the same emulated kernel, when the
-host can load it — `NOTES.md` explains why that part reports itself as not run on some hosts.
+disagree with them. Two stock libraries are also driven inside the same emulated kernel: the
+`libcamdrv.so` buffer allocator (`IMemDrvImp`), whose ION/M4U command sequence the run compares
+against the open buffer source command by command (§2d), and `libcam.halsensor.so`, which some hosts
+cannot load — `NOTES.md` explains why that part reports itself as not run there.
 
 ## Another phone
 

@@ -51,7 +51,7 @@ INC=(-I"$PLAT" -I"$COMP/src" -I"$OUT/gen")
 
 # The replacement library.
 "$ARMCC" --so "${INC[@]}" "$COMP/src/sensor.c" "$COMP/src/isp.c" "$COMP/src/pipe.c" \
-    "$COMP/src/program.c" "$COMP/src/threea.c" "$COMP/src/hal_convert.c" "$COMP/src/hal_buf.c" \
+    "$COMP/src/program.c" "$COMP/src/threea.c" "$COMP/src/hal_convert.c" \
     -o "$OUT/libmtkoss_camera.so" -std=c11 -Wall -Werror -Wno-unused-parameter \
     -Wl,-soname,libmtkoss_camera.so
 
@@ -59,19 +59,31 @@ INC=(-I"$PLAT" -I"$COMP/src" -I"$OUT/gen")
 # library the same way).
 "$REPO/components/jpeg/tests/build.sh" "$OUT/jpeg" >/dev/null
 
-# The open camera HAL module, built the way the ROM build defines it (Android.mk) plus the test
-# switches: the malloc DMA buffer source is allowed, and the per-phone configuration is read from
-# the test config directory instead of /vendor/etc/mtkoss. camera_common.h pulls in
-# system/camera_vendor_tags.h, which lives in system/media/camera/include.
+# The open ION client the device buffer source links against (components/graphics/ion_mtk; the
+# ROM build links the graphics component's libion_mtk module, Android.mk).
+"$ARMCC" --so "${INC[@]}" -I"$REPO/components/graphics" \
+    "$REPO/components/graphics/ion_mtk/ion_mtk.c" \
+    -o "$OUT/libion_mtk.so" -std=c11 -Wall -Werror -Wno-unused-parameter \
+    -Wl,-soname,libion_mtk.so
+
+# The open camera HAL module, built the way the ROM build defines it (Android.mk): the device
+# DMA buffer source (ION + M4U) against the emulated /dev/ion and /proc/m4u, and the per-phone
+# configuration read from the test config directory instead of /vendor/etc/mtkoss.
+# Two tree include dirs are needed: <system/camera.h> and <system/graphics.h> live in
+# system/core/libsystem/include (the harness armcc adds it implicitly; the ROM build lists it in
+# LOCAL_C_INCLUDES), and hardware/camera_common.h pulls in <system/camera_vendor_tags.h>, which
+# lives in system/media/camera/include.
 HAL_INC=("${INC[@]}" -I"$REPO/common/config" -I"$REPO/components/jpeg/src" \
+    -I"$MTKOSS_TREE/system/core/libsystem/include" \
     -I"$MTKOSS_TREE/system/media/camera/include")
 mkdir -p "$OUT/config"
 cp "$DEV/camera.conf" "$OUT/config/camera.conf"
 "$ARMCC" --so "${HAL_INC[@]}" \
-    -DCAM_HAL_ALLOW_MALLOC_BUFS=1 -DMTKOSS_CONFIG_DIR="\"$OUT/config\"" \
-    "$COMP/src/hal.c" "$REPO/common/config/mtkoss_config.c" \
+    -DMTKOSS_CONFIG_DIR="\"$OUT/config\"" \
+    "$COMP/src/hal.c" "$COMP/src/hal_bufsrc_ion.c" "$COMP/src/hal_exif.c" \
+    "$REPO/common/config/mtkoss_config.c" \
     -o "$OUT/camera.$MTKOSS_PLATFORM.so" -std=c11 -Wall -Werror -Wno-unused-parameter \
-    -L"$OUT" -L"$OUT/jpeg" -lmtkoss_camera -lmtkoss_jpeg -lhardware \
+    -L"$OUT" -L"$OUT/jpeg" -lmtkoss_camera -lmtkoss_jpeg -lion_mtk -lhardware \
     -Wl,-soname,"camera.$MTKOSS_PLATFORM.so"
 
 # The fake gralloc module the HAL tests preload (hal_stub.c explains why it is a separate library).
@@ -92,12 +104,22 @@ cp "$DEV/camera.conf" "$OUT/config/camera.conf"
 "$ARMCC" "${INC[@]}" "${DEFS[@]}" "$HERE/threea_t.c" -o "$OUT/threea_t" \
     -L"$OUT" -lmtkoss_camera -std=c11 -Wall -Werror -Wno-unused-parameter \
     -Wl,-rpath,"$OUT"
-"$ARMCC" "${INC[@]}" -I"$REPO/components/jpeg/src" -I"$MTKOSS_TREE/system/media/camera/include" \
+"$ARMCC" "${INC[@]}" -I"$REPO/components/jpeg/src" \
+    -I"$MTKOSS_TREE/system/core/libsystem/include" \
+    -I"$MTKOSS_TREE/system/media/camera/include" \
     "$HERE/hal_t.c" -o "$OUT/hal_t" \
     -L"$OUT/jpeg" -lmtkoss_jpeg -ldl -std=c11 -Wall -Werror -Wno-unused-parameter \
     -Wl,-rpath,"$OUT/jpeg"
 "$ARMCC" "${INC[@]}" "$HERE/abi.c" -o "$OUT/abi" -std=c11 -Wall -Werror
 "$ARMCC" "${INC[@]}" "$HERE/stock_probe.c" -o "$OUT/stock_probe" -ldl -std=c11 -Wall \
+    -Wno-unused-parameter
+
+# The buffer-source drivers: the open source against the open libion_mtk built above, and the
+# stock libcamdrv.so (run with the phone's own libraries, see run.sh).
+"$ARMCC" "${INC[@]}" "$HERE/bufsrc_t.c" "$COMP/src/hal_bufsrc_ion.c" -o "$OUT/bufsrc_t" \
+    -L"$OUT" -lion_mtk -std=c11 -Wall -Werror -Wno-unused-parameter \
+    -Wl,-rpath,"$OUT"
+"$ARMCC" "${INC[@]}" "$HERE/stock_imem.c" -o "$OUT/stock_imem" -ldl -std=c11 -Wall \
     -Wno-unused-parameter
 "$ARMCC" --so "$HERE/gfxstub.c" -o "$OUT/libcamgfxstub.so" -std=c11 -Wall
 
