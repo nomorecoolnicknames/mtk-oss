@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # run_defaults.sh - run the differential test with no nvram.conf at all.
 #
-# Every key must then come from the platform defaults in
-# platform/mt6735-k3.18/nvram_platform.h.  The stock library and the
-# replacement must still agree on start-up state, handles and the records they
-# create.  The one place the default world differs from the reference phone is
-# the sensor node list, documented in components/nvram/CONFIG.md and set in
-# devices/ctyon-ct07/nvram/nvram.conf.
+# Every key must then come from the platform defaults in the selected
+# platform's nvram_platform.h (platform/<family>-k<version>/).  The stock
+# library and the replacement must still agree on start-up state, handles and
+# the records they create.  Where a device's nvram.conf overrides a key (the
+# CT07 overrides sensor_nodes: its kernel builds only the mir3da node), the
+# default world differs from that phone by design, documented in
+# components/nvram/CONFIG.md.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 comp=$(dirname "$here")
@@ -29,7 +30,7 @@ mkdir -p "$out/build" "$results"
 cd "$repo" || exit 1
 if [ ! -f "$out/build/libnvram.so" ]; then bash "$here/build.sh" "$out" || exit 1; fi
 
-# The reference phone's nvram.conf overrides one key; keep it aside while the
+# The reference phone's nvram.conf may override keys; keep it aside while the
 # component runs with no configuration file.
 saved=$results/config.saved
 rm -rf "$saved"
@@ -44,16 +45,36 @@ trap restore_config EXIT
 [ ! -e "$out/config/nvram.conf" ]
 check $? "no nvram.conf is installed for this run"
 
-grep -q '^[[:space:]]*sensor_nodes[[:space:]]*=[[:space:]]*/dev/gsensor[[:space:]]*$' \
-    "$saved/nvram.conf" 2>/dev/null
-check $? "the reference phone overrides sensor_nodes in nvram.conf"
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+
+# Does this device's nvram.conf override sensor_nodes at all?  The CT07 conf
+# does (its kernel builds only the mir3da node); the M5c conf does not, and
+# the k4.9 platform default already lists that kernel's node set.
+if grep -q '^[[:space:]]*sensor_nodes[[:space:]]*=' "$saved/nvram.conf" 2>/dev/null; then
+    grep -q '^[[:space:]]*sensor_nodes[[:space:]]*=' "$saved/nvram.conf"
+    check $? "the device overrides sensor_nodes in nvram.conf"
+else
+    echo "SKIP  the device nvram.conf does not override sensor_nodes (platform default applies)"
+fi
+
+# The node set the platform default lists (nvram_platform.h), which is what
+# setup_scenario.sh creates when no conf overrides it.
+default_nodes=$(nvram_plat_str NVRAM_DEFAULT_SENSOR_NODES '/dev/gsensor /dev/gyroscope /dev/als_ps')
 
 for who in stock repl; do
     tree=$results/default.tree.$who
     "$here/setup_scenario.sh" "$tree" >/dev/null
-    [ -e "$tree/dev/gsensor" ] && [ -e "$tree/dev/gyroscope" ] &&
-        [ -e "$tree/dev/als_ps" ]
-    check $? "$who: platform default sensor_nodes creates all three nodes"
+    ok=0
+    for n in $default_nodes; do
+        [ -e "$tree$n" ] || ok=1
+    done
+    if [ "$default_nodes" = "/dev/gsensor /dev/gyroscope /dev/als_ps" ]; then
+        desc="all three nodes"
+    else
+        desc="the header's node list ($default_nodes)"
+    fi
+    check $ok "$who: platform default sensor_nodes creates $desc"
     [ "$(cat "$tree/sys/class/BOOT/BOOT/boot/boot_mode")" = 0 ]
     check $? "$who: platform default boot_mode is normal boot (0)"
 

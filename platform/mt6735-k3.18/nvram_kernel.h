@@ -6,6 +6,7 @@
 #ifndef MTKOSS_NVRAM_KERNEL_H
 #define MTKOSS_NVRAM_KERNEL_H
 
+#include <errno.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
 
@@ -92,5 +93,12 @@ struct nvram_sensor_data {
     int32_t y;
     int32_t z;
 };
+
+/* Behavior model for the emulated kernel in tests/hwm_sandbox.c: mir3da
+ * answers SET_CALI/GET_CALI from its calibration storage and returns
+ * -EINVAL for commands it does not know (mir3da_cust.c:804-805). */
+#define NVRAM_GSENSOR_MODEL_MIR3DA 1
+#define NVRAM_GSENSOR_IOC_UNKNOWN_ERRNO EINVAL
+#define NVRAM_GSENSOR_IOC_UNKNOWN_ERRNAME "EINVAL"
 
 #endif /* MTKOSS_NVRAM_KERNEL_H */

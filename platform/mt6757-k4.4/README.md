@@ -32,14 +32,39 @@
 #   sensors       sensors.mt6757.so (64 only)   not ported; stock is 64-bit, the
 #                                               harness runs 32-bit — listed, not tested
 #   gps           gps.mt6757.so + mnld (32)     not ported yet
-#   nvram         libnvram.so, nvram_daemon (32) not ported yet
 #   ccci          gsm0710muxd (32)              not ported yet (kernel: eccci, not ccci)
 #   connectivity  wmt_loader (64 only)          not ported; 64-bit stock
 #   gnss          mnld (32)                     not ported yet
-#   media         libm4u.so, libbwc.so (32)     not ported yet (kernel: m4u/2.0)
-#   graphics      gralloc, libged, libion (32)  not ported yet
+#   media         libm4u.so, libbwc.so (32)     partly: platform headers done
+#                                               (media_m4u.h, media_bwc.h,
+#                                               media_defaults.h) with kernel
+#                                               citations; port constant export
+#                                               behind MEDIA_M4U_EXPORT_
+#                                               PORT_CONSTANTS (MT6757 stock
+#                                               exports none, MT6735 exports
+#                                               61); vendor/lib search path
+#                                               added. Missing: Pro 7s BWC
+#                                               profile table extraction (18
+#                                               profiles vs 16, different
+#                                               ctor mangling, 36 init calls
+#                                               vs 32) and the differential
+#                                               test.
+#   graphics      gralloc, libged, libion (32)  partly: platform headers done
+#                                               (graphics_ion.h, graphics_ged.h,
+#                                               graphics_fb.h, graphics_
+#                                               defaults.h, graphics_memtrack.h)
+#                                               with kernel citations. ION adds
+#                                               heap types 12-14; GED adds
+#                                               EVENT_NOTIFY cmd 9; Mali r12p1
+#                                               (defconfig) vs CT07 r7p0, same
+#                                               debugfs paths. Missing: gralloc
+#                                               half-plane registers, component
+#                                               source changes, differential
+#                                               test.
 #   hwc           hwcomposer.mt6757.so (32)     not ported yet
 #   audio         audio.primary.mt6757.so (32)  not ported yet
+#   fgauge        fuelgauged (32)               not ported yet
+#   nvram         libnvram.so, nvram_daemon (32) not ported yet
 #
 # Headers are added component by component as each component is ported; a
 # component whose header is missing here is simply not listed in the device's

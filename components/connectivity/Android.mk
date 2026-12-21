@@ -25,6 +25,8 @@ ifneq ($(wildcard $(CONN_BT_LIB)),)
 CONN_HAVE_TABLES := true
 CONN_GEN_ERR := $(shell mkdir -p $(CONN_GEN_DIR) && python3 $(CONN_ROOT)/tools/connectivity-extract.py \
     --loader "$(CONN_WMT_LOADER)" \
+    --loader-table-offset "$(if $(MTKOSS_connectivity_WMT_LOADER_TABLE_OFFSET),$(MTKOSS_connectivity_WMT_LOADER_TABLE_OFFSET),0x3600)" \
+    $(if $(MTKOSS_connectivity_BT_RECORD_OFFSETS),--bt-record-offsets "$(MTKOSS_connectivity_BT_RECORD_OFFSETS)") \
     --bt-lib "$(CONN_BT_LIB)" --out-dir $(CONN_GEN_DIR) 2>&1 >/dev/null)
 ifneq ($(strip $(CONN_GEN_ERR)),)
 $(error connectivity-extract.py failed: $(CONN_GEN_ERR))

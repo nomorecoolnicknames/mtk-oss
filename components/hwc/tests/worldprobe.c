@@ -191,11 +191,11 @@ int main(void) {
     /* --- the present fence, display awake ------------------------------- */
     memset(&pf, 0, sizeof(pf));
     pf.session_id = cfg.session_id;
-    pf.present_fence_fd = (unsigned)-1;
+    pf.present_fence_fd = DISP_PRESENT_FENCE_FD_NONE;
     ret = ioctl_ret(fd, DISP_IOCTL_GET_PRESENT_FENCE, &pf, &err);
     kv("present.ret", ret);
     kv("present.index", pf.present_fence_index);
-    kv("present.fd_kind", pf.present_fence_fd == (unsigned)-1 ? -1 : 0);
+    kv("present.fd_kind", pf.present_fence_fd == DISP_PRESENT_FENCE_FD_NONE ? -1 : 0);
     present_fd = (int)pf.present_fence_fd;
     kv("present.signalled_before_trigger", fence_signalled(present_fd));
 
@@ -243,7 +243,7 @@ int main(void) {
     /* the same two steps again, now that the session is known */
     memset(&pf, 0, sizeof(pf));
     pf.session_id = MAKE_DISP_SESSION(DISP_SESSION_PRIMARY, 0);
-    pf.present_fence_fd = (unsigned)-1;
+    pf.present_fence_fd = DISP_PRESENT_FENCE_FD_NONE;
     ret = ioctl_ret(fd, DISP_IOCTL_GET_PRESENT_FENCE, &pf, &err);
     kv("present_mode.ret", ret);
     present_fd = (int)pf.present_fence_fd;
@@ -301,7 +301,7 @@ int main(void) {
 
     memset(&pf, 0, sizeof(pf));
     pf.session_id = cfg.session_id;
-    pf.present_fence_fd = (unsigned)-1;
+    pf.present_fence_fd = DISP_PRESENT_FENCE_FD_NONE;
     ret = ioctl_ret(fd, DISP_IOCTL_GET_PRESENT_FENCE, &pf, &err);
     kv("present_asleep.ret", ret);
     kv("present_asleep.index", pf.present_fence_index);

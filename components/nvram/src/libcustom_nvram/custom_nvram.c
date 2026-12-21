@@ -21,27 +21,11 @@ struct bt_chip_default {
 extern const struct bt_chip_default g_bt_chip_defaults[];
 extern const int g_bt_chip_default_count;
 
-/* Platform feature switches: the stock binary returns constants and never
- * reads a property (SPEC.md). */
-int nvram_emmc_support(void) {
-    return 1;
-}
-int nvram_evdo_support(void) {
-    return 1;
-}
-int nvram_new_partition_support(void) {
-    return 1;
-}
-int nvram_md5_support(void) {
-    return 0;
-}
-int nvram_ecci_c2k_support(void) {
-    return 0;
-}
-int nvram_multi_storage_support(void* platform) {
-    (void)platform;
-    return 0;
-}
+/* The platform feature switches (nvram_emmc_support and friends) are
+ * generated into records.c from the stock blob's own stubs: each stock
+ * stub is a 4-byte "movs r0, #N; bx lr" and the measured N differs per
+ * phone (the M5c returns 0 for nvram_evdo_support where the CT07 returns
+ * 1), so they are data, not constants written here. */
 
 /* BT_Addr conversion hook: version 0 to 1 copies 30 bytes and zeroes the
  * remaining 34 (SPEC.md). */
@@ -75,6 +59,29 @@ int SBP_ConvertFunc(int oldid, int newid, char* src, char* dst) {
     *(int*)(dst + 0x14) = newid;
     NVRAM_LOGD("SBP_ConvertFunc data[%d]:%d, data[%d]:%d", 0, s0, 1, s1);
     return newid;
+}
+
+/* WIFI conversion hook, present in the M5c stock blob (WIFI_ConvertFunc
+ * @0x1a08, 64 bytes) and absent from the CT07 one, whose WIFI table entry
+ * has no conversion function.  It ignores oldid/newid: it copies the
+ * 512-byte stock default record and then keeps the source's word at
+ * offset 4 and halfword at offset 8 -- the MAC fields -- over it.
+ * Evidence: ldr r0, [r2, #4]! / ldrh r2, [r2, #4] (src+4, src+8 after the
+ * writeback), blx memcpy@plt with r2=0x200 and r1=&stWifiCfgDefault
+ * (GLOB_DAT), str r1, [r0, #4] / strh r0, [r3, #8] on the way out. */
+extern const unsigned char stWifiCfgDefault[];
+int WIFI_ConvertFunc(int oldid, int newid, char* src, char* dst) {
+    (void)oldid;
+    (void)newid;
+    if (src == NULL) return 0;
+    if (dst == NULL) return 0;
+
+    unsigned int w = *(unsigned int*)(src + 4);
+    unsigned short h = *(unsigned short*)(src + 8);
+    memcpy(dst, stWifiCfgDefault, 512);
+    *(unsigned int*)(dst + 4) = w;
+    *(unsigned short*)(dst + 8) = h;
+    return 1;
 }
 
 /* Fill *dst with the 64-byte BT record for the combo chip named by

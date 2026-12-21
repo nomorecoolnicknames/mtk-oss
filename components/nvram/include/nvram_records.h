@@ -90,6 +90,9 @@ int nvram_new_partition_support(void);
 
 int BT_ConvertFunc(int oldid, int newid, char* src, char* dst);
 int SBP_ConvertFunc(int oldid, int newid, char* src, char* dst);
+/* Only blobs whose WIFI table entry names a conversion function (the M5c)
+ * call this; the CT07 stock library does not export it. */
+int WIFI_ConvertFunc(int oldid, int newid, char* src, char* dst);
 int nvram_bt_default_value(void* dst);
 extern pfCallbackForDaemon callback_for_nvram_daemon;
 

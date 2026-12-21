@@ -17,14 +17,38 @@ import sys
 PLACEHOLDER = re.compile(r"@([A-Z0-9_]+)@")
 
 
+def strip_comments(text):
+    """Remove C comments, including ones that span several lines."""
+    out = []
+    i = 0
+    in_comment = False
+    while i < len(text):
+        if in_comment:
+            if text.startswith("*/", i):
+                in_comment = False
+                i += 2
+            else:
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+        elif text.startswith("/*", i):
+            in_comment = True
+            i += 2
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
 def parse_header(path):
     with open(path, "r") as fp:
         text = fp.read()
     text = text.replace("\\\n", " ")
     values = {}
-    for line in text.splitlines():
-        line = re.sub(r"/\*.*?\*/", "", line)
-        line = line.split("//", 1)[0]
+    for line in strip_comments(text).splitlines():
         match = re.match(r"\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+?)\s*$", line)
         if not match:
             continue

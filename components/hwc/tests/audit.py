@@ -15,6 +15,8 @@ import os
 import re
 import sys
 
+from platformdir import platform_dir
+
 FAILED = 0
 CHECKS = 0
 
@@ -56,7 +58,7 @@ def load_device(device_path):
     out = {}
     if device_path and os.path.isdir(device_path):
         defaults = load_platform(
-            os.path.join(REPO, "platform/mt6735-k3.18/hwc_defaults.h"))
+            os.path.join(platform_dir(REPO), "hwc_defaults.h"))
         conf = parse_conf(os.path.join(device_path, "hwc.conf"))
         def val(key, dkey):
             if key in conf:

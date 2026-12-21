@@ -99,17 +99,42 @@ for mode in none read write; do
 done
 
 # The scenario must actually have exercised the interesting paths; a test
-# that passes because both sides did nothing proves nothing.
+# that passes because both sides did nothing proves nothing.  Which sensor
+# nodes exist comes from the effective sensor_nodes list -- the device
+# conf's override, else the platform default -- the same list
+# setup_scenario.sh created the test world from.  The gsensor driver name
+# comes from the platform header's behavior model (nvram_kernel.h).
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+sensor_nodes=$(nvram_cfg_get "$(nvram_conf)" sensor_nodes \
+    "$(nvram_plat_str NVRAM_DEFAULT_SENSOR_NODES '/dev/gsensor /dev/gyroscope /dev/als_ps')")
+gsensor_model=$(grep -oE 'NVRAM_GSENSOR_MODEL_[A-Z0-9]+' "$NVRAM_PLAT/nvram_kernel.h" | head -1)
+case $gsensor_model in
+    *MIR3DA)  gsensor_driver=mir3da ;;
+    *MC3410)  gsensor_driver=mc3410-new ;;
+    *)        gsensor_driver="gsensor driver" ;;
+esac
+
 grep -q 'gsensor_open ret=0 fd=[0-9]' "$results/hwm.none.stock.out"
-check $? "hwm: gsensor node opened (mir3da built in this kernel)"
-grep -q 'gyroscope_open ret=-2 fd=-1' "$results/hwm.none.stock.out"
-check $? "hwm: gyroscope open fails ENOENT (no gyroscope driver in defconfig)"
-grep -q 'alsps_open ret=-1' "$results/hwm.none.stock.out"
-check $? "hwm: alsps open fails (no als_ps driver in defconfig)"
+check $? "hwm: gsensor node opened ($gsensor_driver built in this kernel)"
+if echo " $sensor_nodes " | grep -q ' /dev/gyroscope '; then
+    grep -q 'gyroscope_open ret=0' "$results/hwm.none.stock.out"
+    check $? "hwm: gyroscope open succeeds (node in the effective sensor_nodes)"
+else
+    grep -q 'gyroscope_open ret=-2 fd=-1' "$results/hwm.none.stock.out"
+    check $? "hwm: gyroscope open fails ENOENT (no gyroscope driver in defconfig)"
+fi
+if echo " $sensor_nodes " | grep -q ' /dev/als_ps '; then
+    grep -qE 'alsps_open ret=[0-9]' "$results/hwm.none.stock.out"
+    check $? "hwm: alsps open succeeds (als_ps in the effective sensor_nodes)"
+else
+    grep -q 'alsps_open ret=-1' "$results/hwm.none.stock.out"
+    check $? "hwm: alsps open fails (no als_ps driver in defconfig)"
+fi
 grep -q 'ioctl gsensor SET_CALI args=' "$results/hwm.none.stock.log"
-check $? "hwm: SET_CALI ioctl reached the emulated mir3da with 12 argument bytes"
+check $? "hwm: SET_CALI ioctl reached the emulated $gsensor_driver with 12 argument bytes"
 grep -q 'ioctl gsensor GET_CALI' "$results/hwm.none.stock.log"
-check $? "hwm: GET_CALI ioctl reached the emulated mir3da"
+check $? "hwm: GET_CALI ioctl reached the emulated $gsensor_driver"
 grep -q 'FileOp_BackupToBinRegion_All' "$results/hwm.none.stock.log"
 check $? "hwm: write paths called FileOp_BackupToBinRegion_All"
 grep -q 'fault=read' "$results/hwm.read.stock.log"

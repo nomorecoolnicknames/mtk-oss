@@ -60,8 +60,18 @@ for who in stock repl; do
     NVRAM_ROOT="$tree" NVRAM_LOG="$out/results/ops.$who.txt" \
         "$run32" -E "LD_LIBRARY_PATH=$out/build:/system/lib:/system/vendor/lib" \
         "$out/build/t_nvram" "$lib" >"$out/results/run.$who.txt" 2>/dev/null
-    # operation log, minus the loader noise both runs share
-    grep -vE '__properties|xlog|pmsg|cpu/online|filesystems|/dev/socket/logdw' \
+    # Operation log, minus loader noise.  Some of it is stock-side only: the
+    # stock libnvram.so links the C++/fs_mgr stack (libfs_mgr.so, libc++.so)
+    # that this C replacement deliberately does not, and that stack opens
+    # files at init that have nothing to do with the NVRAM logic under test:
+    #   /proc/cpuinfo      BoringSSL (libcrypto.so, reached via libfs_mgr ->
+    #                      libselinux -> libcrypto) reads it once at init for
+    #                      CPU feature detection
+    #   /dev/kmsg          libfs_mgr calls klog_write (libcutils); the first
+    #                      call runs klog_init, which opens /dev/kmsg
+    #   /proc/filesystems  libfs_mgr reads it while parsing the fstab
+    # Every path the NVRAM code itself touches is still compared.
+    grep -vE '__properties|xlog|pmsg|cpu/online|filesystems|cpuinfo|kmsg|/dev/socket/logdw' \
         "$out/results/ops.$who.txt" | sed "s#$tree##g" \
         >"$out/results/ops.$who.clean"
     # content of every file the run left behind.  FILE_VER bytes 70..73 are
@@ -195,7 +205,9 @@ for who in stock stock2 repl; do
         "$run32" -E "LD_LIBRARY_PATH=$libdir:/system/lib:/system/vendor/lib" \
         "$out/build/nvram_daemon" >"$out/results/daemon.$who.txt" 2>&1
     sed "s#$tree##g" "$out/results/daemon.$who.txt" >"$out/results/daemon.$who.clean"
-    grep -vE '__properties|xlog|pmsg|cpu/online|filesystems|/dev/socket/logdw' \
+    # Same loader-noise filter as the library run above (stock-side-only
+    # opens from the C++/fs_mgr stack the stock libnvram.so links).
+    grep -vE '__properties|xlog|pmsg|cpu/online|filesystems|cpuinfo|kmsg|/dev/socket/logdw' \
         "$out/results/dops.$who.txt" | sed "s#$tree##g" \
         >"$out/results/dops.$who.clean"
     awk '$1=="open" || $1=="openat" || $1=="mkdir" || $1=="unlink" || $1=="rename" {print $1, $2}' \

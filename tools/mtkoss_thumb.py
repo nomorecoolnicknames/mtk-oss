@@ -569,6 +569,36 @@ def _decode32(hw1, hw2, raw, address):
                            _op_str_mem(rt, rn, None, disp),
                            [_reg(rt), _mem(rn, None, 1, disp)])
 
+    # Load/store register offset, LSL #imm2 (A7.7.5).  hw2 bits 11:6 are
+    # zero in this encoding; imm2 (bits 5:4) is the shift.  The M5c
+    # libbwc.so profile initializer uses ldr.w with a high register offset
+    # (ldr.w r3, [r7, fp]), which the 16-bit forms cannot encode.
+    base = hw1 & 0xFFF0
+    if base in (0xF850, 0xF840, 0xF810, 0xF800, 0xF830, 0xF820,
+                0xF950, 0xF930) and (hw2 & 0xFC0) == 0:
+        rn = hw1 & 0xF
+        rt = (hw2 >> 12) & 0xF
+        rm = hw2 & 0xF
+        shift = (hw2 >> 4) & 3
+        names = {
+            0xF850: "ldr.w",
+            0xF840: "str.w",
+            0xF810: "ldrb.w",
+            0xF800: "strb.w",
+            0xF830: "ldrh.w",
+            0xF820: "strh.w",
+            0xF950: "ldrsb.w",
+            0xF930: "ldrsh.w",
+        }
+        mnemonic = names[base]
+        if shift:
+            text = "%s, [%s, %s, lsl #%d]" % (_REG_NAMES[rt], _REG_NAMES[rn],
+                                             _REG_NAMES[rm], shift)
+        else:
+            text = _op_str_mem(rt, rn, rm, 0)
+        return Instruction(address, raw, mnemonic, text,
+                           [_reg(rt), _mem(rn, rm, 1 << shift, 0)])
+
     # PUSH.W / POP.W aliases for STMDB/LDM (A7.7.3, load/store multiple).
     if hw1 == 0xE92D:
         # PUSH.W: pc and sp are not allowed in the register list.  capstone

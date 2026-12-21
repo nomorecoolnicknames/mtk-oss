@@ -41,6 +41,16 @@
 #define SENSORS_ACC_STATUS_MEDIUM 2 /* mir3da_cust.c:1435, hwmsen_dev.h:25 */
 
 /*
+ * Device API version the reference stock module of this kernel line declares
+ * in its sensors_poll_device_1 (common.version, device offset 0x04). Read
+ * from the stock blob, not from the kernel: the CT07 Marshmallow blob
+ * declares SENSORS_DEVICE_API_VERSION_1_0 = 0x01000001 (components/sensors/
+ * SPEC.md §3). A phone whose stock module declares another version overrides
+ * this with the device_api_version key in sensors.conf (CONFIG.md).
+ */
+#define SENSORS_DEVICE_API_VERSION_DEFAULT 0x01000001
+
+/*
  * Default input-device numbers for the common MT6735 probe order. The evdev
  * node number is the input minor assigned when the driver registers its input
  * device (drivers/input/evdev.c:1188); the sensor drivers expose it in

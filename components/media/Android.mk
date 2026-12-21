@@ -12,6 +12,9 @@ MEDIA_STOCK_BWC := $(strip $(MTKOSS_media_STOCK_BWC_LIB))
 ifeq ($(MEDIA_STOCK_BWC),)
 ifneq ($(strip $(MTKOSS_SYSROOT)),)
 MEDIA_STOCK_BWC := $(MTKOSS_SYSROOT)/system/lib/libbwc.so
+ifeq ($(wildcard $(MEDIA_STOCK_BWC)),)
+MEDIA_STOCK_BWC := $(MTKOSS_SYSROOT)/system/vendor/lib/libbwc.so
+endif
 endif
 endif
 

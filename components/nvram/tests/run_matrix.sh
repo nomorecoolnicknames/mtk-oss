@@ -31,6 +31,10 @@ mkdir -p "$results"
 
 if [ ! -f "$out/build/libnvram.so" ]; then bash "$here/build.sh" "$out" >/dev/null || { echo "build failed" >&2; exit 1; }; fi
 
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+ver_new=$(nvram_verfile_size new)
+
 pass=0
 fail=0
 check() {
@@ -52,7 +56,7 @@ run() { # <tree> <lib> <args...>
 sums() { ( cd "$1" && find . -type f | sort | xargs md5sum ); }
 changed() { diff <(echo "$1") <(echo "$2") | sed -n 's/^> [0-9a-f]*  \.\///p' | sort; }
 
-lids=$(seq -s, 0 73)
+lids=$(nvram_lid_list)
 # BT_Addr (1), AUXADC (2), HWMON_ACC (12), WIFI (53), WIFI_CUSTOM (54),
 # PRODUCT_INFO (59): identity and calibration.  LID 49 + n is custom entry n,
 # so WIFI is 53, not 54 - the two version-file shapes differ by one record and
@@ -122,8 +126,8 @@ for f in APCFG/APRDEB/WIFI APCFG/APRDEB/BT_Addr; do
 done
 
 # The first-boot version file the stock daemon writes on
-# the first boot of a fresh phone (5550 bytes, record 0 is the magic), with a
-# populated tree underneath.
+# the first boot of a fresh phone (one header record plus one record per LID,
+# record 0 is the magic), with a populated tree underneath.
 echo
 echo "== first-boot version file, identity and calibration records"
 tree=$results/loss2.base
@@ -133,8 +137,8 @@ bash "$here/setup_scenario.sh" "$tree" >/dev/null
 NVRAM_ROOT="$tree" "$run32" -E "LD_LIBRARY_PATH=/system/lib:/system/vendor/lib" \
     "$out/build/t_files" "$stock_lib" get 0 >/dev/null 2>&1
 size=$(stat -c %s "$tree/nvdata/APCFG/APRDCL/FILE_VER")
-[ "$size" = 5550 ]
-check $? "the stock library writes a 5550-byte version file on a fresh tree"
+[ "$size" = "$ver_new" ]
+check $? "the stock library writes a $ver_new-byte version file on a fresh tree"
 # And what the stock daemon leaves on a tree of its own (ten second sleep).
 dtree=$results/loss2.daemon
 rm -rf "$dtree"
@@ -143,8 +147,8 @@ NVRAM_ROOT="$dtree" NVRAM_LOG=/dev/null \
     "$run32" -E "LD_LIBRARY_PATH=/system/lib:/system/vendor/lib" \
     "$out/build/nvram_daemon" >/dev/null 2>&1
 size=$(stat -c %s "$dtree/nvdata/APCFG/APRDCL/FILE_VER")
-[ "$size" = 5550 ]
-check $? "the stock daemon writes a 5550-byte version file on the first boot"
+[ "$size" = "$ver_new" ]
+check $? "the stock daemon writes a $ver_new-byte version file on the first boot"
 # Populate the records underneath that file, keeping the daemon's version file.
 keep=$tree/nvdata/APCFG/APRDCL/FILE_VER
 cp "$keep" "$results/loss2.FILE_VER"

@@ -764,9 +764,9 @@ static int hwc_set(hwc_composer_device_1_t* dev, size_t numDisplays,
 
     memset(&pf, 0, sizeof(pf));
     pf.session_id = d->session;
-    pf.present_fence_fd = (unsigned)-1;
+    pf.present_fence_fd = DISP_PRESENT_FENCE_FD_NONE;
     if (ioctl(d->fd, DISP_IOCTL_GET_PRESENT_FENCE, &pf) == 0 &&
-        pf.present_fence_fd != (unsigned)-1) {
+        pf.present_fence_fd != DISP_PRESENT_FENCE_FD_NONE) {
         present_fd = (int)pf.present_fence_fd;
         present_idx = pf.present_fence_index;
     } else {

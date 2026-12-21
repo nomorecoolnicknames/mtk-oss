@@ -96,3 +96,18 @@ for the aux-table extractor; nothing is written outside the output directory.
   phone; see `CONFIG.md`).
 - All differences with reasons are listed in `SPEC.md` §10; open questions are
   in §11.
+
+## M5c (mt6735-k4.9) state: blocked on the ion ABI
+
+Building the tests against `platform/mt6735-k4.9/graphics_ion.h` fails: the
+header declares the kernel compat layer's struct view, but the M5c 32-bit
+userspace passes differently-sized structs, and the two disagree in real
+ways (the kernel compat layer mis-reads several commands from 32-bit
+userspace on this kernel).  `M5C-ION-FINDINGS.md` holds the full evidence:
+the blob-verified userspace sizes (ion_sys_data 92, ion_mm_data 72 with the
+union at offset 4, ion_mm_sf_buf_info 68, ion_mm_buf_debug_info 36,
+ion_allocation_data 20), the five kernel-compat vs userspace disagreements,
+and the proposed platform-driven asserts.  What the emulator should model
+— the userspace layout, or the kernel's mis-reads — is an open design
+decision; until it is made, the M5c verdict for this component is blocked,
+not differing.

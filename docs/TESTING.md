@@ -27,7 +27,18 @@ replacement alike, and the comparison has nothing to compare.  `tests/run.sh`
 checks `/proc/sys/kernel/ns_last_pid` first and exits with status 2 and that
 explanation instead of a screenful of abort-text differences.  Reboot the host,
 or run the suite early in its life; a PID namespace would also do it but needs
-`CAP_SYS_ADMIN`.
+`CAP_SYS_ADMIN`.  On a host that cannot be rebooted, `tools/emu/pidwrap.c`
+advances the PID counter with a vfork loop until it wraps at `pid_max` and then
+execs the command, so the command and everything it spawns get low PIDs:
+
+    cc -O2 -o /tmp/pidwrap tools/emu/pidwrap.c
+    /tmp/pidwrap -j 4 -- components/nvram/tests/run.sh /tmp/out-nvram
+
+The wrap takes a few minutes on an idle host (the counter must climb from its
+current value to `pid_max`); when the counter is already below 20000 pidwrap
+execs immediately.  A suite consumes on the order of 10k IDs, so plan one suite
+per wrap window (wrap to 65535), and afterwards check the run actually happened:
+`grep -rl 'bionic libc only accepts' <outdir>/results/` must be empty.
 
 The counter can also cross the limit *during* a run — a full audio suite creates
 a few hundred processes, and a shared host creates them too.  The check at the

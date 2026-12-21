@@ -9,7 +9,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMP=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$COMP/../.." && pwd)
-PLAT=$REPO/platform/mt6735-k3.18
+PLAT=${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}
 DEV=$REPO/devices/$MTKOSS_DEVICE/ril
 OUT=${1:?usage: build.sh <outdir>}
 mkdir -p "$OUT/gen"

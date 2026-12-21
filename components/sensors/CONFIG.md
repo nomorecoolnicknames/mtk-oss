@@ -3,9 +3,9 @@
 The sensors HAL reads per-phone values at run time from
 `/vendor/etc/mtkoss/sensors.conf` (installed by `mtk-oss.mk` from the device's
 `MTKOSS_CONFIG` tree with `mtkoss_config_load("sensors")`). A missing file or
-key gives the platform default in `platform/mt6735-k3.18/sensors_kernel.h`.
-The reference Ctyon CT07 values all equal those defaults, so its
-`devices/ctyon-ct07/sensors/sensors.conf` only documents that.
+key gives the platform default in the selected `platform/mt6735-k*/sensors_kernel.h`
+(k3.18 for the CT07, k4.9 for the M5c). The reference phones' values all equal
+their platform defaults, so their `sensors.conf` files only document that.
 
 ## Runtime keys
 
@@ -13,6 +13,7 @@ The reference Ctyon CT07 values all equal those defaults, so its
 |---|---|---|---|---|
 | `accel_event_num` | int | `2` (`SENSORS_DEFAULT_ACCEL_EVENT_NUM`) | Input event number for `/dev/input/event<N>`. Normally the HAL reads `/sys/class/misc/m_acc_misc/accdevnum`; an explicit key overrides that attribute, and the default is used if the attribute is unreadable. | `cat /sys/class/misc/m_acc_misc/accdevnum` after boot; the kernel prints the registered input device number (`accel.c:390-402`). |
 | `enable_ignore_ms` | int | `350` | Time in milliseconds after `activate(1)` during which samples are dropped (the stock HAL's 350 ms start-up window, `SPEC.md` §5). | Match the stock module's behaviour; its constant is 350 ms. Lower only if a phone's framework expects samples sooner. |
+| `device_api_version` | int (hex accepted) | `SENSORS_DEVICE_API_VERSION_DEFAULT` — `0x01000001` on k3.18, `0x01030001` on k4.9 | The `common.version` word of the returned device (`SPEC.md` §3). Set it to what the phone's stock module declares: the sensors@1.0 service wrapper refuses modules below API 1.3, and declaring a version whose entries are not implemented would crash the service. | Read the version word at device offset 0x04 from the stock module (e.g. with the `tests/batchprobe.c` probe, which prints it), or disassemble the blob's `open_sensors`.
 
 ## Values used by the differential test fixtures
 

@@ -16,6 +16,8 @@ import os
 import re
 import sys
 
+from platformdir import platform_dir
+
 DEFAULT_KEYS = {
     "PANEL_WIDTH": "panel_width",
     "PANEL_HEIGHT": "panel_height",
@@ -96,7 +98,7 @@ def main():
         print("usage: config.py <repo> <device_hwc_dir> <logdir>", file=sys.stderr)
         return 2
     repo, dev, logdir = sys.argv[1:]
-    defaults = defaults_from_header(os.path.join(repo, "platform/mt6735-k3.18/hwc_defaults.h"))
+    defaults = defaults_from_header(os.path.join(platform_dir(repo), "hwc_defaults.h"))
     conf = parse_conf(os.path.join(dev, "hwc.conf"))
     docs = documented_keys(os.path.join(repo, "components/hwc/CONFIG.md"))
     failed = 0

@@ -10,7 +10,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 COMP=$REPO/components/fgauge
-PLAT=$REPO/platform/mt6735-k3.18
+PLAT=${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}
 DEV=$REPO/devices/${MTKOSS_DEVICE:-ctyon-ct07}/fgauge
 OUT=${1:?usage: build.sh <outdir>}
 mkdir -p "$OUT/gen" "$OUT/config" "$OUT/noconfig"

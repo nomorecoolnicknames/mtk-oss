@@ -657,3 +657,42 @@ The replacement implements this as `set_light_notifications_mxled`
 (`lights.c`), selected by `notifications_backend=mxled`; the CT07 RGB path
 stays the default. `devices/meizu-pro7s/lights/fixtures/extra-states` carries
 the colour cases that exercise every branch above.
+
+## 13. Third blob: the M5c `lights` is a different implementation is a different implementation (mt6735-k4.9 port)
+
+The Meizu M5c ships `lights.mt6737m.so` (18052 bytes, ELF32 ARM, same size as
+the CT07 blob by coincidence).  It is **not** the same program: the
+differential run (`tests/run.sh` with `MTKOSS_PLATFORM=mt6737m`) shows the
+backlight writes match but the attention-light behaviour and the logging
+differ.  Evidence, all from the M5c blob's own `.rodata`:
+
+| M5c blob string | file offset | CT07 blob |
+|---|---|---|
+| `write %d to %s` (logged before every brightness write) | 0x2c98 | absent — the CT07 blob logs nothing per write |
+| `/sys/class/leds/mx-led` (Meizu home-button LED) | 0x2def | absent |
+| `color_to_brightness, color=%x,state->color=%x` | 0x2db8 | absent |
+| `flag_to_flashOnMs, flashOnMs=%d,state->color=%x` / `...OffMs...` | 0x2d56 / 0x2d86 | absent |
+| `blink_home, level=%d, onMS=%d, offMS=%d` | 0x2e06 | absent |
+| `set_led_state colorRGB=%08X, onMS=%d, offMS=%d`, `Allen:1`, `Allen:2` | — | 0x33ec, 0x341c, 0x3425; absent from the M5c blob |
+
+Observed in the differential traces (fixture `all`, which provides lcd,
+keyboard, button, red/green/blue and jogball nodes):
+
+- **Backlights** (lcd/keyboard/button): both sides write the same values to
+  the same nodes; the only difference is the M5c blob's extra
+  `write %d to %s` log line per write.
+- **Attention/notification**: the M5c blob maps colors to the jogball
+  brightness (`color_to_brightness`) and blinks through
+  `/sys/class/leds/mx-led/blink`; it never writes the red/green/blue nodes in
+  this fixture (54 jogball writes, 4 `mx-led/blink` opens).  The CT07-matched
+  replacement writes the red/green/blue nodes and the jogball in the CT07
+  pattern (81 jogball writes, 30 RGB writes).
+
+**State: not yet ported.**  The replacement in `lights.c` implements the CT07
+behaviour only.  Making it match the M5c blob means implementing the M5c
+attention mapping (`color_to_brightness`, `flag_to_flashOnMs/OffMs`,
+`blink_home`, the `mx-led` node) behind a device config key, per
+`docs/PORTING.md` — that reverse-engineering has not been done; the M5c
+attention path above is known from strings and traces, not from a full
+disassembly.  Until then the M5c verdict for this component is **partly**:
+backlights identical modulo one log line, attention differs.

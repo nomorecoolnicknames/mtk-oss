@@ -28,6 +28,16 @@ mkdir -p "$out/build" "$results"
 cd "$repo" || exit 1
 if [ ! -f "$out/build/libnvram.so" ]; then bash "$here/build.sh" "$out" || exit 1; fi
 
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+
+# The "state" command probes two out-of-range LIDs.  They are derived from
+# the device's own record table: the first LID past the end and one far
+# beyond it (CT07: 74 and 99, the values the probe has always used).
+nlids=$(nvram_lid_count)
+probe1=$nlids
+probe2=$((nlids + 25))
+
 # The transcript of one run: what the library printed, plus the state of the
 # tree it was pointed at.  The partition image is compared as a hash: it is
 # where the journal, the backup flags and the counters live, and a single
@@ -39,7 +49,7 @@ run_one() { # <command> <side> <lib>
     NVRAM_ROOT="$tree" NVRAM_LOG="$results/misc.$1.$side.log" NVRAM_LOG_IO=1 \
     NVRAM_PIN_TIME=1765430400 \
         "$run32" -E "LD_LIBRARY_PATH=$out/build:/system/lib" \
-        "$out/build/t_misc" "$lib" "$cmd" \
+        "$out/build/t_misc" "$lib" "$cmd" "$probe1" "$probe2" \
         >"$results/misc.$1.$side.out" 2>&1
     echo "status=$?" >>"$results/misc.$1.$side.out"
     # The log the library writes through the sandbox: which paths it opened,
@@ -54,9 +64,10 @@ run_one() { # <command> <side> <lib>
     # The tree the run left behind, and the raw partition as a hash.
     # The version file is compared as the set of records it names, not as a
     # size: the two libraries write two different but both readable shapes of
-    # it (5550 and 5624 bytes - SPEC.md), and the
-    # 5624-byte one has four bytes the blob never initialises.  Byte 70..73 of
-    # record 0 are masked for the same reason; run_diff.sh does the same.
+    # it (one header record plus one per LID, and one more unused record
+    # first - SPEC.md), and the update shape has four bytes the blob never
+    # initialises.  Byte 70..73 of record 0 are masked for the same reason;
+    # run_diff.sh does the same.
     ( cd "$tree" && find . \( -type f -o -type l \) -print | LC_ALL=C sort \
         | while read -r f; do
               if [ -L "$f" ]; then echo "link $f -> $(readlink "$f")"
@@ -70,7 +81,7 @@ recs=sorted(d[i:i+74].split(b"\0")[0].decode("latin1")+"="+d[i+70:i+74].hex()
 print(hashlib.md5("|".join(recs).encode()).hexdigest(), len(recs))' "$f") $(stat -c %a "$f")"
               else echo "file $f $(stat -c %s "$f") $(stat -c %a "$f")"; fi
           done ) >"$results/misc.$1.$side.files"
-    sha256sum <"$tree/dev/block/mmcblk0p2" | cut -d' ' -f1 \
+    sha256sum <"$tree/dev/block/mmcblk0p$NVRAM_NVRAM_PART" | cut -d' ' -f1 \
         >"$results/misc.$1.$side.part"
 }
 

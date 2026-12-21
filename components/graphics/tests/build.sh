@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 COMP=$REPO/components/graphics
 COMMON=$REPO/common/config
-PLAT=$REPO/platform/mt6735-k3.18
+PLAT=${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}
 OUT=${1:?usage: build.sh <outdir>}
 CONF_DIR=$OUT/config
 mkdir -p "$OUT" "$CONF_DIR"

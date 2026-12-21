@@ -24,18 +24,25 @@ COLS = 7
 
 
 def read_elf_section(data, name):
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise ValueError("not a little-endian ELF32 file")
-    e_shoff = struct.unpack_from("<I", data, 0x20)[0]
-    e_shentsize = struct.unpack_from("<H", data, 0x2E)[0]
-    e_shnum = struct.unpack_from("<H", data, 0x30)[0]
-    e_shstrndx = struct.unpack_from("<H", data, 0x32)[0]
-    shstr_off = struct.unpack_from("<I", data, e_shoff + e_shstrndx * e_shentsize + 0x10)[0]
+    if data[:4] != b"\x7fELF" or data[5] != 1:
+        raise ValueError("not a little-endian ELF file")
+    if data[4] == 1:  # ELF32
+        e_shoff = struct.unpack_from("<I", data, 0x20)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 0x2E)
+        shfmt, off_off, offfmt = "<IIIIII", 0x10, "<I"
+    elif data[4] == 2:  # ELF64 (the M5c muxreport is AArch64)
+        e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+        shfmt, off_off, offfmt = "<IIQQQQ", 0x18, "<Q"
+    else:
+        raise ValueError("ELF class %d is neither 32 nor 64 bit" % data[4])
+    shstr_off = struct.unpack_from(
+        offfmt, data, e_shoff + e_shstrndx * e_shentsize + off_off
+    )[0]
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(
-            "<IIIIII", data, off
-        )
+        fields = struct.unpack_from(shfmt, data, off)
+        sh_name, sh_offset, sh_size = fields[0], fields[4], fields[5]
         end = data.index(b"\0", shstr_off + sh_name)
         section = data[shstr_off + sh_name : end].decode("latin1")
         if section == name:
@@ -45,16 +52,22 @@ def read_elf_section(data, name):
 
 def parse_table(data):
     sec = read_elf_section(data, ".data")
-    if len(sec) != ROWS * ROW_SIZE:
-        raise ValueError(
-            ".data is %d bytes, expected %d (%d port rows)" % (len(sec), ROWS * ROW_SIZE, ROWS)
-        )
+    # The table does not have to start at offset 0 or fill .data: the M5c
+    # muxreport keeps an 8-byte prefix before the same 38 rows.  Find the
+    # offset whose rows all carry id == row index, and require exactly one.
+    last = len(sec) - ROWS * ROW_SIZE
+    starts = [
+        off
+        for off in range(0, last + 1, 4)
+        if all(struct.unpack_from("<i", sec, off + r * ROW_SIZE)[0] == r for r in range(ROWS))
+    ]
+    if len(starts) != 1:
+        raise ValueError(".data holds %d candidate port tables, expected 1" % len(starts))
+    base0 = starts[0]
     rows = []
     for r in range(ROWS):
-        base = r * ROW_SIZE
+        base = base0 + r * ROW_SIZE
         row_id = struct.unpack_from("<i", sec, base)[0]
-        if row_id != r:
-            raise ValueError("row %d has id %d" % (r, row_id))
         cells = []
         for c in range(COLS):
             raw = sec[base + 4 + c * 32 : base + 4 + (c + 1) * 32]

@@ -21,7 +21,9 @@ OUT=${1:?usage: run.sh <outdir>}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 STOCK_M4U=$MTKOSS_SYSROOT/system/lib/libm4u.so
+[ -f "$STOCK_M4U" ] || STOCK_M4U=$MTKOSS_SYSROOT/system/vendor/lib/libm4u.so
 STOCK_BWC=$MTKOSS_SYSROOT/system/lib/libbwc.so
+[ -f "$STOCK_BWC" ] || STOCK_BWC=$MTKOSS_SYSROOT/system/vendor/lib/libbwc.so
 for f in "$STOCK_M4U" "$STOCK_BWC"; do
     [ -f "$f" ] || { echo "missing stock library: $f"; exit 2; }
 done

@@ -106,27 +106,69 @@ The version is `HARDWARE_MAKE_API_VERSION_2(1, 0, 1)`
 (`hardware/libhardware/include/hardware/sensors.h:35-40`,
 `hardware.h:40-41`, `SENSORS_HEADER_VERSION = 1`), i.e. API **1.0**, not 0.1.
 The device table has six pointers: `activate`, `setDelay`, `poll`, `batch` and
-`flush` (the last two are implemented by the stock blob even though API 1.0
-never calls them).
+`flush`. The Meizu M5c Nougat blob (kernel line 4.9) declares the same table
+with **`common.version` = `0x01030001` = `SENSORS_DEVICE_API_VERSION_1_3`**
+(device thunks at 0x94e4 close, 0x9634 activate, 0x96e8 setDelay, 0x97e0
+batch, 0x9894 flush, 0x9a68 poll; each subtracts 1 from the handle and
+tail-calls the `sensors_poll_context_t` member: 0x94f8, 0x963c, 0x96f0,
+0x97ec, 0x989c). Both blobs fill `batch` and `flush`; `inject_sensor_data`,
+`register_direct_channel` and `config_direct_report` are NULL in both.
 
-What API 1.0 means in practice: the framework asks for `batch`/`flush` only
-from API 1.1 on, and `fifoMax = 0` in the advertised `sensor_t`, so neither is
-called on this phone. The replacement therefore does not implement them (see
-§9). Measured stock return values for the record: `batch(handle 1, flags 0,
-period 20 ms, latency 0)` writes `accdelay [20000000]`, `accbatch [0]`,
-`accbatch [1]` and returns 0; `batch` with latency 100 ms returns -1 with no
-write; `batch(handle 99)` returns 0 with no write; `flush(1)` and `flush(99)`
-return 0 with no write.
+The declared version is per-phone blob behaviour, not a kernel property, so
+the replacement takes it from the `device_api_version` key in `sensors.conf`
+(CONFIG.md) with the platform default `SENSORS_DEVICE_API_VERSION_DEFAULT`
+(`platform/mt6735-k3.18/sensors_kernel.h`: 0x01000001, the CT07 blob;
+`platform/mt6735-k4.9/sensors_kernel.h`: 0x01030001, the M5c blob).
 
-Consequence for the Android 11 image: the wrapper that loads a legacy sensors
-module is `sensors@1.0-impl`, and it aborts unless the HAL advertises at least
-API 1.3 (`hardware/interfaces/sensors/1.0/default/Sensors.cpp:98`). The image
-ships no sensors HAL service because the stock module is API 1.0
-(`device-ct07/device.mk:104-105`). Both the blob and this replacement are
-therefore not loaded by the current image. Raising `common.version` to
-`SENSORS_DEVICE_API_VERSION_1_3` and adding a sensors service would expose the
-accelerometer, but would change what the framework calls and cannot be tested
-without a phone; the version is deliberately left at the stock 1.0.
+**Measured `batch`/`flush` behaviour — identical on both stock blobs**
+(probe matrix in `tests/batchprobe.c`, differentially tested by
+`tests/run.sh` case `batchflush` against each platform's stock module; the
+emulated world is the accelerometer fixture, so listed-but-unmodelled
+handles show their no-sensor behaviour):
+
+| call | kernel writes | return |
+|---|---|---|
+| `batch(1, 0, 20 ms, 0)` | `accdelay [20000000]`, `accbatch [0]` | 0 |
+| `batch(1, 0, 20 ms, 100 ms)` | `accbatch [1]` (no `accdelay`) | -1 |
+| `batch(1, DRY_RUN, 20 ms, 0)` | none | 0 |
+| `batch(1, DRY_RUN, 20 ms, 100 ms)` | none | -1 |
+| `batch(1, WAKE_UPON_FIFO_FULL, 20 ms, 0)` | `accdelay [20000000]`, `accbatch [0]` | 0 |
+| `batch(1, 0, 0, 0)` | `accdelay [0]`, `accbatch [0]` | 0 |
+| `batch(1, 0, -5, 0)` | `accdelay [-5]` (raw), `accbatch [0]` | 0 |
+| `batch(1, 0, 20 ms, -5)` | `accbatch [1]` | -1 |
+| `batch(99 or 0, …)` (unlisted handle) | none | 0 |
+| `batch(listed non-accel, …)` | none (no such sensor in this world) | 0 |
+| `flush(any handle)` | none, never `accflush` | 0 |
+| `setDelay(99, …)` (unlisted handle) | none | 0 |
+
+The shape comes from the stock context (`sensors_poll_context_t::batch`, M5c
+blob 0x96f0): a handle outside its sensor list logs and returns 0; with
+latency 0 and no dry-run flag it applies the period through its setDelay path
+first (result ignored); it then calls the sensor's `batch`, which writes
+`accbatch` "1" when a max report latency was requested and "0" otherwise,
+skipping both writes for a dry run (`SENSORS_BATCH_DRY_RUN` = 1, the only
+flag bit that changes behaviour); finally it forwards to the common batch
+sensor, which has no control attribute because **no driver on either kernel
+line calls `batch_driver_add`** (M5c: `batchsen/batch.c:963-986,1023-1041`,
+`batch_init_list` stays empty; CT07: same conclusion, devices/ctyon-ct07/
+sensors/fixtures/phonetree.tmpl), so that forward returns -1 whenever a
+latency was requested and 0 otherwise. `flush` (M5c blob 0x97ec) returns the
+common batch sensor's result — 0 — for every handle and writes nothing; the
+kernel's `accflush` store handler is a no-op anyway (accel.c,
+`acc_store_flush`). The stock context also pokes an internal wake pipe after
+`flush`; that write is invisible to callers and not modelled (AUDIT.md).
+
+Consequence for the images: the wrapper that loads a legacy sensors module is
+`sensors@1.0-impl`, and it aborts unless the HAL advertises at least API 1.3
+(`hardware/interfaces/sensors/1.0/default/Sensors.cpp:98`). The CT07 Android 11
+image ships no sensors HAL service because its stock module is API 1.0
+(`device-ct07/device.mk:104-105`), so neither the blob nor this replacement is
+loaded there. The M5c LineageOS 20 tree does ship
+`android.hardware.sensors@1.0-impl` + `1.0-service` with the stock blob
+(`device/meizu/m5c/device.mk:326-327`, `manifest.xml`), which is why the Meizu
+blob declares API 1.3: on that image the framework really calls
+`batch`/`flush`, and the replacement implements them (§3 matrix) so that
+declaring 1.3 is safe.
 
 ## 4. Kernel interface
 
@@ -314,10 +356,22 @@ sysfs writes and input bytes. These differences are intentional:
   replacement talks only to the accelerometer's `m_acc_misc` and evdev nodes.
   The control path, events, returns and writes on the accelerometer are
   identical. Reason: do not open/issue ioctls to absent or unused drivers.
-* **No `batch`/`flush` implementation.** The stock blob implements both; the
-  device advertises API 1.0 and `fifoMax = 0`, so the framework never calls
-  them. The replacement leaves them out rather than shipping unreachable code.
-  Measured stock values are recorded in §3.
+* **Unmodelled sensors keep their stock fallback chains.** The stock HAL runs
+  a per-sensor chain (own `m_*_misc` device, then the legacy hwmsen stack,
+  then the common batch sensor) for every listed handle. The replacement
+  serves only the accelerometer: `activate` returns 0, `batch`/`flush`
+  return 0 with no writes, and `setDelay` returns -EINVAL for a listed
+  non-accelerometer handle, where the stock chain in a world without that
+  sensor measured -25 (both stock blobs, accelerometer fixture) and would
+  write the sensor's own attributes in a world where it exists. On the CT07
+  phone the stock module advertises only the accelerometer, so nothing is
+  lost; on the M5c it advertises ten sensors and nine of them have no data
+  path in the replacement (NOTES.md verdict "partly"). Reason: scope — the
+  component replaces the accelerometer of the "sensor standard" interface.
+* **The stock wake pipe is not modelled.** After `flush` the stock context
+  writes one byte to an internal pipe that interrupts its own `poll`; the
+  replacement's `poll` waits on the evdev fd directly, so no pipe is needed
+  and no caller-visible behaviour changes (AUDIT.md).
 * **No leak on repeated open.** The stock module keeps a poll-context pointer
   in `.bss 0x1f0d8` without clearing it, leaking it on a second open. The
   replacement frees its device in `close()` and does not retain the pointer.
@@ -377,15 +431,20 @@ drivers this kernel does not build are excluded for the reasons in §9.
 
 * The hwmsen data path (`HWM_IO_GET_SENSORS_DATA` on `/dev/hwmsensor` and its
   input event) is present on the phone but its return structure is not
-  modelled; only the accelerometer control path is compared in `phonetree`.
+  modelled; the emulator answers that ioctl ENOTTY while the kernel handles
+  it (hwmsen_dev.c:1210, `HWM_IO_GET_SENSORS_DATA` =
+  `_IOWR(0x91, 0x07, struct hwm_trans_data)`, hwmsensor.h:301) — see
+  AUDIT.md. Only the accelerometer control path is compared in `phonetree`.
 * `read()` on a fixture `chr` entry answers `EAGAIN`; a real misc device
   opened blocking would block. No test relies on that answer.
 * A signal arriving during a blocking `readEvents` (the `-errno` path) is not
   exercised; tests end by an alarm after the queued samples are drained.
-* `batch`/`flush` are measured by reading the stock blob but not differential-
-  tested because API 1.0 calls them from no framework path.
+* The write-failure paths of `batch` are unknown: with `accdelay` or
+  `accbatch` missing, the stock context falls back to the hwmsen chain and
+  the return values were not measured (both kernels always build the
+  attributes with `m_acc_misc`, accel.c:596-599, so the case needs a kernel
+  without the accelerometer driver to settle it). The replacement ignores
+  the write results, like the stock context ignores its setDelay result.
 * How `sensors_poll_context_t` gates `readEvents` on the halfword at
   descriptor+0x7a (`0x985a`, `0x97c4`) was not measured; the observable
   `count=8`/`count=16` polling behaviour matches the stock module in the tests.
-* Whether the phone's framework will load this HAL depends on adding an API
-  1.3 declaration and a sensors service outside this component (§3).

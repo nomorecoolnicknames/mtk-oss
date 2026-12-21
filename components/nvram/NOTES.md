@@ -77,6 +77,48 @@ from it) and, until libfile_op is replaced, the directory with the stock
 - **libfile_op is still the stock blob**, with its unknowns (SPEC.md
   "libfile_op").
 
+## Second platform: Meizu M5c (mt6735-k4.9)
+
+The same suite runs against the M5c stock blobs (Nougat) with
+`MTKOSS_PLATFORM=mt6737m MTKOSS_DEVICE=meizu-m5c
+MTKOSS_SYSROOT=<m5c system tree>`; `tools/emu/env.sh` resolves the platform
+header directory to `platform/mt6735-k4.9` from `platform/platforms.mk`.
+Result at commit time: **149 PASS, 0 FAIL, 1 SKIP** (agent: the M5c ships no
+`nvram_agent_binder`), plus two NOTE lines in the audit for
+MEMGETINFO/MEMERASE, which no driver in the 4.9 tree answers for the NVRAM
+partitions — the test world keeps the 3.18 emulation so the comparison stays
+valid, and what the stock blob does on the phone without those ioctls is
+unknown (AUDIT.md "k4.9 platform").  The CT07 result is unchanged: 180 PASS,
+0 FAIL, audit messages byte-identical.
+
+What the M5c changed, and where it lives:
+
+- **Record table**: 76 LIDs against the CT07's 74, extracted from the M5c
+  stock `libcustom_nvram.so` like the CT07's; the M5c blob also exports
+  `WIFI_ConvertFunc`, implemented in `src/libcustom_nvram/` (it preserves the
+  existing MAC across a format conversion).
+- **gsensor driver**: mc3410-new instead of mir3da — different calibration
+  semantics and ENOTTY instead of EINVAL for unknown ioctls.  Model macro
+  `NVRAM_GSENSOR_MODEL_MC3410` in the k4.9 header; `tests/hwm_sandbox.c`
+  selects on it.  Sensor nodes: gsensor + als_ps, no gyroscope — the k4.9
+  platform default `NVRAM_DEFAULT_SENSOR_NODES` in
+  `platform/mt6735-k4.9/nvram_platform.h:118` (the M5c conf sets no
+  override).
+- **Partition geometry**: the M5c test-world sizes are placeholders (nvram
+  16M, misc 512K, proinfo 1M, nvdata 64M); the journal record addresses in
+  the audit follow them, which the k4.9 audit branch says in its message.
+  Real sizes would be settled from `/proc/partitions` on the phone.
+- **Stock blob bug not replicated**: the stock `NVM_UpdateFileVerNo` legacy
+  add path corrupts an unrelated record (SPEC.md "Deliberate differences"
+  item 9); the differential test derives its probe LIDs from the device's
+  LID count so the comparison never fires it.
+
+Host caveat for both platforms: 32-bit bionic aborts when the host PID
+counter is above 65535, which makes every guest die identically and a broken
+run look like a pass.  `tests/run.sh` refuses to start there (exit 2); run
+the suite under `tools/emu/pidwrap.c` (docs/TESTING.md) and afterwards check
+that no result file contains the abort text.
+
 ## How to go back to the blobs
 
 Remove `nvram` from `MTKOSS_COMPONENTS` (or keep the stock files in the

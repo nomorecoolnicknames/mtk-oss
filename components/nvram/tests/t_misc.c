@@ -88,9 +88,15 @@ static void dump_info(const char* what, const struct mtd_info_user* i) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <libnvram.so> <command>\n", argv[0]);
+        fprintf(stderr, "usage: %s <libnvram.so> <command> [probe_lid probe_lid2]\n", argv[0]);
         return 2;
     }
+    /* The two out-of-range LIDs the "state" command probes.  They default to
+     * the CT07 table (74 LIDs: 74 and 99 are both past the end); run_misc.sh
+     * passes the device's own first-past-the-end LID and one far beyond, so
+     * the same probe meaning holds on a phone with a different table. */
+    int probe1 = argc > 3 ? atoi(argv[3]) : 74;
+    int probe2 = argc > 4 ? atoi(argv[4]) : 99;
     setvbuf(stdout, NULL, _IONBF, 0);
 
     void* h = dlopen(argv[1], RTLD_NOW);
@@ -375,8 +381,8 @@ int main(int argc, char** argv) {
         bad.iFileDesc = 41;
         printf("close(fd=41)=%d\n", p_close(bad));
         printf("get(lid=-1)=%d\n", p_get(-1, &rs, &rn, 1).iFileDesc);
-        printf("get(lid=74)=%d\n", p_get(74, &rs, &rn, 1).iFileDesc);
-        printf("get(lid=99)=%d\n", p_get(99, &rs, &rn, 1).iFileDesc);
+        printf("get(lid=%d)=%d\n", probe1, p_get(probe1, &rs, &rn, 1).iFileDesc);
+        printf("get(lid=%d)=%d\n", probe2, p_get(probe2, &rs, &rn, 1).iFileDesc);
         int r = p_mkdirs ? p_mkdirs("/nvdata/APCFG/APRDCL/deep/er/file", O_RDWR | O_CREAT, 0660)
                          : -999;
         printf("open_file_with_dirs(new)=%d\n", r);

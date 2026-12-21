@@ -217,6 +217,35 @@ else
     fail "reenable"
 fi
 
+# ---- device API 1.1+ entries: batch, flush, setDelay edge paths -------------
+# One fixed call matrix in the accelerometer world; returned values and kernel
+# writes are compared. The expected stock behaviour is SPEC.md §3.
+for who in stock new; do
+    if [ "$who" = stock ]; then so=$STOCK; else so=$NEW; fi
+    TRACE_FIXTURE=$OUT/fixture.still.txt TRACE_OUT=$OUT/batchflush.$who.trace \
+        LD_PRELOAD=$OUT/emulator.so \
+        timeout 20 "$RUN32" "$OUT/batchprobe" "$so" \
+        >"$OUT/batchflush.$who.stdout" 2>"$OUT/batchflush.$who.stderr"
+    rc=$?
+    echo "ran batchflush/$who: exit=$rc"
+    if [ "$rc" -ne 0 ]; then
+        fail "batchflush/$who exited $rc"
+    fi
+    grep '^WRITE ' "$OUT/batchflush.$who.trace" >"$OUT/batchflush.$who.writes"
+done
+if diff -u "$OUT/batchflush.stock.stdout" "$OUT/batchflush.new.stdout" \
+    >"$OUT/batchflush.stdout.diff"; then
+    echo "PASS batchflush: $(wc -l <"$OUT/batchflush.new.stdout") call results identical"
+else
+    fail "batchflush: call results differ, see $OUT/batchflush.stdout.diff"
+fi
+if diff -u "$OUT/batchflush.stock.writes" "$OUT/batchflush.new.writes" \
+    >"$OUT/batchflush.writes.diff"; then
+    echo "PASS batchflush: $(wc -l <"$OUT/batchflush.new.writes") kernel writes identical"
+else
+    fail "batchflush: kernel writes differ, see $OUT/batchflush.writes.diff"
+fi
+
 for who in stock new; do
     if [ -s "$OUT/gate.$who.events" ]; then
         fail "gate/$who: events emitted inside the 350 ms window"

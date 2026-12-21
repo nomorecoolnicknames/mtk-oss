@@ -16,7 +16,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 OUT=${1:?usage: build.sh <outdir>}
 mkdir -p "$OUT"
-PLAT=$REPO/platform/mt6735-k3.18
+PLAT=${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}
 JPEG_INC=$MTKOSS_TREE/external/libjpeg-turbo
 
 set -e

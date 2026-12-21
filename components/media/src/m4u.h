@@ -11,7 +11,10 @@
 extern "C" {
 #endif
 
-/* Port ids exported as 4-byte OBJECT symbols, matching the stock ABI. */
+#ifdef MEDIA_M4U_EXPORT_PORT_CONSTANTS
+/* Port ids exported as 4-byte OBJECT symbols, matching the stock ABI.
+ * Only platforms whose stock library exports them define
+ * MEDIA_M4U_EXPORT_PORT_CONSTANTS (MT6735 yes, MT6757 no). */
 extern const int M4U_PORT_DISP_OVL0;
 extern const int M4U_PORT_DISP_RDMA0;
 extern const int M4U_PORT_DISP_WDMA0;
@@ -73,6 +76,7 @@ extern const int M4U_PORT_DISP_OD_R;
 extern const int M4U_PORT_DISP_OD_W;
 extern const int M4U_PORT_DISP_FAKE;
 extern const int M4U_PORT_DISP_OVL1;
+#endif /* MEDIA_M4U_EXPORT_PORT_CONSTANTS */
 
 #ifdef __cplusplus
 }

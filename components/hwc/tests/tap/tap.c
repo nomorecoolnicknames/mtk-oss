@@ -911,7 +911,7 @@ static int handle_disp_ioctl(unsigned int cmd, void* arg) {
             s = sess_by_id(p->session_id);
             if (!s || s->type != DISP_SESSION_PRIMARY) {
                 /* disp_mgr.c:597-620: non-primary gets an invalid fence */
-                p->present_fence_fd = (unsigned)-1;
+                p->present_fence_fd = DISP_PRESENT_FENCE_FD_NONE;
                 p->present_fence_index = 0;
                 LOG("    in session=0x%x -> ret=0 index=0 fence=-1 (not primary)\n", p->session_id);
                 return 0;

@@ -25,6 +25,11 @@ results=$out/results
 mkdir -p "$results"
 if [ ! -f "$out/build/libnvram.so" ]; then bash "$here/build.sh" "$out" >/dev/null || { echo "build failed" >&2; exit 1; }; fi
 
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+ver_new=$(nvram_verfile_size new)
+ver_update=$(nvram_verfile_size update)
+
 pass=0
 fail=0
 check() {
@@ -40,13 +45,13 @@ sums() { ( cd "$1" && find . -type f | sort | xargs md5sum ); }
 run() { # <tree> <lib>
     NVRAM_ROOT="$1" NVRAM_LOG=/dev/null \
         "$run32" -E "LD_LIBRARY_PATH=$out/build:/system/lib:/system/vendor/lib" \
-        "$out/build/t_files" "$2" get "$(seq -s, 0 73)" 2>/dev/null
+        "$out/build/t_files" "$2" get "$(nvram_lid_list)" 2>/dev/null
 }
 
 for form in new update; do
     case $form in
-    new)    shape="5550 bytes, record 0 is the magic: what the daemon writes on the first boot" ;;
-    update) shape="5624 bytes, one unused record first: what the library's update path writes" ;;
+    new)    shape="$ver_new bytes, record 0 is the magic: what the daemon writes on the first boot" ;;
+    update) shape="$ver_update bytes, one unused record first: what the library's update path writes" ;;
     esac
     echo "== FILE_VER $shape"
     base=$results/loss2b.$form
@@ -55,7 +60,7 @@ for form in new update; do
     NVRAM_ROOT="$base" "$run32" "$out/build/t_populate" \
         /system/lib/libcustom_nvram.so "$form" >/dev/null 2>&1
     size=$(stat -c %s "$base/nvdata/APCFG/APRDCL/FILE_VER")
-    [ "$size" = "$([ "$form" = new ] && echo 5550 || echo 5624)" ]
+    [ "$size" = "$([ "$form" = new ] && echo "$ver_new" || echo "$ver_update")" ]
     check $? "version file is $size bytes"
 
     for who in stock repl; do

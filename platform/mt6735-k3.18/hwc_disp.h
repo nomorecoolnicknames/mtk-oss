@@ -294,6 +294,12 @@ typedef struct disp_present_fence_info_t {
     unsigned int present_fence_index;
 } disp_present_fence;
 
+/* "No present fence" sentinel, typed like the field (unsigned int here,
+ * disp_session.h:311-317) so comparisons against it do not trip
+ * -Wsign-compare.  The 4.9 header types the field int and its sentinel
+ * accordingly; same value, same offset. */
+#define DISP_PRESENT_FENCE_FD_NONE ((unsigned int)-1)
+
 /* disp_session.h:328-332 */
 typedef enum {
     DISP_OUTPUT_CAP_DIRECT_LINK = 0,

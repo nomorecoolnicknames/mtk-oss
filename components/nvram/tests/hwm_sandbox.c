@@ -3,16 +3,29 @@
  * Emulated kernel for the libhwm differential test (LD_PRELOAD).
  *
  * Paths are redirected under $HWM_ROOT, every operation is logged to
- * $HWM_LOG, and the device nodes answer as the CT07 kernel does:
+ * $HWM_LOG, and the device nodes answer as the target kernel does. Which
+ * kernel is modeled comes from the platform header nvram_kernel.h
+ * (NVRAM_GSENSOR_MODEL_*): the node set itself is modeled by the test-world
+ * filesystem (a node that setup_scenario.sh did not create fails open with
+ * ENOENT, as on the phone).
  *
- *   /dev/gsensor    present (mir3da is built, ct07_go_defconfig); its ioctls
- *                   answer as drivers/misc/mediatek/accelerometer/mir3da/
- *                   mir3da_cust.c does on the success path: SET_CALI and
- *                   GET_CALI return 0, GET_CALI fills the 12-byte buffer with
- *                   a fixed pattern, anything else returns -EINVAL.
- *   /dev/gyroscope  absent (no gyroscope driver in the defconfig): open
- *                   fails with ENOENT, as on the phone.
- *   /dev/als_ps     absent (no alsps driver in the defconfig): ENOENT.
+ *   /dev/gsensor    present when the platform builds a gsensor driver. The
+ *                   ioctl behavior follows the platform's model:
+ *                   - NVRAM_GSENSOR_MODEL_MIR3DA (k3.18): SET_CALI and
+ *                     GET_CALI return 0, GET_CALI fills the 12-byte buffer
+ *                     with a fixed pattern, anything else returns -EINVAL
+ *                     (mir3da_cust.c:804-805).
+ *                   - NVRAM_GSENSOR_MODEL_MC3410 (k4.9): SET_CALI accumulates
+ *                     into the driver's software calibration and GET_CALI
+ *                     returns the accumulated value (mc3410.c:2914-2916,
+ *                     :2943-2945); a NULL argument gives -EINVAL; unknown
+ *                     commands return -ENOIOCTLCMD, reported to userspace as
+ *                     ENOTTY (mc3410.c:3101-3104, fs/ioctl.c:44-45).
+ *   /dev/gyroscope  absent unless the test world creates it: open fails with
+ *                   ENOENT, as on the phone.
+ *   /dev/als_ps     same: absent on k3.18 (no alsps driver in the defconfig),
+ *                   present on k4.9 (stk3x1x is built) when the test world
+ *                   creates the node.
  *
  * FileOp_BackupToBinRegion_All is interposed with a fixed return so this
  * test compares libhwm only; libfile_op has its own test.
@@ -35,8 +48,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define GSENSOR_IOCTL_SET_CALI 0x400c8506
-#define GSENSOR_IOCTL_GET_CALI 0x400c8507
+#include "nvram_kernel.h" /* platform ioctl numbers and gsensor behavior model */
 
 static const char* const kPrefixes[] = {"/nvdata",   "/nvram", "/data",
                                         "/dev/block", "/sys/class/BOOT",
@@ -343,22 +355,60 @@ int ioctl(int fd, int req, ...) {
     va_end(ap);
     unsigned long ureq = (unsigned long)(unsigned int)req;
     if (fd == g_gsensor_fd) {
-        if (ureq == GSENSOR_IOCTL_SET_CALI) {
+#if defined(NVRAM_GSENSOR_MODEL_MC3410)
+        /* mc3410-new model: SET_CALI accumulates into the driver's software
+         * calibration, GET_CALI returns it (mc3410.c:2914-2916, :2943-2945;
+         * storage zeroed at :1391). NULL argument: -EINVAL. Unknown command:
+         * -ENOIOCTLCMD, reported as ENOTTY (mc3410.c:3101-3104,
+         * fs/ioctl.c:44-45). */
+        static int32_t cali_sw[3];
+        if (ureq == NVRAM_GSENSOR_IOC_SET_CALI) {
+            if (!arg) {
+                logf_("ioctl gsensor SET_CALI NULL -> -1 EINVAL");
+                errno = EINVAL;
+                return -1;
+            }
+            char hex[3 * 12 + 1];
+            hex_bytes(hex, sizeof hex, (const unsigned char*)arg, 12);
+            logf_("ioctl gsensor SET_CALI args=%s", hex);
+            const int32_t* v = (const int32_t*)arg;
+            cali_sw[0] += v[0];
+            cali_sw[1] += v[1];
+            cali_sw[2] += v[2];
+            return 0;
+        }
+        if (ureq == NVRAM_GSENSOR_IOC_GET_CALI) {
+            if (!arg) {
+                logf_("ioctl gsensor GET_CALI NULL -> -1 EINVAL");
+                errno = EINVAL;
+                return -1;
+            }
+            memcpy(arg, cali_sw, sizeof cali_sw);
+            logf_("ioctl gsensor GET_CALI -> {%d, %d, %d}", cali_sw[0], cali_sw[1], cali_sw[2]);
+            return 0;
+        }
+        logf_("ioctl gsensor req=%#lx -> -1 %s", ureq, NVRAM_GSENSOR_IOC_UNKNOWN_ERRNAME);
+        errno = NVRAM_GSENSOR_IOC_UNKNOWN_ERRNO;
+        return -1;
+#else
+        /* mir3da model (k3.18). */
+        if (ureq == NVRAM_GSENSOR_IOC_SET_CALI) {
             char hex[3 * 12 + 1];
             hex_bytes(hex, sizeof hex, (const unsigned char*)arg, 12);
             logf_("ioctl gsensor SET_CALI args=%s", hex);
             return 0; /* mir3da_cust.c: writeCalibration success */
         }
-        if (ureq == GSENSOR_IOCTL_GET_CALI) {
+        if (ureq == NVRAM_GSENSOR_IOC_GET_CALI) {
             /* Fixed pattern so both libraries convert the same bytes. */
             int v[3] = {1000, -1000, 12345};
             memcpy(arg, v, sizeof v);
             logf_("ioctl gsensor GET_CALI -> {1000, -1000, 12345}");
             return 0; /* mir3da_cust.c: readCalibration success */
         }
-        logf_("ioctl gsensor req=%#lx -> -1 EINVAL", ureq);
-        errno = EINVAL;
+        logf_("ioctl gsensor req=%#lx -> -1 %s", ureq, NVRAM_GSENSOR_IOC_UNKNOWN_ERRNAME);
+        errno = NVRAM_GSENSOR_IOC_UNKNOWN_ERRNO;
         return -1;
+#endif
     }
     logf_("ioctl fd=%d req=%#lx -> -1 ENOTTY", fd, ureq);
     errno = ENOTTY;

@@ -2,13 +2,15 @@
 #
 # Build side of mtk-oss. Modules are defined for every MediaTek board this tree knows and are
 # installed only when the device lists them, which mtk-oss.mk does from MTKOSS_COMPONENTS.
-# The kernel line can be chosen in BoardConfig.mk: MTKOSS_KERNEL_VERSION := 3.18 (default).
+# The kernel line can be chosen in BoardConfig.mk: MTKOSS_KERNEL_VERSION := 4.9. The default
+# is the board platform's entry in platform/platforms.mk (MTKOSS_KERNEL_DEFAULT_<platform>),
+# else 3.18.
 
 MTKOSS_ROOT := $(call my-dir)
 include $(MTKOSS_ROOT)/platform/platforms.mk
 
 ifneq ($(MTKOSS_FAMILY),)
-MTKOSS_KERNEL_VERSION ?= 3.18
+MTKOSS_KERNEL_VERSION ?= $(if $(MTKOSS_KERNEL_DEFAULT_$(TARGET_BOARD_PLATFORM)),$(MTKOSS_KERNEL_DEFAULT_$(TARGET_BOARD_PLATFORM)),3.18)
 MTKOSS_PLATFORM_DIR := $(MTKOSS_ROOT)/platform/$(MTKOSS_FAMILY)-k$(MTKOSS_KERNEL_VERSION)
 ifneq ($(wildcard $(MTKOSS_PLATFORM_DIR)),)
 include $(MTKOSS_ROOT)/common/config/Android.mk

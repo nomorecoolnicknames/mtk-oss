@@ -18,6 +18,11 @@
 /* proc_create("m4u", 0, NULL, &m4u_fops) at 2.0/m4u.c:2609. */
 #define MEDIA_M4U_DEVICE "/proc/m4u"
 
+/* The MT6735 stock libm4u.so exports the M4U_PORT_* constants as dynamic
+ * OBJECT symbols (61 of them, SPEC.md part 1); the MT6757 stock library
+ * exports none. The replacement follows the platform. */
+#define MEDIA_M4U_EXPORT_PORT_CONSTANTS 1
+
 /* Ioctl commands, mt6735/m4u_priv.h:306-336. */
 #define MEDIA_M4U_IOCTL_MAGIC 'g'
 #define MEDIA_M4U_T_POWER_ON _IOW(MEDIA_M4U_IOCTL_MAGIC, 0, int)               /* m4u_priv.h:307 */

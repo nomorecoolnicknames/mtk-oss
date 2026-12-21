@@ -19,6 +19,7 @@
 
 #define LOG_TAG "M4U_L"
 
+#ifdef MEDIA_M4U_EXPORT_PORT_CONSTANTS
 extern "C" {
 #define PORT(name, value) const int name = value
 PORT(M4U_PORT_DISP_OVL0, MEDIA_M4U_PORT_DISP_OVL0);
@@ -84,6 +85,7 @@ PORT(M4U_PORT_DISP_FAKE, MEDIA_M4U_PORT_DISP_FAKE);
 PORT(M4U_PORT_DISP_OVL1, MEDIA_M4U_PORT_DISP_OVL1);
 #undef PORT
 }
+#endif /* MEDIA_M4U_EXPORT_PORT_CONSTANTS */
 
 class MTKM4UDrv {
   public:

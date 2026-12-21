@@ -10,8 +10,9 @@ COMP=$(dirname "$HERE")
 REPO=$(cd "$COMP/../.." && pwd)
 OUT=${1:-${BUILD_DIR:?usage: build.sh <outdir>}}
 PLATFORM=${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}
-DEVICE=${NVRAM_DEVICE_DIR:-$(find "$REPO/devices" -mindepth 2 -maxdepth 2 -type d -name nvram -path "*/${MTKOSS_DEVICE:-ctyon-ct07}/*" | head -1)}
-[ -n "$DEVICE" ] || { echo "no device nvram directory under $REPO/devices" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$HERE/device_env.sh"
+DEVICE=$NVRAM_DEV
 CONFIG=$OUT/config
 CONFIG_SRC=$REPO/common/config/mtkoss_config.c
 mkdir -p "$OUT/build" "$OUT/gen" "$CONFIG"

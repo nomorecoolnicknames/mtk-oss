@@ -33,7 +33,7 @@ fail() {
 pass() { echo "PASS $*"; }
 
 # --- build ------------------------------------------------------------
-INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config" -I"$REPO/common/blob" -I"$REPO/platform/mt6735-k3.18")
+INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config" -I"$REPO/common/blob" -I"${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}")
 "$ARMCC" "${INC[@]}" -std=c11 -Wall -Werror -Wno-unused-parameter \
     "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" "$REPO/common/blob/mtkoss_blob.c" \
     "$SRC/mnld/mnld_main.c" "$SRC/mnld/mnld_chip.c" "$SRC/mnld/mnld_frames.c" "$SRC/mnld/mnld_hal.c" \

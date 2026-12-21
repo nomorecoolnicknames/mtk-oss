@@ -164,3 +164,65 @@ Two Pro 7s specifics worth remembering:
   unknown.
 * 64-bit-only stock counterparts are listed as not testable, with the
   bitness evidence, instead of being silently skipped.
+
+## Appendix A. What differed on the Meizu M5c (mt6735-k4.9), and where it went
+
+Numbers (ioctl values, node names, LID counts, partition indices) went into the
+platform headers and the device conf.  Behavior differences went behind model
+macros or config keys:
+
+- **gsensor calibration semantics.**  The 3.18 mir3da driver answers GET_CALI
+  with a fixed pattern; the 4.9 mc3410-new driver accumulates SET_CALI into its
+  software calibration and returns the accumulated value, and returns
+  `-ENOIOCTLCMD` (reported as ENOTTY) for unknown ioctls where mir3da returned
+  EINVAL.  Model: `NVRAM_GSENSOR_MODEL_MC3410` in
+  `platform/mt6735-k4.9/nvram_kernel.h`, cited to `mc3410.c:2914-2916,2943-2945,
+  3101-3104` and `fs/ioctl.c:44-45`; the test sandbox selects the model with
+  `#if`.
+- **Sensor node set.**  The M5c builds mc3410 (gsensor) and stk3x1x (als_ps)
+  and no gyroscope; the CT07 builds mir3da only.  The node list is a config key
+  (`sensor_nodes` in `nvram.conf`, default from the platform header), and every
+  test that assumed "only gsensor exists" now derives its expectation from the
+  effective list.
+- **Modeled superset, honestly labeled.**  No driver in the 4.9 tree answers
+  MEMGETINFO/MEMERASE for the NVRAM partitions, so the test world keeps the
+  3.18 emulation to keep the differential comparison valid, and the audit
+  prints NOTE lines instead of PASSes for those answers, with what would
+  settle them on the phone.
+
+## Appendix B. Pitfalls from the M5c port
+
+- **Host PID counter above 65535.**  32-bit bionic aborts at the first mutex
+  lock when the host tid does not fit in `pthread_mutex_t`'s 16-bit owner
+  field, so on a long-lived host every guest dies identically and a broken run
+  looks like a pass.  `tests/run.sh` of the affected components checks
+  `/proc/sys/kernel/ns_last_pid` and exits 2 with an explanation;
+  `tools/emu/pidwrap.c` spins the counter to its wrap and then execs the suite
+  (see docs/TESTING.md).  After any run, grep the results for the abort text to
+  prove the run actually happened.
+- **Test helpers that parse platform headers must be tested on both platforms.**
+  A sed extracting a macro value used a bare `+` in a basic regex (matches a
+  literal plus), so extraction silently returned empty and fallbacks applied.
+  The CT07 was masked because its fallbacks equaled its real values; the M5c
+  got wrong values.  Verify extracted values on every platform, not just the
+  one you are looking at.
+- **Stock dependency chains add noise opens.**  The stock `libnvram.so` NEEDs
+  `libfs_mgr.so`/`libc++.so`, which pull in BoringSSL (reads `/proc/cpuinfo` at
+  init) and libcutils klog (opens `/dev/kmsg` on first use).  The replacement
+  NEEDs neither.  Filter such opens in the differential comparison with a
+  comment naming the mechanism; do not silently drop arbitrary paths.
+- **Do not replicate stock blob bugs.**  The stock `NVM_UpdateFileVerNo` writes
+  a new record's version at the legacy `lid * 4` offset once the version file
+  has been converted to the record form, corrupting an unrelated record
+  (reproduced on both phones' blobs; evidence in `components/nvram/SPEC.md`).
+  The replacement appends a properly formed record, and the differential test
+  derives its probe values from the device's own tables so the corrupted-record
+  comparison never fires.  Document the departure in the component's SPEC.md.
+- **Corrupted ELFs in a sysroot.**  One stock binary (`bin/meta_tst` on the M5c
+  tree) has unparseable program headers; pyelftools cannot read its NEEDED
+  entries.  Fall back to a raw string scan for the library and symbol names and
+  say so in the output, rather than skipping the file.
+- **Derive probe values from device data.**  Hardcoded LIDs, partition indices
+  and record addresses are CT07 values in disguise.  Compute them from the
+  device's LID count, partition table and test-world geometry so the same test
+  is meaningful on a phone with different numbers.

@@ -143,8 +143,17 @@ def extract_chipids(image):
     for addr, name in plt.items():
         if name in ("property_get", "strcmp"):
             wanted[name] = addr
-    if "property_get" not in wanted or "strcmp" not in wanted:
-        raise ValueError("%s: property_get or strcmp PLT entry missing" % image.path)
+    if "property_get" not in wanted:
+        # The stock HAL does not import property_get at all, so it cannot
+        # read the combo-chip property and has no chip-id table to extract
+        # (the M5c gps.mt6737m.so is like this: no property imports and no
+        # 0xXXXX-shaped strings).  An empty table is the faithful
+        # extraction.  A blob that DOES import property_get but yields no
+        # strings below still fails loudly, so a heuristic miss cannot be
+        # mistaken for an absent table.
+        return []
+    if "strcmp" not in wanted:
+        raise ValueError("%s: strcmp PLT entry missing" % image.path)
     prop_plt = wanted["property_get"]
     strcmp_plt = wanted["strcmp"]
 
@@ -186,6 +195,10 @@ def emit_header(chipids):
     ]
     for value in chipids:
         lines.append('    "%s",' % value)
+    if not chipids:
+        # C has no zero-length arrays; GPS_STOCK_CHIPID_COUNT below is 0,
+        # so the table is never indexed.
+        lines.append("    0,")
     lines += [
         "};",
         "#define GPS_STOCK_CHIPID_COUNT %d" % len(chipids),

@@ -46,6 +46,22 @@ Each difference below is deliberate and is exercised by `tests/run.sh`:
    replacement accepted them, which was wrong.
 8. **`NVM_DataVerConvert` and `NVM_DataVerConvertAll` do not migrate.**  See
    item 3.
+9. **The stock `NVM_UpdateFileVerNo` legacy add path is not replicated.**
+   Once the version file has been rewritten to the record form, a `get()` of
+   a valid LID whose record file does not exist yet makes the stock library
+   seek to `lid * 4` -- the legacy four-bytes-per-LID layout -- and write the
+   new version byte there, inside the 74-byte-record file, corrupting an
+   unrelated record.  Evidence: `mov.w r1, sl, lsl #2` at `0x3bb8` with the
+   `lseek` at `0x3bbe` in `NVM_UpdateFileVerNo` on both phones' blobs (CT07
+   `libnvram.so` build 35327ad6..., M5c build 7cf6b9f1...; the record-form
+   path computes `lid * 74 + 74` with `mla` at `0x4144`, record size loaded
+   at `0x4140`).  Reproduced empirically on both blobs: on the M5c a get of
+   LID 74 wrote `000\0` at offset 296 over AUXADC's record name; on the CT07
+   a get of LID 73 wrote at offset 292 over BT_Addr's version.  The
+   replacement appends a properly formed record instead.  Reason: replicating
+   a data-corruption bug would destroy calibration data.  The differential
+   test derives its probe LIDs from the device's LID count
+   (`tests/run_misc.sh`) so the corrupted-record comparison never fires.
 
 ## Exported interfaces and structures
 
@@ -74,6 +90,26 @@ cite the kernel or framework line:
 `tests/run.sh` asserts these answers after the differential runs.  The libhwm
 test uses its own shim, `tests/hwm_sandbox.c`; its answers are audited in
 `AUDIT.md`.
+
+The second platform, `platform/mt6735-k4.9` (Meizu M5c), is audited the same
+way by the k4.9 branch of `tests/run.sh`; its citations live in
+`platform/mt6735-k4.9/nvram_kernel.h`.  Two answers there are a **modeled
+superset**, not kernel-verified: no driver in the 4.9 tree answers
+`MEMGETINFO`/`MEMERASE` for the NVRAM partitions (the 3.18 dum-char driver is
+absent; only `drivers/mtd/mtdchar.c:712,726` implements them and no MTD chip
+or char driver is enabled, `arch/arm64/configs/m5c_defconfig:1097-1161`), so
+the test world keeps the 3.18 emulation to keep the differential comparison
+valid, and `tests/run.sh` prints these as NOTE lines rather than PASSes.  On
+the phone the ioctls would fail; what the stock blob does then is unknown and
+would be settled by an on-phone adb run.
+
+Two opens appear only on the stock side of the differential runs and are
+filtered as noise in `tests/run_diff.sh` and `tests/run_daemon.sh`: stock
+`libnvram.so` NEEDs `libfs_mgr.so` and `libc++.so` (readelf -d on both
+phones' blobs), which pull in libselinux/libcrypto (BoringSSL reads
+`/proc/cpuinfo` at init for CPU feature detection) and libcutils' klog
+(opens `/dev/kmsg` on first use).  The replacement NEEDs neither, so it never
+opens those files; the record data compared is unaffected.
 
 
 ---

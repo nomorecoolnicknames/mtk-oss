@@ -11,3 +11,15 @@ MTKOSS_FAMILY_mt6757 := mt6757 mt6757cd
 
 MTKOSS_FAMILY := $(firstword $(foreach f,$(MTKOSS_FAMILIES), \
     $(if $(filter $(TARGET_BOARD_PLATFORM),$(MTKOSS_FAMILY_$(f))),$(f))))
+
+# Kernel lines this tree has a platform directory for, per family:
+# platform/<family>-k<line>/. Android.mk picks the directory from MTKOSS_KERNEL_VERSION.
+MTKOSS_KERNEL_LINES_mt6735 := 3.18 4.9
+MTKOSS_KERNEL_LINES_mt6757 := 4.4
+
+# Default kernel line per board platform, for boards whose kernel line is fixed (the Meizu
+# M5c is the only mt6737m board here and runs the vendor 4.9 kernel). BoardConfig.mk
+# overrides with MTKOSS_KERNEL_VERSION; a platform with no entry defaults to 3.18.
+MTKOSS_KERNEL_DEFAULT_mt6737m := 4.9
+MTKOSS_KERNEL_DEFAULT_mt6757 := 4.4
+MTKOSS_KERNEL_DEFAULT_mt6757cd := 4.4

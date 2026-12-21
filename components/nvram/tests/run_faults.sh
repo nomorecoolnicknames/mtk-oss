@@ -12,7 +12,8 @@
 # For the replacement the rule is checked after every run:
 #   - no file that holds a record changed;
 #   - the version file is either the one that was there or a complete new one
-#     (record 0 is the magic, 5550 bytes) - never half written, never empty.
+#     (record 0 is the magic, one header record plus one per LID) - never
+#     half written, never empty.
 #
 # Run:  bash tests/run_faults.sh
 set -u
@@ -24,6 +25,10 @@ run32=$RUN32
 results=$out/results
 mkdir -p "$results"
 if [ ! -f "$out/build/libnvram.so" ]; then bash "$here/build.sh" "$out" >/dev/null || { echo "build failed" >&2; exit 1; }; fi
+
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+ver_new=$(nvram_verfile_size new)
 
 pass=0
 fail=0
@@ -43,14 +48,14 @@ run() { # <tree> <lib> <fault>
         NVRAM_FAULT="$fault" \
         NVRAM_FAULT_PATH=APCFG \
         "$run32" -E "LD_LIBRARY_PATH=$out/build:/system/lib:/system/vendor/lib" \
-        "$out/build/t_files" "$lib" get "$(seq -s, 0 73)" \
+        "$out/build/t_files" "$lib" get "$(nvram_lid_list)" \
         >"$results/fault.${fault:-none}.$(basename "$tree").out" 2>/dev/null
 }
 # Is the version file either absent or a complete one?
 complete_verfile() {
     local f=$1/nvdata/APCFG/APRDCL/FILE_VER
     [ -f "$f" ] || return 0
-    [ "$(stat -c %s "$f")" = 5550 ] || return 1
+    [ "$(stat -c %s "$f")" = "$ver_new" ] || return 1
     head -c 14 "$f" | grep -q 'NVRAM_VER_INFO' || return 1
     return 0
 }
@@ -124,7 +129,7 @@ cp -a "$results/mx.oldver.pristine" "$tree"
 : >"$tree/nvdata/APCFG/APRDCL/FILE_VER"
 run "$tree" "$out/build/libnvram.so" "" >/dev/null
 size=$(stat -c %s "$tree/nvdata/APCFG/APRDCL/FILE_VER")
-[ "$size" = 5550 ]
+[ "$size" = "$ver_new" ]
 check $? "an empty version file is regenerated ($size bytes)"
 
 echo

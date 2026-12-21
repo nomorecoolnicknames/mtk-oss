@@ -5,17 +5,22 @@
 # Both sides execute real daemon code against the same phone-shaped tree: the
 # stock binary runs with the sandbox shim preloaded and the replacement links
 # the same shim and loads our libraries (src/nvram_daemon/nvram_daemon.c).
+# The partition numbers and node names come from the device's
+# fixtures/testworld.env (devices/<vendor>-<device>/nvram/), so the same
+# script serves every phone; the CT07 layout is /nvdata mmcblk0p18,
+# /nvram mmcblk0p2, /misc mmcblk0p6, /proinfo mmcblk0p1.
 #
-#   /nvdata          mmcblk0p18, the ext4 partition the records live on
-#   /data/nvram      a symlink to /nvdata          (init.mt6735.rc:110)
-#   /nvram           mmcblk0p2, the raw partition   (fstab.mt6735:26)
-#   /misc /proinfo   mmcblk0p6 / mmcblk0p1
+#   /nvdata          the ext4 partition the records live on
+#   /data/nvram      a symlink to /nvdata          (init.<hardware>.rc)
+#   /nvram           the raw partition             (fstab.<hardware>)
+#   /misc /proinfo   the misc and proinfo partitions
 #
 # Scenarios:
 #   fresh     /nvdata empty: a first boot after the nvdata partition was wiped
 #   populated /nvdata holding calibration data from an older image
-#   nofstab   no /data/nvram/fstab.mt6735, the state a boot is in before the
-#             daemon's own "cp fstab*" has run: NVM_Init must fail the same way
+#   nofstab   no /data/nvram/fstab.<ro.hardware>, the state a boot is in before
+#             the daemon's own "cp fstab*" has run: NVM_Init must fail the same
+#             way
 #
 # Compared: the log lines that state an outcome, the paths under the sandbox
 # that were opened, and every file the run left behind.  Exits non-zero on any
@@ -50,6 +55,9 @@ mkdir -p "$out/build" "$results"
 cd "$repo" || exit 1
 if [ ! -f "$out/build/libnvram.so" ]; then bash "$here/build.sh" "$out" || exit 1; fi
 
+# shellcheck source=/dev/null
+. "$here/device_env.sh"
+
 # One scenario: build the tree, run one side, keep the three views.
 run_one() { # <scenario> <side>
     local scen=$1 who=$2
@@ -64,7 +72,7 @@ run_one() { # <scenario> <side>
                 # FILE_VER in the shape the stock library writes on an update
                 NVRAM_ROOT="$tree" "$run32" "$out/build/t_populate" \
                     /system/lib/libcustom_nvram.so update >/dev/null 2>&1 ;;
-    nofstab)    rm -f "$tree/nvdata/fstab.mt6735" ;;
+    nofstab)    rm -f "$tree/nvdata/fstab.$(nvram_ro_hardware)" ;;
     esac
 
     rm -f "$log"
@@ -98,17 +106,24 @@ run_one() { # <scenario> <side>
         "$results/daemon.$scen.$who.lines.all" \
         >"$results/daemon.$scen.$who.lines"
     # 2. every path under the sandbox the run touched, as operation + path.
+    #    /dev/kmsg is excluded: the stock side links libfs_mgr.so, which calls
+    #    klog_write (libcutils) and so opens /dev/kmsg through klog_init; the
+    #    replacement links no libfs_mgr.  It is a property of the stock
+    #    support stack, not of the daemon logic (run_diff.sh documents the
+    #    same filter).
     tr -d '\r' <"$log" \
         | grep -E '^(open|openat|opendir|stat|access|mkdir|unlink|rename) /(nv|data|misc|proinfo|dev)' \
         | sed -e 's/ -> .*//' -e 's/ flags=[^ ]*//' -e 's/ [0-7][0-7]*$//' \
+        | grep -v ' /dev/kmsg$' \
         | grep -v '\.tmp' \
         | grep -v '^rename ' \
         | grep -v '^opendir ' \
         | sort -u >"$results/daemon.$scen.$who.paths"
     # 3. every file the run left behind, with its size and contents.  The
     #    version file is compared separately, as the mapping it records: this
-    #    tree always writes the 5550-byte shape while the blob keeps whatever
-    #    shape it found, and the shape is not what a caller sees.
+    #    tree always writes the "new" shape (one header record plus one per
+    #    LID) while the blob keeps whatever shape it found, and the shape is
+    #    not what a caller sees.
     ( cd "$tree" && find . \( -type f -o -type l \) -print | LC_ALL=C sort \
         | grep -v 'APRDCL/FILE_VER$' \
         | while read -r f; do

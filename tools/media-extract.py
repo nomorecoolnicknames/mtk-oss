@@ -35,7 +35,14 @@ from mtkoss_thumb import (
 )
 
 PROFILE_COUNT = 16
-CTOR_NAMES = ("_ZN10BWCProfileC1EiPciS0_", "_ZN10BWCProfileC2EiPciS0_")
+# The MT6735 stock libbwc.so mangles the BWCProfile constructor with
+# char* parameters; the MT6757 stock library uses const char* (PKc/S1).
+CTOR_NAMES = (
+    "_ZN10BWCProfileC1EiPciS0_",
+    "_ZN10BWCProfileC2EiPciS0_",
+    "_ZN10BWCProfileC1EiPKciS1_",
+    "_ZN10BWCProfileC2EiPKciS1_",
+)
 
 
 class Image:
@@ -199,7 +206,7 @@ def run_ctor_calls(image, instructions, ctor_plt):
                 setreg(dst, value)
             else:
                 base = getreg(mem.base)
-                index = getreg(mem.index) if mem.index else 0
+                index = getreg(mem.index) * mem.scale if mem.index else 0
                 addr = (base + index + mem.disp) & 0xFFFFFFFF
                 try:
                     value = image.read32(addr)
@@ -374,6 +381,8 @@ def main():
         stock = args.stock_lib
     elif args.sysroot:
         stock = os.path.join(args.sysroot, "system/lib/libbwc.so")
+        if not os.path.exists(stock):
+            stock = os.path.join(args.sysroot, "system/vendor/lib/libbwc.so")
     else:
         sys.stderr.write(
             "media-extract: set MTKOSS_media_STOCK_BWC_LIB, MTKOSS_SYSROOT or pass --stock-lib\n"

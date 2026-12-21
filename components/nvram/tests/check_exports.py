@@ -182,7 +182,24 @@ def main():
         try:
             defined, undefined, needed = analyze(data)
         except Exception as exc:
-            problems.append('%s: cannot be parsed (%s)' % (rel, exc))
+            # A packed or corrupted ELF still carries the names it links
+            # against and looks up as plain bytes (Meizu's meta_tst ships
+            # with a destroyed header on purpose).  Fall back to the string
+            # scan so the file is still checked, and say the headers could
+            # not be parsed.
+            notes.append('%s: ELF headers not parseable (%s); checked by '
+                         'string scan only' % (rel, exc))
+            files.append(rel)
+            found = cstrings(data)
+            for lib in REPLACED:
+                if lib in found:
+                    users[lib] += 1
+            for s in cstrings(data, only=name_re):
+                lib = provider.get(s)
+                if lib is not None and s not in ours.get(lib, {}):
+                    problems.append('%s spells "%s" (a name %s provides), '
+                                    'which does not export it'
+                                    % (rel, s, lib))
             continue
         files.append(rel)
         for lib in REPLACED:

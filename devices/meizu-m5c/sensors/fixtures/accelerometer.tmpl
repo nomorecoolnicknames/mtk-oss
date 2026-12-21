@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Accelerometer control attributes and input stream of this board's test world.
+# Kernel paths come from platform/mt6735-k4.9/sensors_kernel.h; event numbers
+# from devices/meizu-m5c/sensors/sensors.conf. accactive holds
+# acc_data.vender_div (accel.c:337-345), registered by mc3410-new as 1000
+# (mc3410.c:3565).
+rw	@SENSORS_ACTIVE_ATTR@	@SENSORS_ACC_DIVISOR@
+rw	@SENSORS_DELAY_ATTR@	0
+rw	@SENSORS_BATCH_ATTR@	0
+rw	@SENSORS_FLUSH_ATTR@	0
+rw	@SENSORS_ENABLENODATA_ATTR@	0
+ro	@SENSORS_DEVNUM_ATTR@	@SENSORS_DEFAULT_ACCEL_EVENT_NUM@
+chr	@SENSORS_MISC_DEV@	-
+ev	@SENSORS_INPUT_EVENT_DIR@/event@SENSORS_DEFAULT_ACCEL_EVENT_NUM@	@EVENTS@

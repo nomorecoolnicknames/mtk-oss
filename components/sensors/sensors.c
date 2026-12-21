@@ -45,7 +45,9 @@ static int g_div = 1;
 #define IGNORE_AFTER_ENABLE_MS_DEFAULT 350
 
 struct accel_dev {
-    struct sensors_poll_device_t common;
+    /* sensors_poll_device_1 so the batch/flush entries of device API 1.1+
+     * exist; the v0 prefix is layout-identical to sensors_poll_device_t. */
+    struct sensors_poll_device_1 common;
 
     int data_fd;
     int enabled;
@@ -110,6 +112,15 @@ static int find_data_fd(int configured_event) {
     return open(path, O_RDONLY);
 }
 
+/* True when the handle belongs to the advertised sensor list. */
+static int handle_known(int handle) {
+    int i;
+
+    for (i = 0; i < SENSORS_SENSOR_LIST_COUNT; i++)
+        if (sensors_sensor_list[i].handle == handle) return 1;
+    return 0;
+}
+
 static int accel_activate(struct sensors_poll_device_t* dev, int handle, int enabled) {
     struct accel_dev* d = (struct accel_dev*)dev;
     char value[2];
@@ -139,6 +150,10 @@ static int accel_set_delay(struct sensors_poll_device_t* dev, int handle, int64_
     char value[32];
 
     (void)dev;
+    /* The stock module returns 0 for a handle outside its sensor list. For
+     * the other listed sensors it runs a per-sensor fallback chain this
+     * replacement does not model (SPEC.md "Deliberate differences"). */
+    if (!handle_known(handle)) return 0;
     if (handle != ACCEL_HANDLE) return -EINVAL;
 
     ALOGD("Accel setDelay: (handle=%d, ns=%lld)\n", handle, (long long)ns);
@@ -249,6 +264,53 @@ static int accel_poll(struct sensors_poll_device_t* dev, sensors_event_t* data, 
     }
 }
 
+/*
+ * Batch entry (device API 1.1 and later). Measured on both stock modules
+ * (SPEC.md §3): with no dry-run flag and no max report latency the stock
+ * context applies the sampling period through its setDelay path first; it
+ * then writes accbatch "1" when a latency was requested and "0" otherwise,
+ * skipping both writes for a dry run (SENSORS_BATCH_DRY_RUN); and it answers
+ * -1 whenever a latency was requested, because the batch misc device that
+ * would honour one is never built on this kernel line (no driver calls
+ * batch_driver_add). Write results are ignored, as the stock context ignores
+ * its setDelay result. Handles this replacement does not model get 0 and no
+ * writes, which is what the stock module does for them in a world without
+ * those sensors.
+ */
+static int accel_batch(struct sensors_poll_device_1* dev, int handle, int flags,
+                       int64_t period_ns, int64_t latency_ns) {
+    char value[32];
+    int dry = flags & SENSORS_BATCH_DRY_RUN;
+
+    (void)dev;
+    if (handle != ACCEL_HANDLE) return 0;
+
+    if (!dry && latency_ns == 0) {
+        snprintf(value, sizeof(value), "%lld", (long long)period_ns);
+        write_attr(SENSORS_DELAY_ATTR, value);
+    }
+    if (!dry) {
+        snprintf(value, sizeof(value), "%d", latency_ns != 0 ? 1 : 0);
+        write_attr(SENSORS_BATCH_ATTR, value);
+    }
+
+    return latency_ns != 0 ? -1 : 0;
+}
+
+/*
+ * Flush entry (device API 1.1 and later). The stock module returns 0 for
+ * every handle and writes nothing: its accelerometer flush only logs, the
+ * common batch sensor has no control attribute on this kernel line, and the
+ * kernel's accflush store handler is a no-op (accel.c, acc_store_flush). The
+ * stock module also pokes its internal wake pipe; that is invisible to
+ * callers and not modelled here.
+ */
+static int accel_flush(struct sensors_poll_device_1* dev, int handle) {
+    (void)dev;
+    (void)handle;
+    return 0;
+}
+
 static int accel_close(struct hw_device_t* dev) {
     struct accel_dev* d = (struct accel_dev*)dev;
 
@@ -266,6 +328,7 @@ static int open_sensors(const struct hw_module_t* module, const char* name,
     int configured_event = -1;
     int div;
     long ignore_ms;
+    long api_version;
 
     (void)name;
 
@@ -273,14 +336,19 @@ static int open_sensors(const struct hw_module_t* module, const char* name,
     if (!d) return -ENOMEM;
 
     d->common.common.tag = HARDWARE_DEVICE_TAG;
-    d->common.common.version = SENSORS_DEVICE_API_VERSION_1_0;
     d->common.common.module = (struct hw_module_t*)module;
     d->common.common.close = accel_close;
     d->common.activate = accel_activate;
     d->common.setDelay = accel_set_delay;
     d->common.poll = accel_poll;
+    d->common.batch = accel_batch;
+    d->common.flush = accel_flush;
 
     cfg = mtkoss_config_load("sensors");
+    api_version = mtkoss_config_int(cfg, "device_api_version",
+                                    SENSORS_DEVICE_API_VERSION_DEFAULT);
+    if (api_version <= 0) api_version = SENSORS_DEVICE_API_VERSION_DEFAULT;
+    d->common.common.version = (uint32_t)api_version;
     event_str = mtkoss_config_str(cfg, "accel_event_num", NULL);
     if (event_str) {
         long n = mtkoss_config_int(cfg, "accel_event_num", SENSORS_DEFAULT_ACCEL_EVENT_NUM);

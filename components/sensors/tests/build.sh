@@ -10,7 +10,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 COMP=$REPO/components/sensors
-PLAT=$REPO/platform/mt6735-k3.18
+PLAT=${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18}
 DEV=$REPO/devices/${MTKOSS_DEVICE:-ctyon-ct07}/sensors
 OUT=${1:?usage: build.sh <outdir>}
 mkdir -p "$OUT/gen"
@@ -38,6 +38,7 @@ build_module "$OUT/sensors.$MTKOSS_PLATFORM.noconfig.so" "$NO_CONF_DIR"
 
 "$ARMCC" --so "$HERE/emu.c" -o "$OUT/emulator.so"
 "$ARMCC" "$HERE/harness.c" -o "$OUT/harness" -ldl
+"$ARMCC" "$HERE/batchprobe.c" -o "$OUT/batchprobe" -ldl
 
 CONF_ARGS=()
 [ -f "$DEV/sensors.conf" ] && CONF_ARGS=(--config "$DEV/sensors.conf")
