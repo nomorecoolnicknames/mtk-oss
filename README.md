@@ -28,6 +28,9 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 
 | Component | Replaces | Status |
 |---|---|---|
+| vdec | the hardware H.264 decoder: libvcodecdrv (H.264 part), libvcodec_utility, the Codec2 component | **works on the phone**: every frame of baseline and main (CABAC, B-frames) test clips is bit-exact with the software decoder in all three planes, about 1.5x faster |
+| gnss | the GPS daemon mnld and its position engine libmnl | **runs the chip on the phone**: engine download, start-up and 1 Hz frames as libmnl sends them, satellites reported every second; a position fix still needs an outdoor run |
+| gps | the GPS HAL | tested in emulation |
 | nvram | libnvram and friends, nvram_daemon, nvram_agent_binder | tested in emulation |
 | ccci | modem control: ccci_fsd, ccci_mdinit, md_ctrl, muxreport, gsm0710muxd, libccci_util | tested in emulation |
 | ril | mtk-ril.so: 92 of 143 requests; 27 more are CDMA-only or have no stock handler | work in progress |
@@ -35,7 +38,6 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | graphics | gralloc, memtrack, libion_mtk, libgralloc_extra, libui_ext, libged, libgpu_aux | tested in emulation |
 | hwc | hwcomposer (HWC 1.4) | tested in emulation |
 | connectivity | wmt_loader, 6620_launcher, libbt-vendor | tested in emulation |
-| gps | the GPS HAL (the position engine mnld/libmnl stays stock) | tested in emulation |
 | fm | libfmcust, libfmjni | tested in emulation |
 | media | libm4u, libbwc | tested in emulation |
 | camera | sensor control and the ISP device of the camera path; the ISP register programs and tuning tables stay closed | first step: tested in emulation, stock-side comparison does not run on this host (its NOTES.md) |
@@ -43,13 +45,17 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | fgauge, thermal | daemons that have nothing to do on this kernel; they are dropped or replaced by a no-op | tested in emulation |
 | stubs | libaed, libmrdump, libperfservicenative: libraries other blobs import, as stubs | tested in emulation |
 
-"Tested in emulation" means identical to the stock binary in every test, but not yet run on a real
-phone. All components together build in a LineageOS 18.1 tree. This table will say which phones each
-part has been confirmed on.
+"Tested in emulation" means identical to the stock binary in every test, but not yet confirmed on a
+real phone. "Works on the phone" means it ran on a Ctyon CT07 with the stock part removed. All
+components together build in a LineageOS 18.1 tree.
 
-Still closed: the Mali GPU driver, camera image processing (see `components/camera/NOTES.md` for what
-is open and what is not), the GPS position engine and the hardware video codecs. Work on them is going on elsewhere (Panfrost for the Mali-T720, the codec
-driver layer) and will land here when it is tested.
+Two parts read data that only exists inside a vendor library at run time, from the phone's own
+copy, and check it by SHA-256 before use: gnss takes the 60 KiB engine image and two small tables
+from libmnl.so. Nothing of it is in this repository.
+
+Still closed: the Mali GPU userspace driver (Panfrost for the Mali-T720 is being worked on
+elsewhere and will land here when it is tested) and camera image processing (see
+`components/camera/NOTES.md` for what is open and what is not).
 
 ## Using it
 
