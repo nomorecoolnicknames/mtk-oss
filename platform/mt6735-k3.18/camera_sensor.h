@@ -128,6 +128,8 @@ struct camera_sensor_mclk {
 #define CAMERA_SENSOR_ERR_CONNECT 16u
 #define CAMERA_SENSOR_ERR_NOT_IMPLEMENTED 17u
 #define CAMERA_SENSOR_ID_NONE 0xffffffffu
+/* Entries in the kernel's sensor table (MAX_NUM_OF_SUPPORT_SENSOR, kd_imgsensor_define.h:91). */
+#define CAMERA_SENSOR_MAX_DRIVERS 16u
 
 /* Socket position answers for IOCTL_SOCKET_POS (IMGSENSOR_SOCKET_POS_ENUM,
  * kd_imgsensor_define.h:1065-1068; mapping at kd_sensorlist.c:1150-1169). */

@@ -454,7 +454,18 @@ static int sensor_feature(uint32_t socket, uint32_t feature, uint32_t para, uint
         if (len_in < sizeof(uint32_t)) {
             return (int)CAMERA_SENSOR_ERR_INVALID_PARA;
         }
-        memcpy(buf, &S.chip_id[slot], sizeof(uint32_t));
+        {
+            /* Another sensor's driver does not find its chip on this socket's i2c address. */
+            /* The table entry of the sensor mounted on each socket. Read here and not in emu_init:
+             * the first intercepted open can come from libc's own start-up, before the
+             * environment is visible to getenv. */
+            uint32_t sock_slot = S.socket[slot] == CAMERA_SENSOR_SOCKET_SUB ? 1u : 0u;
+            uint32_t mounted = sock_slot ? env_u32("EMU_MOUNTED_SUB", 1u)
+                                         : env_u32("EMU_MOUNTED_MAIN", 0u);
+            uint32_t id = S.index[slot] == mounted ? S.chip_id[sock_slot] : CAMERA_SENSOR_ID_NONE;
+
+            memcpy(buf, &id, sizeof(uint32_t));
+        }
         if (len)
             *len = sizeof(uint32_t);
         return 0;

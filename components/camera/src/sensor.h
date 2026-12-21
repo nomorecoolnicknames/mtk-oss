@@ -65,6 +65,11 @@ int cam_sensor_open_dev(unsigned int socket);
  * {socket << 16 | index} words. Call once after opening, before anything else. */
 int cam_sensor_set_driver(int fd, const uint32_t drv_index[2]);
 
+/* Finds which entry of the kernel's sensor table drives the sensor on a socket, the way the stock
+ * search does: each entry in turn is given the socket, powered, and asked for its chip id. Returns 0
+ * and the entry in *index, or -ENODEV when no entry answers. */
+int cam_sensor_find(unsigned int socket, uint32_t *index);
+
 /* Sets the socket bitmask that T_OPEN powers and T_CLOSE powers down. */
 int cam_sensor_set_current(int fd, uint32_t socket_mask);
 

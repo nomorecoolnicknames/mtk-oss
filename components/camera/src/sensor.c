@@ -174,3 +174,35 @@ int cam_sensor_socket_position(int fd, unsigned int socket, uint32_t *position)
     *position = arg;
     return 0;
 }
+
+int cam_sensor_find(unsigned int socket, uint32_t *index)
+{
+    int fd = cam_sensor_open_dev(socket);
+    int found = -ENODEV;
+
+    if (fd < 0)
+        return -errno;
+    for (uint32_t i = 0; i < CAMERA_SENSOR_MAX_DRIVERS && found != 0; i++) {
+        uint32_t drv[2] = { (socket << 16) | i, CAMERA_SENSOR_SOCKET_NONE };
+        uint32_t chip = CAMERA_SENSOR_ID_NONE;
+
+        /* The table ends at the first entry without an init function: kdSetDriver answers -EIO
+         * (kd_sensorlist.c kdSetDriver). */
+        if (cam_sensor_set_driver(fd, drv) != 0)
+            break;
+        if (cam_sensor_set_current(fd, socket) != 0 ||
+            cam_sensor_set_mclk(fd, 1, CAMERA_SENSOR_MCLK_48M) != 0)
+            break;
+        /* A driver whose sensor is not mounted fails its open or answers 0xFFFFFFFF (or 0 when it
+         * does not implement the feature) to CHECK_SENSOR_ID (kd_sensorlist.c:1393-1400). Power
+         * goes off either way before the next entry. */
+        if (cam_sensor_power_on(fd) == 0 && cam_sensor_check_id(fd, socket, &chip) == 0 &&
+            chip != CAMERA_SENSOR_ID_NONE && chip != 0) {
+            *index = i;
+            found = 0;
+        }
+        cam_sensor_power_off(fd);
+    }
+    close(fd);
+    return found;
+}

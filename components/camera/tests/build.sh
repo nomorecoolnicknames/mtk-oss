@@ -86,6 +86,18 @@ cp "$DEV/camera.conf" "$OUT/config/camera.conf"
     -L"$OUT" -L"$OUT/jpeg" -lmtkoss_camera -lmtkoss_jpeg -lion_mtk -lhardware \
     -Wl,-soname,"camera.$MTKOSS_PLATFORM.so"
 
+# The same HAL for a phone whose configuration names no sensor table entries: it searches the
+# kernel's table itself. Only the configuration directory differs.
+mkdir -p "$OUT/auto/config"
+grep -Ev '^[[:space:]]*(main|sub)_sensor_index[[:space:]]*=' "$DEV/camera.conf" >"$OUT/auto/config/camera.conf"
+"$ARMCC" --so "${HAL_INC[@]}" \
+    -DMTKOSS_CONFIG_DIR="\"$OUT/auto/config\"" \
+    "$COMP/src/hal.c" "$COMP/src/hal_bufsrc_ion.c" "$COMP/src/hal_exif.c" \
+    "$REPO/common/config/mtkoss_config.c" \
+    -o "$OUT/auto/camera.$MTKOSS_PLATFORM.so" -std=c11 -Wall -Werror -Wno-unused-parameter \
+    -L"$OUT" -L"$OUT/jpeg" -lmtkoss_camera -lmtkoss_jpeg -lion_mtk -lhardware \
+    -Wl,-soname,"camera.$MTKOSS_PLATFORM.so"
+
 # The fake gralloc module the HAL tests preload (hal_stub.c explains why it is a separate library).
 "$ARMCC" --so "${INC[@]}" "$HERE/hal_stub.c" -o "$OUT/libhalstub.so" -std=c11 -Wall \
     -Wno-unused-parameter

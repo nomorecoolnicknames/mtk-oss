@@ -101,6 +101,7 @@ struct hal_dev {
 
     struct mtkoss_config *cfg;
     uint32_t main_index, sub_index;
+    int main_index_set, sub_index_set; /* given in the configuration */
     uint32_t grab_x, grab_y;
 
     struct cam_hal_bufsrc *bufsrc;
@@ -245,6 +246,28 @@ static uint32_t frame_stride_px(const struct cam_pipe_frame *f)
 /* The register program file, in the order the HAL looks for it. The environment override is for
  * tests and bring-up; on the phone the owner pushes the captured program to the first path
  * (NOTES.md says exactly how). */
+/* The table entry of the main sensor when the configuration does not give it: searched on the first
+ * start and kept for the life of the process (the kernel's table does not change). */
+static pthread_mutex_t g_find_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_found = -1; /* -1 not searched, 0 found, 1 not found */
+static uint32_t g_found_index;
+
+static uint32_t main_sensor_index(struct hal_dev *d)
+{
+    if (d->main_index_set)
+        return d->main_index;
+    pthread_mutex_lock(&g_find_lock);
+    if (g_found < 0) {
+        g_found = cam_sensor_find(CAMERA_SENSOR_SOCKET_MAIN, &g_found_index) == 0 ? 0 : 1;
+        if (g_found == 0)
+            HAL_LOG("main sensor: kernel sensor table entry %u", g_found_index);
+        else
+            HAL_LOG("main sensor: no table entry answered; trying entry 0");
+    }
+    pthread_mutex_unlock(&g_find_lock);
+    return g_found == 0 ? g_found_index : 0;
+}
+
 static const char *find_program(void)
 {
     static const char *paths[] = {
@@ -458,8 +481,11 @@ static int start_pipe_locked(struct hal_dev *d)
     d->bufs_allocated = 1;
     memset(&cfg, 0, sizeof(cfg));
     cfg.socket = CAMERA_SENSOR_SOCKET_MAIN;
-    cfg.drv_index[0] = (CAMERA_SENSOR_SOCKET_MAIN << 16) | d->main_index;
-    cfg.drv_index[1] = (CAMERA_SENSOR_SOCKET_SUB << 16) | d->sub_index;
+    cfg.drv_index[0] = (CAMERA_SENSOR_SOCKET_MAIN << 16) | main_sensor_index(d);
+    /* The pipe drives the main camera only; the second slot is filled only when the configuration
+     * names the sub sensor's entry, so a table with a single entry still opens. */
+    cfg.drv_index[1] = d->sub_index_set ? (CAMERA_SENSOR_SOCKET_SUB << 16) | d->sub_index
+                                        : CAMERA_SENSOR_SOCKET_NONE;
     cfg.width = width;
     cfg.height = height;
     cfg.grab_x = d->grab_x;
@@ -787,8 +813,11 @@ static int hal_open(const hw_module_t *module, const char *id, hw_device_t **dev
     /* Per-phone values: /vendor/etc/mtkoss/camera.conf, with the platform defaults as fallback
      * (common/config). */
     d->cfg = mtkoss_config_load("camera");
-    d->main_index = d->cfg ? (uint32_t)mtkoss_config_int(d->cfg, "main_sensor_index", 0) : 0;
-    d->sub_index = d->cfg ? (uint32_t)mtkoss_config_int(d->cfg, "sub_sensor_index", 1) : 1;
+    /* The sensor table entries are optional: without them the main sensor is searched for. */
+    d->main_index_set = d->cfg && mtkoss_config_str(d->cfg, "main_sensor_index", NULL) != NULL;
+    d->sub_index_set = d->cfg && mtkoss_config_str(d->cfg, "sub_sensor_index", NULL) != NULL;
+    d->main_index = d->main_index_set ? (uint32_t)mtkoss_config_int(d->cfg, "main_sensor_index", 0) : 0;
+    d->sub_index = d->sub_index_set ? (uint32_t)mtkoss_config_int(d->cfg, "sub_sensor_index", 1) : 1;
     if (d->cfg) {
         d->grab_x = (uint32_t)mtkoss_config_int(d->cfg, "grab_x", (long)d->grab_x);
         d->grab_y = (uint32_t)mtkoss_config_int(d->cfg, "grab_y", (long)d->grab_y);

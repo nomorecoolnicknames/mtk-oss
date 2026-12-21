@@ -239,6 +239,42 @@ else
     fail "HAL preview with a program file: see $OUT/hal_preview_prog.diff and .trace"
 fi
 
+# No sensor table entries in the configuration: the HAL searches the kernel's table. The emulated
+# kernel mounts the main sensor at entry 1 here, so entry 0 must be tried, powered off, and passed
+# over; the frames are the same as with the configured entry.
+run_hal_auto() { # outfile [environment...]
+    local out=$1
+    shift
+    local envs=()
+    for e in "$@"; do envs+=(-E "$e"); done
+    ( cd "$OUT" && timeout 240 "$RUN32" "${envs[@]}" \
+        -E LD_PRELOAD="$PRELOAD:$OUT/libhalstub.so" -E LD_LIBRARY_PATH="$HAL_LP" \
+        -E EMU_FRAME_FILL=1 "$OUT/hal_t" "$OUT/auto/camera.$MTKOSS_PLATFORM.so" preview ) \
+        >"$OUT/$out.out" 2>"$OUT/$out.trace"
+}
+if run_hal_auto hal_auto EMU_MOUNTED_MAIN=1 &&
+    diff -u "$HERE/expected/hal_preview.out" "$OUT/hal_auto.out" >"$OUT/hal_auto.diff" &&
+    grep -q "main sensor: kernel sensor table entry 1" "$OUT/hal_auto.trace"; then
+    pass "HAL without sensor table entries: finds the main sensor at entry 1, same frames"
+else
+    fail "HAL without sensor table entries: see $OUT/hal_auto.diff and $OUT/hal_auto.trace"
+fi
+check_trace hal_auto \
+    '^SENSOR ioctl SET_DRIVER slot=0 socket=1 index=0$' \
+    '^SENSOR ioctl SET_DRIVER slot=1 socket=0 index=0$' \
+    '^SENSOR ioctl OPEN current=1$' \
+    '^SENSOR ioctl FEATURE socket=1 id=3040 len_in=4$' \
+    '^SENSOR ioctl CLOSE$' \
+    '^SENSOR ioctl SET_DRIVER slot=0 socket=1 index=1$' \
+    '^SENSOR ioctl SET_DRIVER slot=1 socket=0 index=0$'
+# No sensor answers at all: the HAL says so and still tries entry 0, which fails to open cleanly.
+if run_hal_auto hal_auto_none EMU_MOUNTED_MAIN=9; then :; fi
+if grep -q "main sensor: no table entry answered" "$OUT/hal_auto_none.trace"; then
+    pass "HAL without sensor table entries and no sensor: reported"
+else
+    fail "HAL without sensor table entries and no sensor: see $OUT/hal_auto_none.trace"
+fi
+
 # Still capture: the JPEG arrives through the HAL1 callbacks and decodes back to the same grey.
 if run_hal picture hal_picture &&
     diff -u "$HERE/expected/hal_picture.out" "$OUT/hal_picture.out" >"$OUT/hal_picture.diff"; then
