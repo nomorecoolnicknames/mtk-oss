@@ -2,9 +2,10 @@
 
 Open-source replacement for the MediaTek NVRAM stack: `libcustom_nvram`,
 `libnvram`, `libnvram_platform`, `libnvram_sec`, `libnvram_daemon_callback`,
-`nvram_daemon`, `libnvramagentclient` and `nvram_agent_binder`.  `nvram_daemon`
-links the stock `libfile_op.so` and `libhwm.so`; neither has an open
-replacement yet (their interfaces are described in `SPEC.md`).
+`nvram_daemon`, `libnvramagentclient`, `nvram_agent_binder` and `libhwm` (the
+sensor calibration records).  `nvram_daemon` and `libhwm` still link the stock
+`libfile_op.so`, which has no open replacement yet (its interface is described
+in `SPEC.md`).
 
 ## Enable
 
@@ -25,9 +26,9 @@ generates them from the phone's own `system/lib/libcustom_nvram.so` with
 
     MTKOSS_nvram_STOCK_LIB := $(LOCAL_PATH)/proprietary/system/lib/libcustom_nvram.so
 
-If the device tree does not already declare `libfile_op` and `libhwm`, set
-`NVRAM_LOCAL_PREBUILTS := true` to build them as prebuilts from
-`proprietary/lib/`.
+`libfile_op.so` has no open replacement yet, so `Android.mk` defines it as a
+prebuilt from the phone's own files: the directory named in `BoardConfig.mk`
+as `MTKOSS_nvram_STOCK_DIR`, or `$(MTKOSS_SYSROOT)/system/lib`.
 
 ## Test
 

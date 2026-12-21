@@ -54,6 +54,7 @@ run_step exports "$HERE/run_exports.sh"
 run_step restore "$HERE/run_restore.sh"
 run_step daemon "$HERE/run_daemon.sh"
 run_step agent "$HERE/run_agent.sh"
+run_step hwm "$HERE/run_hwm.sh"
 
 # Audit of the emulated kernel: each answer below is what the kernel does at
 # the line cited in platform/mt6735-k3.18/nvram_kernel.h.
@@ -88,6 +89,17 @@ grep -q 'ioctl adc 0x40046b01 36 bytes:' "$RESULTS/daemon.fresh.stock.log" &&
 check $? "AUXADC ioctls copy 36/36/4 bytes (mt_auxadc.c:557-594)"
 grep -q 'ioctl gsensor 0x400c8506' "$RESULTS/daemon.fresh.stock.log"
 check $? "gsensor set-cali ioctl answered 0 (mir3da_cust.c:741-769)"
+
+# libhwm emulation (tests/hwm_sandbox.c), audited against the same kernel
+grep -q 'ioctl gsensor SET_CALI args=[0-9a-f]\{24\}' "$RESULTS/hwm.none.stock.log" &&
+    grep -q 'ioctl gsensor GET_CALI -> {1000, -1000, 12345}' "$RESULTS/hwm.none.stock.log"
+check $? "mir3da SET_CALI/GET_CALI move 12 bytes (mir3da_cust.c:741-797)"
+grep -q 'ioctl gsensor req=0x400c8604 -> -1 EINVAL' "$RESULTS/hwm.none.stock.log" &&
+    grep -q 'ioctl gsensor req=0x40048412 -> -1 EINVAL' "$RESULTS/hwm.none.stock.log"
+check $? "unknown gsensor ioctls return -EINVAL (mir3da_cust.c:804-805)"
+grep -q 'open /dev/gyroscope flags=0 -> -1' "$RESULTS/hwm.none.stock.log" &&
+    grep -q 'open /dev/als_ps flags=0 -> -1' "$RESULTS/hwm.none.stock.log"
+check $? "gyroscope/als_ps nodes absent, open fails ENOENT (ct07_go_defconfig:227,229)"
 grep -q '^  history record at 16524288: 7b7b5a5a0100000012' "$RESULTS/misc.logs.stock.out" &&
     grep -q '^  history record at 16646144: 7b7b5a5a0000000013' "$RESULTS/misc.logs.stock.out" &&
     grep -q '^  misc record on misc at 804864: 4e56524d0100000023' "$RESULTS/misc.logs.stock.out"

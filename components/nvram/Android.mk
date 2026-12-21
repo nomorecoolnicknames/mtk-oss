@@ -129,16 +129,31 @@ LOCAL_SHARED_LIBRARIES := liblog libcutils libutils libbinder libnvram
 LOCAL_CPPFLAGS := -std=gnu++17 -fno-rtti -Wall
 include $(BUILD_EXECUTABLE)
 
+# ------------------------------------------------------------------- libhwm
+# Open replacement for the stock libhwm.so (SPEC.md "libhwm"): the sensor
+# calibration records between NVRAM and /dev/gsensor, /dev/gyroscope,
+# /dev/als_ps.  libfile_op.so below is still the stock prebuilt.
+include $(CLEAR_VARS)
+LOCAL_MODULE := libhwm
+LOCAL_MODULE_TAGS := optional
+LOCAL_PROPRIETARY_MODULE := false
+LOCAL_SRC_FILES := src/libhwm/hwm.c
+LOCAL_C_INCLUDES := $(NVRAM_INCLUDES)
+LOCAL_SHARED_LIBRARIES := libnvram libfile_op liblog
+LOCAL_CFLAGS := -Wall -Wno-unused-parameter
+include $(BUILD_SHARED_LIBRARY)
+
 # ------------------------------------------------------- stock libraries it links
-# libfile_op.so and libhwm.so have no open replacement. nvram_daemon links them, so they are
-# defined here as prebuilt modules from the phone's own files: the directory named in
-# BoardConfig.mk as MTKOSS_nvram_STOCK_DIR, or $(MTKOSS_SYSROOT)/system/lib.
+# libfile_op.so has no open replacement yet. nvram_daemon and libhwm link it, so
+# it is defined here as a prebuilt module from the phone's own files: the
+# directory named in BoardConfig.mk as MTKOSS_nvram_STOCK_DIR, or
+# $(MTKOSS_SYSROOT)/system/lib.
 NVRAM_STOCK_DIR := $(strip $(MTKOSS_nvram_STOCK_DIR))
 ifeq ($(NVRAM_STOCK_DIR),)
 NVRAM_STOCK_DIR := $(strip $(MTKOSS_SYSROOT))/system/lib
 endif
-$(foreach m,libfile_op libhwm,$(if $(wildcard $(NVRAM_STOCK_DIR)/$(m).so),, \
-    $(warning mtk-oss nvram: $(NVRAM_STOCK_DIR)/$(m).so not found, nvram_daemon will not link)))
+$(if $(wildcard $(NVRAM_STOCK_DIR)/libfile_op.so),, \
+    $(warning mtk-oss nvram: $(NVRAM_STOCK_DIR)/libfile_op.so not found, nvram_daemon will not link))
 
 define nvram-stock-prebuilt
 include $$(CLEAR_VARS)
@@ -152,4 +167,4 @@ LOCAL_STRIP_MODULE := false
 LOCAL_PREBUILT_MODULE_FILE := $(NVRAM_STOCK_DIR)/$(1).so
 include $$(BUILD_PREBUILT)
 endef
-$(foreach m,libfile_op libhwm,$(if $(wildcard $(NVRAM_STOCK_DIR)/$(m).so),$(eval $(call nvram-stock-prebuilt,$(m)))))
+$(if $(wildcard $(NVRAM_STOCK_DIR)/libfile_op.so),$(eval $(call nvram-stock-prebuilt,libfile_op)))

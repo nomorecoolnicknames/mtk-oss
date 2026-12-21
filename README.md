@@ -31,7 +31,7 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | vdec | the hardware H.264 decoder: libvcodecdrv (H.264 part), libvcodec_utility, the Codec2 component | **works on the phone**: every frame of baseline and main (CABAC, B-frames) test clips is bit-exact with the software decoder in all three planes, about 1.5x faster |
 | gnss | the GPS daemon mnld and its position engine libmnl | **runs the chip on the phone**: engine download, start-up and 1 Hz frames as libmnl sends them, satellites reported every second; a position fix still needs an outdoor run |
 | gps | the GPS HAL | tested in emulation |
-| nvram | libnvram and friends, nvram_daemon, nvram_agent_binder | tested in emulation |
+| nvram | libnvram and friends, nvram_daemon, nvram_agent_binder, libhwm (sensor calibration) | tested in emulation |
 | ccci | modem control: ccci_fsd, ccci_mdinit, md_ctrl, muxreport, gsm0710muxd, libccci_util | tested in emulation |
 | ril | mtk-ril.so: 92 of 143 requests; 27 more are CDMA-only or have no stock handler | work in progress |
 | audio | audio.primary HAL, including the voice call path | tested in emulation |
@@ -45,6 +45,7 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | fgauge, thermal | daemons that have nothing to do on this kernel; they are dropped or replaced by a no-op | tested in emulation |
 | stubs | libaed, libmrdump, libperfservicenative: libraries other blobs import, as stubs | tested in emulation |
 | adsp | 13 audio processing libraries of the stock HAL (resamplers, BesSound, compensation filter, limiter, shifter, speech enhancement for recording/VoIP, Bluetooth SCO codecs): the open audio HAL needs none of them, so they are left out | loader graph checked against the stock and the open image |
+| misc | leftover daemons and libraries: unreferenced ones (RPC RIL, FM radio service, WAPI, factory and flashing tools, resize_ext4) are left out with proof; AGPS and a few others can go when their users go (components/misc/NOTES.md) | reference scan checked against the stock and the open image |
 | mmclean | verdicts for the multimedia leftovers: the OMX stack and what only it loads can be deleted (proof in tests/), libmatv_cust as an open stub; the camera-bound JPEG/PQ/dpframework libraries stay closed | loader graph checked against the stock tree; the stub load-tested differentially under qemu-arm |
 
 "Tested in emulation" means identical to the stock binary in every test, but not yet confirmed on a

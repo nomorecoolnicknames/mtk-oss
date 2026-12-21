@@ -71,7 +71,9 @@ cite the kernel or framework line:
 | `MEMERASE` 0xFF-fills the range and returns 512 for non-empty erase | `drivers/misc/mediatek/dum-char/v2/dumchar.c:628-698` |
 | `/data/nvram` symlink to `/nvdata`, fstab partition layout, only gsensor and auxadc nodes exist | `platform/mt6735-k3.18/nvram_platform.h` (init.mt6735.rc:110-111, fstab.mt6735:18,26-29), `devices/ctyon-ct07/nvram/fixtures/testworld.env`, `fixtures/fstab.mt6735`, `nvram.conf` |
 
-`tests/run.sh` asserts these answers after the differential runs.
+`tests/run.sh` asserts these answers after the differential runs.  The libhwm
+test uses its own shim, `tests/hwm_sandbox.c`; its answers are audited in
+`AUDIT.md`.
 
 
 ---
@@ -1164,34 +1166,67 @@ BS * (log_block + nvram_check_exist_block_offset)` (i.e. base + `(T-9)*BS`):
 gated by `g_Check_File_Count`, which is 0 on this build, so the write never
 happens.
 
-### `FileOp_RecoveryData`, 0x8784 — the one call on the boot path
+### `FileOp_RecoveryData`, 0x8784 — the one live call on the boot path
 
-The only caller in the system tree is `bin/nvram_daemon` (0x1218).  Decoded
-completely:
+Reachable surface (whole-tree scan this round): exactly three files in the
+system tree `NEED` libfile_op.so — `bin/nvram_daemon`, `lib/libhwm.so` and
+`bin/ppl_agent` — and nothing dlopens it (no other `libfile_op` string
+anywhere in the tree).  Each imports exactly one function:
+
+| consumer | imports | reachable in this tree? |
+|---|---|---|
+| `bin/nvram_daemon` | `FileOp_RecoveryData` | **yes** — called at every boot (stock 0x1218; open source `src/nvram_daemon/nvram_daemon.c:440`) |
+| `lib/libhwm.so` | `FileOp_BackupToBinRegion_All` | no — called only from the `*_write_nvram` entry points, and no file in the tree imports any `*_write_nvram` |
+| `bin/ppl_agent` | `FileOp_BackupToBinRegionForDM` | no — shipped in the image (A11 `proprietary-files.txt`) but no rc service and no sepolicy entry starts it in either tree |
+
+(`bin/ccci_fsd` imports `NVM_RestoreFromBinRegion_OneFile` from **libnvram**,
+not from libfile_op; that entry is one of the paths the open libnvram already
+refuses — "Deliberate differences" item 3.)
+
+So the only live entry point is `FileOp_RecoveryData`, decoded completely
+(blob 0x8784-0x88b4; this corrects the earlier reading of the stat branch and
+adds the flag write and the DM tail).  All log calls are
+`__android_log_print(3, "NVRAM", …)`:
 
 ```
 NVM_Init();
 change_md_nvram_attr();
 if (stat("/data/nvram/RestoreFlag", &st) == 0) {
     fd = open("/data/nvram/RestoreFlag", O_RDONLY);
-    if (fd < 0)  { log("Open Restore Flag file failed,go to restore!!!"); goto clean_boot; }
-    if (read(fd, &magic, 4) != 4) { log("Read retore Flag file failed,go to restore!!!"); close; goto clean_boot; }
-    if (magic != 0x12345678)     { log("Restore Flag is error, go to retore!!!"); close; goto clean_boot; }
+    if (fd < 0)                  { log("[NVRAM]:Open Restore Flag file failed,go to restore!!!"); goto clean_boot; }
+    if (read(fd, &magic, 4) != 4) { log("[NVRAM]:Read retore Flag file failed,go to restore!!!"); close(fd); goto clean_boot; }
+    if (magic != 0x12345678)     { log("[NVRAM]:Restore Flag is error, go to retore!!!"); close(fd); goto clean_boot; }
     close(fd);
-    return true;
+    return true;                             /* 0x87f8 -> 0x88b0, the only "true" path */
 }
-if (errno != ENOENT) goto clean_boot;
+/* any stat failure falls here (0x87fa tests return+1 == 0); the branch to
+   "return true" for other stat errors is unreachable with a real stat(2),
+   which only returns 0 or -1 */
 clean_boot:
-    log("enter clean boot");
-    ... restore every LID in aBackupToBinRegion from the bin region ...
+    log("enter clean boot\n");
+    NVM_MiscLog(1, "FileOp_RecoveryData", 0xc93, "Enter clean boot, Restore From BinRegion");
+    if (FileOp_RestoreFromBinRegion(true) == 0) {
+        log("FileOp_RecoveryData:recovery all data fail\n"); return false;
+    }
+    fd = open("/data/nvram/RestoreFlag", O_RDWR|O_CREAT|O_TRUNC, 0660);  /* 0x883e, flags 0x242 */
+    if (fd < 0) { log("FileOp_RecoveryData:set claenboot done file fail\n"); return false; }
+    write(fd, "\x78\x56\x34\x12", 4);        /* 0x12345678: a successful restore arms the flag */
+    close(fd);
+    log("Leave clean boot, Restore From BinRegion\n");
+    NVM_MiscLog(1, "FileOp_RecoveryData", 0xcac, "Leave clean boot, Restore From BinRegion");
+    ret = FileOp_RestoreFromBinRegionForDM();
+    if (ret == 0) { log("FileOp_RecoveryData:RestoreFromBinRegionForDM fail\n"); return false; }
+    return ret;
 ```
 
-So `0x12345678` in `/data/nvram/RestoreFlag` means "the calibration data in
-`/nvdata` is authoritative"; anything else means the bin region in the raw
-partition wins and the whole tree is rewritten.  On a device that has never
-been restored the file is absent and the daemon logs `Bin Region Restore to
-NvRam Fail` — which is what the daemon in this tree does with the stock
-library loaded (see `dlog.stock.txt`).
+So `0x12345678` in `/data/nvram/RestoreFlag` means "the data in `/nvdata` is
+authoritative, skip the restore" — that is the normal boot.  Anything else
+(flag absent, unreadable, short read, wrong magic) is a **clean boot**: the AP
+records are restored from the bin region in the raw partition, a successful
+restore writes the flag so that later boots skip, and the DM records are
+restored afterwards.  The daemon logs `Bin Region Restore to NvRam Fail`
+whenever the function returns false (stock daemon 0x1218, open
+`nvram_daemon.c:440`).
 
 `FileOp_RestoreFromBinRegion_ToFile` (0x8918) parses no per-file records: it
 finds `backupBlock` (three copies and the magic at `3N`), takes `mapBlock` as
@@ -1201,15 +1236,27 @@ with an alternating XOR/ADD sum over 32-bit words (0x90f0…0x9166).
 
 ### Why it is not replaced
 
-The layout above is now known, but nothing here has been compared with a real
-partition, and the pieces that write it are the ones that touch a raw
-partition: `FileOp_BackupToBinRegion_All` zeroes and rewrites `mapBlock` and
-`backupBlock`.  Writing a guess at somebody's calibration data is the one thing
-this work must not do, so the stock library keeps the job.
+The live surface is now narrow — one function — but its clean-boot branch is
+exactly the part that cannot be written safely yet:
 
-What would settle the remaining questions: a dump of the first 4 KiB of the
-phone's `nvram` partition (`/dev/block/mmcblk0p2`) plus the two blocks this
-spec calls `mapBlock` and `backupBlock`.
+* A faithful open `FileOp_RecoveryData` must restore the AP records from the
+  raw partition, and `aBackupToBinRegion` includes the identity-bearing
+  records (`BT_Addr`, `WIFI`).  The bin-region layout has never been compared
+  with a real partition and still has unknown fields (below); writing
+  somebody's calibration and identity data from an unverified map is the one
+  thing this work must not do.
+* The alternative — an open library that keeps the flag check and refuses the
+  clean-boot restore — would behave identically on a phone whose flag is
+  present, but would drop the factory-restore capability in exactly the case
+  it exists for (a wiped `/data` with the raw partition intact).  That is a
+  behaviour change on the owner's phone, not a proof, so it is not shipped as
+  a replacement.
+
+What would settle it: the state of `/data/nvram/RestoreFlag` on the owner's
+phone, and a dump of the first 4 KiB of `/dev/block/mmcblk0p2` plus the two
+blocks this spec calls `mapBlock` and `backupBlock`.  With real bytes the
+restore path can be decoded against them and differentially tested like every
+other component here.
 
 ### Unknown
 
@@ -1233,123 +1280,155 @@ spec calls `mapBlock` and `backupBlock`.
 
 ## lib/libhwm.so
 
-Stock file: `/system/lib/libhwm.so`, 42 KiB, **not replaced**.  It is the
-sensor calibration library: `gsensor_*`, `gyroscope_*` and `alsps_*` over
-`/dev/gsensor`, `/dev/gyroscope` and `/dev/als_ps`, plus the calibration
-mathematics (`calculateStandardCalibration`, `checkAccelerometerData`,
-`checkGyroscopeData`, `do_calibration`, `get_psensor_threshold`, …) and the
-fourteen 64-bit compiler helpers it carries with it.
+Stock file: `/system/lib/libhwm.so`, 42 KiB, **replaced** by `src/libhwm/hwm.c`.
+It is the sensor calibration library: `gsensor_*`, `gyroscope_*` and `alsps_*`
+entry points over `/dev/gsensor`, `/dev/gyroscope` and `/dev/als_ps`, moving the
+three 12-byte NVRAM records (HWMON_ACC/GYRO/PS) to and from the devices.
 
-Evidence below is from the blob (addresses are file virtual addresses; the
-disassembly is `out/re-nvram/dis/libhwm.asm`) and from the 3.18 kernel tree in
-`the 3.18 kernel tree` (`drivers/misc/mediatek/{hwmon,accelerometer,gyroscope,alsps}`),
-named per line.  Nothing here was run on the phone.
+Evidence: blob addresses below are virtual addresses from the stock `.dynsym`;
+kernel citations name file:line in the 3.18 tree. The differential test
+(`tests/run_hwm.sh`, wired into `tests/run.sh`) runs the stock blob and the
+replacement through the same scripted scenario against the same emulated kernel
+and compares stdout, the kernel log (opens, ioctl numbers and argument bytes,
+log priorities, FileOp and sync calls) and the resulting record files, in three
+fault modes (none, record read EIO, record write ENOSPC): 19/19 checks pass.
+The daemon-level tests also run against the open library
+(`LD_LIBRARY_PATH=$BUILD_DIR/build` puts it in front of the stock one).
 
-### Exported entry points the rest of the stack uses (from `.dynsym`)
+### Entry points (19, all implemented)
 
-```
-int  gsensor_open(int *fd);        int  gyroscope_open(int *fd);    int  alsps_open(void);
-int  gsensor_close(int fd);        ...                              int  alsps_close(int fd);
-int  gsensor_read_nvram(void *rec);          ..._read_nvram         int  alsps_read_nvram(void *rec);
-int  gsensor_write_nvram(void *rec);         ..._write_nvram
-int  gsensor_set_cali(int fd, void *rec);  gyroscope_set_cali, alsps_set_cali, alsps_set_threshold
-int  gsensor_init(int fd);         int  gyroscope_init(int fd);    int  gsensor_get_calibration(...)
-```
-
-`bin/nvram_daemon` is the only caller in the boot path: it opens each device,
-reads the record with `*_read_nvram`, pushes it back with `*_set_cali` and, for
-light/proximity, `alsps_set_threshold` (spec/nvram_daemon.md).
-
-### The NVRAM records: 12 bytes each, not 64
-
-`gsensor_read_nvram` 0x26f8, `gyroscope_read_nvram` 0x3a20, `alsps_read_nvram`
-0x4840 all do the same thing:
-
-```
-NVM_GetFileDesc(&f_id, lid, &recSize, &recNum, /*IsRead=*/1);
-read(f_id.iFileDesc, buf, recSize * recNum);      /* buf is 12 bytes, and
-                                                     __read_chk bounds it at 12 */
-```
-
-| function | LID | record | table row (`libcustom_nvram.so`) |
-|---|---|---|---|
-| `gsensor_read_nvram` 0x26f8 | 0x0c (12) | 12 bytes | `HWMON_ACC`, 12 × 1, default `NULL` |
-| `gyroscope_read_nvram` 0x3a20 | 0x0d (13) | 12 bytes | `HWMON_GYRO`, 12 × 1, default `NULL` |
-| `alsps_read_nvram` 0x4840 | 0x12 (18) | 12 bytes | `HWMON_PS`, 12 × 1, default `NULL` |
-
-Evidence for the 12: `0x274e movs r3, #0xc` is the `__read_chk` buffer length;
-the count is `recSize * recNum` (`0x2750 muls r2, r7, r2`).  The writes use
-the same 12 bytes and then call `FileOp_BackupToBinRegion_All()` and `sync()`.
-
-Our daemon passes a 64-byte buffer, which is larger than the record and
-therefore safe, but 12 is the measured size and is what the daemon should say.
-
-### The device side
-
-Opening does not touch the device: `gsensor_open` (0x21dc), `gyroscope_open`
-(0x355c) and `alsps_open` (0x448c) only `open(…, O_RDONLY)`.
-`gsensor_init` (0x2258) and `gyroscope_init` (0x35d8) issue the INIT ioctls and
-have no caller inside the library — the MTK HAL calls them.
-
-| ioctl | number | argument |
+| function | blob | behaviour |
 |---|---|---|
-| `GSENSOR_IOCTL_INIT` | 0x8501 | — |
-| `GSENSOR_IOCTL_READ_SENSORDATA` | 0x80048503 | `struct SENSOR_DATA` (12 B, mg) |
-| `GSENSOR_IOCTL_SET_CALI` / `GET_CALI` | 0x400c8506 / 0x400c8507 | `struct SENSOR_DATA` |
-| `GSENSOR_IOCTL_ENABLE` / `DISABLE` | 0x8508 / 0x8509 | int |
-| `GYROSCOPE_IOCTL_*` | 0x8601, 0x80048603, 0x400c8604, 0x400c8605, 0x8606 | as above |
-| `ALSPS_SET_PS_MODE` / `GET_PS` | 0x80048404 / 0x4004840f | int / int |
-| `ALSPS_GET_PS_DATA` / `GET_PS_RAW_DATA` | 0x80048410 / 0x40048411 | int |
-| `ALSPS_SET_PS_THRESHOLD` | 0x40048412 | `int[2]` = {high, low}; the macro says `int` but 8 bytes are copied |
-| `ALSPS_SET_CALI` | 0x8004840b | int |
-| `ALSPS_GET_CALI` | 0x8004840c | int |
+| `gsensor_open` / `gyroscope_open` | 0x21dc / 0x355c | `if (*fd > 0) return 0; *fd = open(node, O_RDONLY);` success (fd >= 0) returns 0; failure printf + log(6) `"%s: Couldn't find or open file sensor (%s)"` (no trailing newline), returns -errno. |
+| `alsps_open` | 0x448c | Takes **no argument** (stock defect, kept): returns the fd itself; failure printf + log(6) `"%s: Couldn't open als_ps (%s)"`, returns -1. |
+| `gsensor_close` | 0x2248 | `if (fd > 0) close(fd);` — fd == 0 is *not* closed. Returns 0. |
+| `gyroscope_close` | 0x35c8 | `if (fd >= 0) close(fd);` — fd == 0 **is** closed (differs from `gsensor_close`). Returns 0. |
+| `alsps_close` | 0x44e8 | fd >= 0 → close, return 0. fd < 0 → printf + log(6) `"%s: %s() %d\n"` (the name twice), return -1. |
+| `gsensor_read_nvram` / `gyroscope_read_nvram` / `alsps_read_nvram` | 0x26f8 / 0x3a20 / 0x4840 | NVRAM record LID 12 / 13 / 18 (see below), conversion per family, error paths per below. |
+| `gsensor_write_nvram` / `gyroscope_write_nvram` / `alsps_write_nvram` | 0x2890 / 0x3ba0 / 0x4950 | Same records, reverse conversion; see the write error-path quirk below. |
+| `gsensor_set_cali` / `gyroscope_set_cali` | 0x2534 / 0x388c | Convert, print `[WD]`, log(3) **before** the fd check; fd < 0 → `"%s: invalid file handle: %d\n"`, return -22; ioctl(SET_CALI); error → `"%s: set_cali err: %d\n"`; return the ioctl result. |
+| `gsensor_get_cali` / `gyroscope_get_cali` | 0x2404 / 0x3770 | fd < 0 check **first** → -22; ioctl(GET_CALI); error → `"%s: get_cali err: %d\n"`, return it; success → convert, print `[RD]`, log(3). |
+| `alsps_set_cali` | 0x4738 | `v = rec[1]` copied before the fd check; fd < 0 → -22; ioctl(0x40048411, &v); error print; return the ioctl result. |
+| `alsps_get_cali` | 0x46b0 | fd < 0 → -22; ioctl(0x80048410, &v); error → return it; `rec[1] = v`. |
+| `alsps_set_threshold` | 0x45d4 | `thr[2] = {rec[2], rec[3]}` before the checks; if `rec[2]==0 || rec[3]==0` → puts + log(3) `"threshold won't set"`, return 0 **without any ioctl** (even for a bad fd); fd < 0 → -22; ioctl(0x40048412, thr); error → `"%s: set err: %d %d (%s)\n"` with (name, fd, ret, strerror(errno)). |
 
-The numbers are recomputed from `hwmon/include/sensors_io.h` and matched
-against the literal words the blob loads.  `struct SENSOR_DATA` is
-`{ int x; int y; int z; }` in mg.
+Read path detail (all three `read_nvram`, addresses above): `F_ID fid =
+NVM_GetFileDesc(LID, &recSize, &recNum, true)`; fd < 0 → print `"%s: nvram open =
+%d\n"` + log(6), return fd (no close). `__read_chk(fd, buf12, recSize*recNum,
+12)` into a pre-zeroed 12-byte buffer; read < 0 → zero the caller record
+(gsensor/gyroscope: 3 words; alsps: **four** words rec[0..3]), print `"%s:
+nvram read = %d(%s)\n"` + log(6), `NVM_CloseFileDesc`, return 0. Success →
+convert, print, log(3), close, return 0.
 
-Calibration payloads: `gsensor_set_cali` sends three floats × 1000 rounded to
-`struct SENSOR_DATA`; `alsps_set_cali` sends `rec[1]`; `alsps_set_threshold`
-sends `{rec[2], rec[3]}` and returns 0 without an ioctl if either is 0.
+Write path detail (all three `write_nvram`): `NVM_GetFileDesc(LID, &recSize,
+&recNum, false)`; fd < 0 → print + return fd (no close/FileOp/sync). Convert
+into a 12-byte buffer, print, log(3), `write(fd, buf, recSize*recNum)`.
+write < 0 → print `"%s: nvram write = %d(%s)\n"` + log(6), then:
 
-**Without the device nodes** (which is the case on a kernel without these
-drivers): `*_open` fails, every entry point that would issue an ioctl returns
--22 (`-EINVAL`), and the NVRAM-only entry points still report success because
-they never open a node.  That is what our daemon sees today, and what it logs
-as `null gsensor file handle pointer`.
+- gsensor/gyroscope: **fall through** to `NVM_CloseFileDesc` +
+  `FileOp_BackupToBinRegion_All()` + `sync()`, return `(r^1)&0xff`.
+- alsps (stock quirk, blob 0x49dc-0x4a22): return the write() result
+  immediately — no close, no FileOp, no sync.
 
-### Two defects in the stock pair, kept as they are
+write >= 0 → close + FileOp + sync, return `(r^1)&0xff` (all three).
 
-* `alsps_open` takes **no argument** and returns the fd (0x448c; `mov.w r0,#-1`
-  at 0x44d0 on failure).  The daemon calls it as if it wrote through a pointer
-  (`null alsps file handle pointer: %p!` in the daemon's rodata, 0x40c3), so
-  the handle it tests is never set and the light/proximity calibration is
-  skipped on every boot.  Both the stock daemon and ours log exactly this; the
-  daemon log comparison in `tests/run_diff.sh` shows it, and it is reproduced
-  on purpose (changing it would be a guess about what the alsps record means).
-* `gsensor_set_cali` expects floats in g while `gsensor_read_nvram` returns
-  m/s² ×1000, so running the value straight through is off by 9.80665.  The
-  blob does that; the daemon does not convert.
+Conversions:
 
-### Why it is not replaced
+- gsensor read: `out[i] = (float)raw[i] * 9.80665f * 2^-16f` (two float
+  multiplies; constants at blob 0x2868/0x286c). Write: `buf[i] = lroundf((rec[i]
+  * 65536.0f) / 9.80665f)`. set_cali: `ints[i] = lroundf(rec[i] * 1000.0f)`.
+  get_cali: `out[i] = (float)ints[i] / 1000.0f`.
+- gyroscope read: `out[i] = (float)(raw[i] / 1000)` — **integer** division
+  first. Write: `buf[i] = lroundf(rec[i] * 1000.0f)`. set_cali:
+  `ints[i] = lroundf(rec[i])` (no scale). get_cali: `out[i] = (float)ints[i]`.
+- alsps: no conversion. Read: print `"nvram read: %d, %d, %d \n"` (space before
+  the newline); `rec[1]=buf[0], rec[2]=buf[1], rec[3]=buf[2]`, and `rec[0]` is
+  **not** written on success. Write: `buf[0..2] = rec[1..3]`, print `"nvram
+  write: %d, %d, %d \n"`.
+- The `[RN]`/`[WN]` print is `"%9.4f %9.4f %9.4f => %5d %5d %5d\n"` with the
+  float side first (converted on read, input on write) then the int side
+  (raw/converted); `[WD]`/`[RD]` the same layout.
 
-* The calibration maths is device specific (thresholds, gravity reference, a
-  3000 ms polling loop) and wrong values mean a phone whose screen does not
-  rotate or whose proximity sensor blanks calls.
-* The record contents are not documented anywhere: `HWMON_ACC[0]`,
-  `HWMON_PS[0]` etc. have no meaning we can read out of the blob, only the
-  code paths that pass them around.
-* Nothing in this tree needs its ABI changed: the functions the daemon calls
-  keep working as long as the blob ships.
+### Ioctl numbers (verified against the kernel header)
 
-The replacement covers the *caller*: our `nvram_daemon` calls the stock library
-through the same prototypes, so replacing libhwm later needs no change here.
+| call | number | kernel definition |
+|---|---|---|
+| gsensor SET_CALI | 0x400c8506 | `GSENSOR_IOCTL_SET_CALI` = `_IOW(0x85, 0x06, struct SENSOR_DATA)` — `drivers/misc/mediatek/hwmon/include/sensors_io.h:36` |
+| gsensor GET_CALI | 0x400c8507 | `GSENSOR_IOCTL_GET_CALI` = `_IOW(0x85, 0x07, struct SENSOR_DATA)` — `sensors_io.h:37` (yes, _IOW, not _IOR) |
+| gyroscope SET_CALI | 0x400c8604 | `GYROSCOPE_IOCTL_SET_CALI` — `sensors_io.h:283` |
+| gyroscope GET_CALI | 0x400c8605 | `GYROSCOPE_IOCTL_GET_CALI` — `sensors_io.h:284` |
+| alsps GET_CALI | 0x80048410 | `ALSPS_IOCTL_GET_CALI` = `_IOR(0x84, 0x10, int)` — `sensors_io.h:245` |
+| alsps SET_CALI | 0x40048411 | `ALSPS_IOCTL_SET_CALI` = `_IOW(0x84, 0x11, int)` — `sensors_io.h:246` |
+| alsps SET_PS_THRESHOLD | 0x40048412 | `ALSPS_SET_PS_THRESHOLD` = `_IOW(0x84, 0x12, int)` — `sensors_io.h:247` (the macro says `int` but the blob passes `int[2]` = 8 bytes) |
 
-**Unknown**: the meaning of each of the three 12-byte records (which int is
-which axis/reference), and which of the three kernel driver variants
-(`accelerometer/`, `hwmon/`) this phone's kernel actually builds — settle with
-`dmesg | grep -i gsensor` and a `HWMON_ACC` dump from a phone that has been
-calibrated in the factory.
+`struct SENSOR_DATA { int x, y, z; }` — `sensors_io.h:22-27`.
+
+### The device side on this phone
+
+- `/dev/gsensor` exists: `CONFIG_CUSTOM_KERNEL_ACCELEROMETER=y`,
+  `CONFIG_MTK_MIR3DA=y` (arch/arm64/configs/ct07_go_defconfig:225-226). The
+  mir3da handler `mir3da_misc_ioctl` (drivers/misc/mediatek/accelerometer/
+  mir3da_cust.c:608) returns -ENODEV when no client probed (:619-622), checks
+  `access_ok` per `_IOC_DIR` (:629-640), SET_CALI copies 12 bytes from user and
+  writes the calibration to the chip (:741-769), GET_CALI reads the chip
+  calibration and copies 12 bytes to user (:775-797), default -EINVAL
+  (:804-805).
+- `/dev/gyroscope` and `/dev/als_ps` do **not** exist:
+  `CONFIG_CUSTOM_KERNEL_GYROSCOPE` / `CONFIG_CUSTOM_KERNEL_ALSPS` are not set
+  (ct07_go_defconfig:227,229). Their opens fail ENOENT; the NVRAM-only entry
+  points still work.
+
+### Logging
+
+Every message goes to **both** printf (stdout) and `__android_log_print` with
+the same format string, tag `"HWMLIB"`; errors at priority 6 (ANDROID_LOG_ERROR),
+the `[RN]`/`[WN]`/`[WD]`/`[RD]` and `"nvram read/write:"` /
+`"threshold won't set"` messages at priority 3 (ANDROID_LOG_DEBUG). The
+open/close error formats have no trailing newline.
+
+### NVRAM records
+
+LID 12 → `/data/nvram/APCFG/APRDCL/HWMON_ACC`, 13 → `HWMON_GYRO`, 18 →
+`HWMON_PS`, each 12 bytes × 1 record (generated `records.c`). The record file
+on disk is the 12 data bytes plus the 0xAA marker and checksum byte (same
+layout as every other APRDCL record).
+
+### Not reproduced: the calibration mathematics
+
+The blob exports ~50 further symbols — `do_calibration`,
+`do_gsensor_calibration`, `do_gyroscope_calibration`, `checkAccelerometerData`,
+`checkGyroscopeData`, `calculateStandardCalibration`, the
+`calculate_psensor_*`/`get_psensor_*` family, `getGravityStandard`,
+`get/clear_*_calibration`, `*_calibration`, `gsensor_init/read/poll_data/
+self_test/selftest/enable_selftest/rst_cali/reset_nvram/update_nvram`,
+`gyroscope_init/read/rst_cali`, `alsps_read/rst_cali`, `set_psensor_threshold`,
+`libhwm_current_ms`, `libhwm_wait_delay` and fourteen 64-bit compiler helpers.
+None is reproduced:
+
+- No caller anywhere in the tree: the only `NEEDED` reference to `libhwm.so` in
+  the stock system tree is `bin/nvram_daemon`, which imports exactly 13 symbols
+  (gsensor_open/close/read_nvram/set_cali, gyroscope_open/close/read_nvram/
+  set_cali, alsps_open/close/read_nvram/set_cali/set_threshold); a whole-tree
+  string scan finds no other reference to any libhwm entry point, and nothing
+  dlopens the library.
+- The device nodes two of the three families need do not exist on this kernel,
+  so most of those entry points could only fail here anyway.
+- The record contents are undocumented; inventing calibration mathematics
+  would be guessing.
+
+If a future component needs one of them, the blob address and a phone with
+that driver built are what would settle its behaviour.
+
+### Unknown
+
+- The meaning of each word of the three 12-byte records (which axis or
+  reference each int holds) — only the paths that pass them around are known.
+- Whether the mir3da chip probes on the owner's phone (the ioctl handler
+  returns -ENODEV if not, mir3da_cust.c:619-622); the emulation answers the
+  probed success path.
+- The gyroscope/ALSPS ioctl numbers are verified against `sensors_io.h` only;
+  no driver for them is built in this kernel, so they could not be exercised
+  against a live handler.
 
 ---
 

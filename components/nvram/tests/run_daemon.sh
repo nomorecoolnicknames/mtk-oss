@@ -76,7 +76,8 @@ run_one() { # <scenario> <side>
             "$MTKOSS_SYSROOT/system/bin/nvram_daemon" \
             >"$results/daemon.$scen.$who.out" 2>&1
     else
-        # Our daemon, our libraries; libfile_op and libhwm stay the blobs.
+        # Our daemon, our libraries; libfile_op stays the blob, libhwm is the
+        # open replacement (run_hwm.sh proves it equivalent to the blob).
         NVRAM_ROOT="$tree" NVRAM_LOG="$log" timeout 120 \
             "$run32" -E "LD_LIBRARY_PATH=$out/build:/system/lib" \
             "$out/build/nvram_daemon" \

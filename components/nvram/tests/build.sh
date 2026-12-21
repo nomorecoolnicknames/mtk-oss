@@ -37,6 +37,10 @@ bt --so "${INC[@]}" "$COMP/src/libnvram_sec/nvram_sec.c" \
     -o "$OUT/build/libnvram_sec.so" -lcutils -llog
 bt --so "${INC[@]}" "$COMP/src/libnvram_daemon_callback/nvram_daemon_callback.c" \
     -o "$OUT/build/libnvram_daemon_callback.so" -lcutils -llog
+bt --so "${INC[@]}" "$COMP/src/libhwm/hwm.c" \
+    -o "$OUT/build/libhwm.so" -lnvram -lfile_op -llog
+bt "${INC[@]}" "$HERE/t_hwm.c" "$HERE/hwm_sandbox.c" -o "$OUT/build/t_hwm" \
+    -ldl -Wl,--export-dynamic
 bt --so "${INC[@]}" "$COMP/src/libnvram"/*.c "$CONFIG_OBJ" -o "$OUT/build/libnvram.so" \
     -lcutils -llog -lcustom_nvram -lnvram_sec -lnvram_platform
 bt "${INC[@]}" "$HERE/t_custom_nvram.c" -o "$OUT/build/t_custom_nvram" \
