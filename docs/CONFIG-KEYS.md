@@ -30,8 +30,11 @@ Classes:
 | fgauge | `kmsg_writable` | T | builds the emulated `/dev/kmsg`; `fuelgauged` ignores it |
 | nvram | `sensor_nodes` | T | which sensor nodes the emulated kernel creates; this kernel builds only `/dev/gsensor` |
 | ccci | `nvram_sbp_path` | P (open) | the stock path `/data/nvram/APCFG/APRDCL/MD_SBP`; the platform default is still empty (documented difference in `components/ccci/CONFIG.md`); making it the default changes the no-config behaviour and needs its own test pass |
-| camera | `main_sensor_*`, `sub_sensor_*` (index, id, driver name) | K (planned) | the stock search: try the platform's list of imgsensor driver names with `KDIMGSENSORIOC_X_SET_DRIVER` + `KDIMGSENSORIOC_T_CHECK_IS_ALIVE`; the kernel answers for the sensors it was built with |
-| camera | `sensor_mclk_hz`, `sensor_pclk`, `sensor_line_length`, `sensor_frame_length`, `sensor_preview_width`, `sensor_preview_height` | K (planned) | `KDIMGSENSORIOC_X_GETINFO2`, `X_GETRESOLUTION2` and `X_FEATURECONCTROL` (`SENSOR_FEATURE_GET_PERIOD`, `GET_PIXEL_CLOCK_FREQ`) of the selected driver |
+| camera | `main_sensor_id`, `main_sensor_drvname`, `sub_sensor_id`, `sub_sensor_drvname`, `sensor_mclk_hz`, `sensor_pclk`, `sensor_line_length`, `sensor_frame_length` | T | they set up the emulated imgsensor kernel of the tests; the HAL asks the real kernel for them (`SENSOR_FEATURE_CHECK_SENSOR_ID`, `GET_PERIOD`, `GET_PIXEL_CLOCK`, `X_GETINFO2`) |
+| camera | `main_sensor_index`, `sub_sensor_index` | P | the HAL defaults (0, 1) are this phone's values. Planned: when the key is absent, try the kernel driver slots in turn with `CHECK_SENSOR_ID`, as the stock search does, so a kernel that lists its sensors in another order also works |
+| camera | `sensor_preview_width`, `sensor_preview_height` | P | the HAL default (640x480) is this phone's value; planned: take it from `X_GETRESOLUTION2` |
 
-What a new phone on the MT6735 family needs today: the component list in its device tree, the
-stock files in `MTKOSS_SYSROOT`, and, until the camera keys are detected, the camera keys.
+What a new phone on the MT6735 family needs today: the component list in its device tree and the
+stock files in `MTKOSS_SYSROOT`. On the CT07 every key a component reads on the phone is now a
+platform default, a value found in the phone's own files, or the phone's choice of logging; the
+rest only describes the phone to the emulated kernel of the tests.
