@@ -5,7 +5,9 @@
 #   RIL_SAP_Init is not exported (SAP stays off),
 #   getIaCache is exported (libril imports it),
 #   onSmsReady and bootupGetIccid are exported (librilmtk dlsyms them during
-#   start-up; the stock library keeps its SMS and card commands there).
+#   start-up; the stock library keeps its SMS and card commands there),
+#   the five librilmtk symbols the device libril links are exported
+#   (ril_librilmtk_compat.c replaces librilmtk.so).
 #   tests/check-exports.sh <lib> <workdir>
 set -e
 : "${MTKOSS_SYSROOT:?source tools/emu/env.sh first}"
@@ -35,6 +37,19 @@ done
 for s in getIaCache onSmsReady bootupGetIccid; do
     if [ -z "$(sym "$LIB" "$s")" ]; then
         echo "FAIL  $s missing: the daemon side looks it up and calls it"; fail=1
+    fi
+done
+# The five symbols the device libril (ril/libril) takes from the closed
+# librilmtk.so; ril_librilmtk_compat.c provides them so librilmtk can be
+# dropped from ril_shared_libs.  Names verbatim, two are C++ mangled.
+for s in RIL_queryMyChannelId RIL_queryMyProxyIdByThread \
+         RIL_requestProxyTimedCallback \
+         _ZN7android18RIL_startRILProxysEv \
+         _ZN7android7enqueueEPNS_11RequestInfoEPvjPNS_16UserCallbackInfoE13RIL_SOCKET_ID; do
+    if [ -z "$(sym "$LIB" "$s")" ]; then
+        echo "FAIL  $s missing: device libril links it from librilmtk"; fail=1
+    else
+        echo "ok    $s exported (librilmtk replacement)"
     fi
 done
 echo

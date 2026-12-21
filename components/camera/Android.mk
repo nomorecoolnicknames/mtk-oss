@@ -30,6 +30,9 @@ include $(BUILD_SHARED_LIBRARY)
 # start preview rather than run the ISP DMA on placeholder addresses. When the device buffer source
 # (ION + /proc/m4u) exists, add camera.$(TARGET_BOARD_PLATFORM) to MTKOSS_camera_PACKAGES and
 # lib/hw/camera.$(TARGET_BOARD_PLATFORM).so to MTKOSS_camera_REPLACES in component.mk.
+# Built only when the board asks for it (MTKOSS_CAMERA_HAL := true in BoardConfig.mk), because
+# the module name is the stock HAL slot and would clash with the stock file copied into the image.
+ifeq ($(MTKOSS_CAMERA_HAL),true)
 include $(CLEAR_VARS)
 LOCAL_MODULE := camera.$(TARGET_BOARD_PLATFORM)
 LOCAL_MODULE_TAGS := optional
@@ -43,6 +46,7 @@ LOCAL_SHARED_LIBRARIES := libmtkoss_camera libmtkoss_jpeg libhardware libc
 LOCAL_STATIC_LIBRARIES := libmtkoss_config
 LOCAL_CFLAGS := -std=c11 -Wall -Werror -Wno-unused-parameter
 include $(BUILD_SHARED_LIBRARY)
+endif
 
 # isp-dump: the tool the maintainer runs on the phone to capture the ISP registers (tools/isp-dump.c).
 # A static binary with no libc and its own entry point, so it runs whatever state the ROM's linker and

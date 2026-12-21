@@ -4,8 +4,9 @@ Open-source replacement for the MediaTek 32-bit vendor RIL `mtk-ril.so`.  It
 implements the `RIL_InitSocket` entry point and the `RIL_EnvSocket`
 request/unsolicited contract used by `rild` and `libril`, the multiplexed AT
 channels created by `gsm0710muxd`, and the CCMNI data interface configuration.
-`librilmtk.so` is **not** replaced: the device's `libril.so` links against it,
-and the stock RIL also exports symbols other parts of the tree import.
+It also exports the five symbols the Android 11 device tree's own `libril`
+takes from the closed `librilmtk.so` (`ril_librilmtk_compat.c`, SPEC.md 13.2),
+so that library can be dropped once the device tree stops linking it.
 
 `SPEC.md` records the contract and the evidence.  Kernel ABI values shared by
 the MT6735 family are in `platform/mt6735-k3.18/ril*.h`; per-phone values are
@@ -44,12 +45,15 @@ MTKOSS_ril_STOCK_LIB := $(LOCAL_PATH)/proprietary/system/lib/mtk-ril.so
 The module is named `mtk-ril` (the stock name has no platform suffix), is
 installed as `/vendor/lib/mtk-ril.so`, and is 32-bit because the stock `rild`,
 `libril.so` and `librilmtk.so` are 32-bit and load it into the same process.
-In the device tree keep `librilmtk.so` installed (the tree's `libril.so`
-imports it); it has no open replacement and `mtk-ril` does not link it.  No
-module here links a stock library without an open replacement: `mtk-ril`
-links only AOSP `liblog` and the in-tree `libmtkoss_config`.  Remove only the
-stock `mtk-ril.so` from the vendor blob list, keeping `-lib/mtk-ril.so`
-excluded.  The existing `init` rc files and `rild.libargs` are unchanged.
+The device tree's `libril.so` still imports `librilmtk.so`; the five symbols it
+needs are now also exported by `mtk-ril` itself, so `librilmtk.so` can be
+removed from `ril_shared_libs` and the blob list that installs it (SPEC.md 13.2
+lists the edits and what could not be verified about the blob's origin;
+`MTKOSS_RIL_DROP_LIBRILMTK=1` marks the blob lists).  No module here
+links a stock library without an open replacement: `mtk-ril` links only AOSP
+`liblog` and the in-tree `libmtkoss_config`.  Remove only the stock
+`mtk-ril.so` from the vendor blob list, keeping `-lib/mtk-ril.so` excluded.
+The existing `init` rc files and `rild.libargs` are unchanged.
 `mtk-ril` exports `RIL_InitSocket` and `getIaCache` and deliberately has no
 `RIL_SAP_Init`.
 
@@ -80,13 +84,19 @@ configured replacement and the no-config replacement through `librilmtk.so`
 and the same scripted modem, compares per-channel AT traffic, solicited and
 unsolicited response parcels, the AT tokenizer and the export contract, checks
 that the platform defaults reproduce the reference phone's behaviour, and
-checks the emulated kernel's answers.  It exits non-zero on any difference.
+checks the emulated kernel's answers, and runs the five `librilmtk` compat
+symbols against both the stock `librilmtk.so` and the replacement
+(`tests/rilcompat.c`, SPEC.md 13.2).  It exits non-zero on any difference.
 The sysroot must provide the stock `system/lib/mtk-ril.so`, `librilmtk.so` and
 `system/vendor/lib/libril.so`.
 
 ## Known differences and unknowns
 
 * All tests are emulation only; nothing has been run on a real phone.
+* The `librilmtk` compat symbols (SPEC.md 13.2) are tested against the stock
+  library standalone; the combination "device libril + compat symbols, no
+  librilmtk.so" has not been run anywhere, and with both libraries present
+  the duplicate symbols resolve by load order (untested).
 * The deliberate safety/data-integrity differences (AT final-response
   whitespace tolerance, no emergency-call path, no MTK/SIM property writes)
   are listed in `SPEC.md` under "Deliberate differences".

@@ -28,7 +28,8 @@ python3 "$REPO/tools/ril-extract-stock.py" --stock-lib "$STOCK_LIB" \
 
 INC=(-I"$COMP" -I"$PLAT" -I"$OUT/gen" -I"$REPO/common/config")
 RIL_SRC=("$COMP/mtk_ril.c" "$COMP/atchannel.c" "$COMP/at_tok.c" \
-    "$COMP/ccmni.c" "$COMP/ril_config.c" "$REPO/common/config/mtkoss_config.c")
+    "$COMP/ccmni.c" "$COMP/ril_config.c" "$COMP/ril_librilmtk_compat.c" \
+    "$REPO/common/config/mtkoss_config.c")
 build_ril() { # output config_dir
     "$ARMCC" --so "${INC[@]}" -DMTKOSS_CONFIG_DIR="\"$2\"" \
         "${RIL_SRC[@]}" -o "$1"
@@ -42,3 +43,4 @@ build_ril "$OUT/libril_new.noconfig.so" "$NO_CONF_DIR"
     -o "$OUT/rild6" -ldl
 "$ARMCC" "$HERE/atdiff.c" -o "$OUT/atdiff" -ldl
 "$ARMCC" -I"$PLAT" "$HERE/answers.c" -o "$OUT/answers" -ldl
+"$ARMCC" "$HERE/rilcompat.c" -o "$OUT/rilcompat" -ldl

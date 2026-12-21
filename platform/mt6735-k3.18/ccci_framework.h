@@ -59,6 +59,14 @@
 #define CCCI_SERVICE_CCCI_FSD "ccci_fsd"
 #define CCCI_SERVICE_GSM0710MUXD "gsm0710muxd"
 #define CCCI_SERVICE_EMDLOGGER1 "emdlogger1"
+
+/* Open extension, not a stock name (components/ccci NOTES.md "emdlogger1"):
+ * the open ccci_mdinit starts emdlogger1 only when this property is "1".
+ * Unset or any other value means off — modem logging is off on the reference
+ * phone and emdlogger1 is a closed blob the image can then leave out.  Read
+ * once at start-up; set it before the daemon starts (it is a persist
+ * property). */
+#define CCCI_PROP_MDLOG_ENABLE "persist.mtkoss.mdlog"
 #define CCCI_SETTINGS_DIR "/data/ccci_cfg"
 #define CCCI_SETTINGS_FILE "/data/ccci_cfg/settings"
 #define CCCI_TIMEZONE_FILE "/data/ccci_cfg/timezone"

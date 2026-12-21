@@ -17,7 +17,7 @@ equivalence against the stock binaries under emulation, nothing more.
 | `bin/muxreport` | **replaced** | Property/`ctl.start` notification only. |
 | `bin/md_ctrl` | **replaced** | Modem on/off control daemon. |
 | `lib/libccci_util.so` | **partly replaced** | Config and log helpers; the pmsg log backend is not implemented, so `emdlogger1`, which binds this library, is *not* replaced and stays closed (see below). |
-| `bin/emdlogger1` | **keep closed** | The modem log daemon needs the `libccci_util` pmsg backend and the `mdlog` protocol; nothing on the boot path depends on it, and it only runs on an exception. It is not installed by this component, so the stock file stays. |
+| `bin/emdlogger1` | **delete** (with the open `ccci_mdinit` installed) | The modem log daemon needs the `libccci_util` pmsg backend and the `mdlog` protocol, so it is not reimplemented. It is now never started by default: the open `ccci_mdinit` gates every `emdlogger1` start/stop on `persist.mtkoss.mdlog` (only `1` enables; unset means off — SPEC.md "Modem logging gate"), and its rc block is `disabled`+`oneshot`, so nothing else starts it (no rc trigger, no other `ctl.start` anywhere in either tree). With the open mdinit in the image the file can be left out; setting the property to `1` on an image without the file only makes init log one exec failure per start attempt. Tests: `tests/ccci_mdinit/run.sh` cases 21-24 (default off) and the differential cases (enabled, identical to stock). |
 | `lib/libmtk_drvb.so`, `lib/libaed.so`, `lib/libnvram.so` | out of scope | `ccci_mdinit` links them as the stock one does (`libnvram` has its own open replacement, the `nvram` component). |
 
 ## Build

@@ -73,10 +73,10 @@ LOCAL_SRC_FILES := \
     src/c2/MtkossStore.cpp \
     src/c2/C2MtkossAvcEnc.cpp \
     src/c2/MtkossVenCore.cpp \
-    $(VDEC_ROOT)/src/c2/C2MtkossAvcDec.cpp \
-    $(VDEC_ROOT)/src/c2/MtkossAvcCore.cpp \
-    $(VDEC_ROOT)/src/c2/MtkossIonPool.cpp \
-    $(VDEC_ROOT)/src/c2/mtkoss_detile.c
+    ../vdec/src/c2/C2MtkossAvcDec.cpp \
+    ../vdec/src/c2/MtkossAvcCore.cpp \
+    ../vdec/src/c2/MtkossIonPool.cpp \
+    ../vdec/src/c2/mtkoss_detile.c
 LOCAL_C_INCLUDES := \
     $(VENC_INCLUDES) \
     $(LOCAL_PATH)/src \

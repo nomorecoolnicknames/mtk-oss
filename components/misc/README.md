@@ -12,11 +12,22 @@ image.  Nothing is installed — `mtkoss_misc` is an empty phony package.
   conditional deletes and their preconditions, which are deliberately *not*
   in `REPLACES`.
 - `SPEC.md` — the checks behind each delete verdict (no `NEEDED` entry, no
-  dlopen string, no rc service, no framework user) and how to re-run them.
+  dlopen string, no rc service, no framework user), how to re-run them, and
+  the decoded behavior of `bin/sn`.
+- `rc/init.mtkoss.sn.rc` — the no-binary replacement for `bin/sn`: the init
+  write of the phone's own serial (`${ro.serialno}`) to the USB gadget's
+  iSerial attribute.  Installed as `init.mtkoss.sn.rc` when the component is
+  enabled.
 - `tests/run.sh` — re-runs the reference scans against a system tree and
   exits non-zero if a deleted file is still referenced, or if a documented
   precondition stops holding.
-- `Android.mk`, `component.mk` — the phony package and the delete list.
+- `tests/run_sn.sh` — runs the stock `bin/sn` under `run32` against the
+  emulated kernel (`tests/sn_sandbox.c`) in eight scenarios and checks the
+  operation log against SPEC.md; also re-checks the static facts the sn
+  verdict rests on.  `AUDIT.md` checks the emulated kernel's answers against
+  the kernel source.
+- `Android.mk`, `component.mk` — the phony package, the rc fragment and the
+  delete list.
 
 ## Enable
 

@@ -80,6 +80,43 @@ echo "== exports the rest of the tree needs from mtk-ril.so"
 "$HERE/check-exports.sh" "$OUT/libril_new.so" "$OUT" >"$OUT/exports.log" 2>&1 || fail "exports check"
 head -5 "$OUT/exports.log"
 
+echo "== librilmtk compatibility symbols (ril_librilmtk_compat.c)"
+# The device libril links five symbols from the closed librilmtk.so; the
+# replacement exports them itself.  Each subtest runs against the stock
+# librilmtk.so and against the replacement and the COMPAT lines are diffed.
+# The stock library only ever ran inside rild with the proxy machinery
+# initialised; where it crashes or hangs standalone the difference is
+# documented in NOTES.md instead of failing the run.
+for sub in qproxy qchan startproxys proxytimer enqueue; do
+    for who in stock replacement; do
+        if [ "$who" = stock ]; then
+            lib=/system/lib/librilmtk.so
+        else
+            lib=/system/lib/libril_new.so
+        fi
+        # LD_PRELOAD=librilshim.so supplies the log/property symbols the
+        # replacement leaves undefined (same arrangement as the rild6 runs);
+        # without RIL_EMU_CHAN_LOG the shim writes no trace, so stdout stays
+        # pure COMPAT lines.
+        timeout 20 "$RUN32" -L "$ROOT" -E LD_PRELOAD=librilshim.so \
+            "$OUT/rilcompat" "$lib" "$sub" \
+            >"$OUT/compat-$sub-$who.log" 2>&1
+        echo "$?" >"$OUT/compat-$sub-$who.rc"
+    done
+    src=$(cat "$OUT/compat-$sub-stock.rc")
+    rrc=$(cat "$OUT/compat-$sub-replacement.rc")
+    if [ "$rrc" != 0 ]; then
+        fail "compat $sub: replacement exited $rrc, see $OUT/compat-$sub-replacement.log"
+    elif [ "$src" != 0 ]; then
+        echo "note  compat $sub: stock librilmtk standalone exited $src (documented difference, NOTES.md)"
+    elif diff -u "$OUT/compat-$sub-stock.log" "$OUT/compat-$sub-replacement.log" \
+        >"$OUT/compat-$sub.diff"; then
+        echo "PASS  compat $sub: $(grep -m1 '^COMPAT' "$OUT/compat-$sub-stock.log")"
+    else
+        fail "compat $sub differs, see $OUT/compat-$sub.diff"
+    fi
+done
+
 run_one() { # $1 = guest library path, $2 = transcript, $3 = shim trace
     rm -rf "$OUT/sockets"
     mkdir -p "$OUT/sockets"

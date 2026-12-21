@@ -113,12 +113,18 @@ static int g_mon_fd = -1;
 static int g_ee_reported;
 /* Set when the early-exception path starts emdlogger1. */
 static int g_mdlogger_started;
+/* Open extension: whether emdlogger1 may be started at all, read once from
+ * CCCI_PROP_MDLOG_ENABLE at start-up.  Default off. */
+static int g_mdlog_enable;
 /* Per-phone NVRAM record ids, read from ccci.conf at start-up. */
 static int g_nvram_md_type_lid = CCCI_DEFAULT_NVRAM_MD_TYPE_LID;
 static char g_nvram_sbp_path[256] = CCCI_DEFAULT_NVRAM_SBP_PATH;
 
+static int prop_get(const char* name, char* value, const char* def);
+
 static void config_load(void) {
     struct mtkoss_config* cfg = mtkoss_config_load("ccci");
+    char value[92];
 
     if (cfg) {
         g_nvram_md_type_lid =
@@ -127,6 +133,7 @@ static void config_load(void) {
                  mtkoss_config_str(cfg, "nvram_sbp_path", CCCI_DEFAULT_NVRAM_SBP_PATH));
         mtkoss_config_free(cfg);
     }
+    g_mdlog_enable = prop_get(CCCI_PROP_MDLOG_ENABLE, value, "0") > 0 && !strcmp(value, "1");
 }
 
 static void logp(int prio, const char* fmt, ...) {
@@ -669,7 +676,9 @@ static void stop_up_layers4(void) {
             usleep(50 * 1000);
         }
     }
-    stop_service(CCCI_SERVICE_EMDLOGGER1, 2000);
+    /* With modem logging off nothing was ever started, so there is nothing
+     * to stop and no 2 s wait for a log flush the modem reset would need. */
+    if (g_mdlog_enable) stop_service(CCCI_SERVICE_EMDLOGGER1, 2000);
     g_mdlogger_started = 0;
     release_wake_lock(CCCI_SERVICE_CCCI_FSD);
 }
@@ -699,8 +708,12 @@ static void stop_fsd_only(void) {
 static void start_up_layers(void) {
     logp(ANDROID_LOG_INFO, "start all ccci up layer services");
     if (!g_mdlogger_started) {
-        logp(ANDROID_LOG_INFO, "start mdlogger");
-        start_service(CCCI_SERVICE_EMDLOGGER1, 0);
+        if (g_mdlog_enable) {
+            logp(ANDROID_LOG_INFO, "start mdlogger");
+            start_service(CCCI_SERVICE_EMDLOGGER1, 0);
+        } else {
+            logp(ANDROID_LOG_INFO, "mdlog off (" CCCI_PROP_MDLOG_ENABLE "), not starting mdlogger");
+        }
     }
     logp(ANDROID_LOG_INFO, "Current muxd: %s, rild:%s", CCCI_SERVICE_GSM0710MUXD,
          CCCI_SERVICE_RIL_DAEMON_MTK);
@@ -772,7 +785,10 @@ static void notify_rild(void) {
 
 /*
  * EXCEPTION in ready sets the EE flag and notifies rild; in early states it
- * starts emdlogger1; other states ignore it.
+ * starts emdlogger1 when modem logging is enabled; other states ignore it.
+ * Nothing else in the exception handling depends on emdlogger1: the ready-
+ * state branch never touches it, and the early branch only starts it to
+ * capture the modem log, which is exactly what the mdlog property turns off.
  */
 static void exception(void) {
     logp(ANDROID_LOG_ERROR, "CCCI_MD_MSG_EXCEPTION");
@@ -780,11 +796,16 @@ static void exception(void) {
         g_ee_reported = 1;
         notify_rild();
     } else if (g_status == ST_BOOTUP || g_status == ST_RESET || g_status == ST_INIT_DONE) {
-        logp(ANDROID_LOG_INFO, "start mdlogger when MD exception early happens at %s",
-             g_status == ST_BOOTUP ? "boot_up_state"
-                                   : g_status == ST_RESET ? "reset_state" : "init_done_state");
-        g_mdlogger_started = 1;
-        start_service(CCCI_SERVICE_EMDLOGGER1, 2000);
+        if (g_mdlog_enable) {
+            logp(ANDROID_LOG_INFO, "start mdlogger when MD exception early happens at %s",
+                 g_status == ST_BOOTUP ? "boot_up_state"
+                                       : g_status == ST_RESET ? "reset_state" : "init_done_state");
+            g_mdlogger_started = 1;
+            start_service(CCCI_SERVICE_EMDLOGGER1, 2000);
+        } else {
+            logp(ANDROID_LOG_INFO, "mdlog off (" CCCI_PROP_MDLOG_ENABLE
+                                   "), not starting mdlogger on early exception");
+        }
     }
 }
 

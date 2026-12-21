@@ -485,20 +485,19 @@ be deleted:
   `RIL_requestProxyTimedCallback` at :452, `getIaCache` at :530, and
   `ril.cpp:175` declares it as `extern "C" void getIaCache(char*)`.
 
-Consequences:
+Consequences for the stock tree:
 
 1. the replacement must export `getIaCache(char*)`, or `libril.so` does not
    load at all;
-2. `librilmtk.so` cannot be removed while the device libril links it. Dropping
-   it needs the three proxy/channel functions reimplemented in the device
-   tree, which is outside this repo;
-3. `mtk-ril.so` itself imports from `librilmtk.so`
+2. `mtk-ril.so` itself imports from `librilmtk.so`
    (`RIL_onUnsolicitedResponseSocket`, `RIL_queryMyProxyIdByThread`) - it
    calls back into libril that way. The replacement does not: it uses the
    `RIL_EnvSocket` callbacks it is handed, which is the documented interface.
 
-So: `librilmtk.so` stays, unreplaced, and is not on the critical path for
-anything the replacement does.
+What changed with the Android 11 image is in 13.2: the only remaining user of
+`librilmtk.so` is the device tree's own `libril`, and the five symbols it
+takes from the library are now exported by the open `mtk-ril.so` itself
+(`ril_librilmtk_compat.c`), so the closed library can be dropped.
 
 ### 13.1 `librilmtk.so` as the running libril
 
@@ -521,6 +520,77 @@ Consequence for anyone driving these blobs: a request parcel with the wrong
 field count is not rejected with an error, it is dropped with
 `invalid command block for token %d request %s`, so a harness that gets the
 format wrong sees silence, not a failure.
+
+### 13.2 The Android 11 device libril: five symbols, now provided open
+
+The Android 11 device tree builds its own `libril` from `ril/libril`
+(`BOARD_PROVIDES_LIBRIL := true`, BoardConfig.mk:137; `device.mk` packages
+`rild` and `libril`), an AOSP libril port with MTK additions, and
+`ril/libril/Android.mk:29` lists `librilmtk` and `mtk-ril` in its
+`ril_shared_libs`.  This libril is the only user of `librilmtk.so` in the
+image.  Where the building image obtains the `librilmtk.so` binary could not
+be verified from the trees available here: `proprietary-files.txt:240` marks
+it `-lib/librilmtk.so` (one of only two minus-marked lines, the other being
+`-lib/mtk-ril.so` at :248), no module named `librilmtk` is defined in the
+device tree or in the pinned `vendor/mediatek` revision (which contains no
+prebuilt binaries at all), and BoardConfig.mk:171 carries a
+`TARGET_LD_SHIM_LIBS` entry `/system/lib/librilmtk.so|/system/lib/libshim_ct07.so`
+- all three say the file is expected at `/system/lib/librilmtk.so`, but the
+extract tooling that interprets the list is not in these trees.  Every
+reference below was checked in the device tree source:
+
+| symbol | stock librilmtk | caller in the device libril | is the result used? |
+|---|---|---|---|
+| `RIL_requestProxyTimedCallback` | 0x157c1 | `RIL_myProxyTimedCallback` (ril.cpp:445, call at :455); stored in `uimRilEnv` (RilSapSocket.cpp:50); rild puts the wrapper in the env it hands the vendor RIL (rild.c:103-110) | no open-stack caller: the open RIL never invokes the env's timed-callback field |
+| `RIL_queryMyChannelId` | 0x15858 (`ldr r0, [r0, #0x18]; bx lr`) | `RIL_myChannelId` (ril.cpp:465, call at :470); `uimRilEnv` (RilSapSocket.cpp:51) | ignored - the wrapper returns `RequestInfo.cid` itself; the open RIL reaches the wrapper through `s_env->QueryMyChannelId` (mtk_ril.c:167) |
+| `RIL_queryMyProxyIdByThread` | 0x1585c | `RIL_myProxyIdByThread` (ril.cpp:482, call at :489); `uimRilEnv` (RilSapSocket.cpp:52) | out-of-range values are replaced by the `mtkGetDispatchChannel` fix-up (ril.cpp:492-499) |
+| `android::RIL_startRILProxys` (`_ZN7android18RIL_startRILProxysEv`) | 0x156f1 | `RIL_startEventLoop` (ril.cpp:1098, call at :1099), which rild calls after every registration | no: the twelve proxy threads would idle - the device libril dispatches through `my_enqueue` to a direct `onRequest` on the caller's thread (ril.cpp:1079) |
+| `android::enqueue` (`_ZN7android7enqueueEPNS_11RequestInfoEPvjPNS_16UserCallbackInfoE13RIL_SOCKET_ID`) | 0x158f9 | `userTimerCallback` (ril.cpp:753, call at :782) for timers with cid >= RIL_URC (== 0), passing NULL/NULL/0 and a heap `UserCallbackInfo` | no open-stack caller: every `internalRequestTimedCallback` caller passes cid = -1, and `RIL_requestProxyTimedCallbackMtk` (ril.cpp:1277) has no callers |
+
+Declarations that look like further dependencies but are not:
+`failCauseToString`, `callStateToString`, `radioStateToString`,
+`requestToString`, `rilSocketIdToString` (extern at ril.cpp:155-158) and
+`RIL_onUnsolicitedResponse` (extern at :368-371) are all defined in the same
+file (ril.cpp:2584, 2687, 2677, 2700, 3074, 2437), and `isRequestTokFromMal`
+(extern at :172) is defined at :507.
+
+`ril_librilmtk_compat.c`, compiled into `mtk-ril.so`, exports all five - the
+device libril already links `mtk-ril` through `ril_shared_libs` - with these
+semantics (full caller notes in the file itself):
+
+* `RIL_queryMyChannelId` keeps the stock read `*(u32 *)(token + 0x18)`;
+* `RIL_queryMyProxyIdByThread` returns -1, what stock returns in a process
+  whose proxy threads were never started;
+* `RIL_requestProxyTimedCallback` runs the callback exactly once, after
+  `relativeTime`, on a detached thread (stock drops the callback when its
+  proxy threads were never started);
+* `android::RIL_startRILProxys` is a no-op (the proxy threads would idle);
+* `android::enqueue` runs `pUCI->p_callback(pUCI->userParam)` on a detached
+  thread and then frees `pUCI`, per the "the proxy frees what it gets"
+  contract; the first two words of `UserCallbackInfo` are `p_callback` and
+  `userParam` in both the AOSP and MTK layouts (ril.cpp:127-133).
+
+Differential test (`tests/rilcompat.c`, wired into `tests/run.sh`, run under
+`run32` against the stock `librilmtk.so` and the replacement): `qproxy`
+(both -1), `qchan` (both return the marker word placed at +0x18) and
+`startproxys` (both return) match exactly; `enqueue` matches on the
+observable contract (callback fired once, off the caller's thread, same
+param - the stock return value is indeterminate outside rild and the only
+caller ignores it).  `proxytimer` cannot be compared: the stock library
+segfaults standalone (fault address 0x14) even after `RIL_startRILProxys`,
+because it needs the full rild initialisation, so that path is
+contract-tested on the replacement only - and it is link-only in the open
+stack anyway.
+
+Dropping the library needs device-tree edits outside this repo: remove
+`librilmtk` from `ril/libril/Android.mk`'s `ril_shared_libs`, drop the
+`-lib/librilmtk.so` marker's file from whatever blob list installs it, and
+remove the `BoardConfig.mk:171` shim line.  `component.mk` gates the matching
+`REPLACES` entry behind `MTKOSS_RIL_DROP_LIBRILMTK=1` for blob lists that
+still copy the file.  Note that `open/parts.mk` has no `ril` part yet and
+`device.mk` still describes the image as using "the stock mtk-ril.so", so the
+open RIL is not wired into the Android 11 device tree at the time of writing;
+the compat symbols are additive until it is.
 
 ## 14. What the replacement does not implement
 

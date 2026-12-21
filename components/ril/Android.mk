@@ -37,12 +37,16 @@ LOCAL_PROPRIETARY_MODULE := true
 # must use the 32-bit ABI.
 LOCAL_MULTILIB := 32
 
+# ril_librilmtk_compat.c exports the five symbols the device libril links
+# from the closed librilmtk.so, so librilmtk can be dropped from
+# ril_shared_libs (SPEC.md section 13).
 LOCAL_SRC_FILES := \
 	mtk_ril.c \
 	atchannel.c \
 	at_tok.c \
 	ccmni.c \
-	ril_config.c
+	ril_config.c \
+	ril_librilmtk_compat.c
 
 LOCAL_C_INCLUDES := \
 	$(LOCAL_PATH) \

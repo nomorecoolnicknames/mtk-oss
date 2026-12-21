@@ -1316,6 +1316,31 @@ Flags that survive between messages:
   the following `BOOT_READY` then skips the emdlogger start, and stopping
   `emdlogger1` clears the flag.
 
+### Modem logging gate (open extension, not stock behavior)
+
+The stock blob starts `emdlogger1` unconditionally at every modem-ready boot
+and on every early exception.  The replacement gates every `emdlogger1`
+start and stop on the property `persist.mtkoss.mdlog`
+(`CCCI_PROP_MDLOG_ENABLE`, `platform/mt6735-k3.18/ccci_framework.h`), read
+once at start-up: only the value `1` enables modem logging; unset or any
+other value means off, which is the default.  With the gate off:
+
+* `start_up_layers` (BOOT_READY) skips the `ctl.start=emdlogger1`;
+* an early `EXCEPTION` skips its `ctl.start=emdlogger1` and does not set
+  `g_mdlogger_started` (so the stop paths that key on the flag never stop a
+  service that was never started);
+* the unconditional `ctl.stop=emdlogger1` in the four-service stop path is
+  skipped too, which also removes its 2 s wait — with logging off there is
+  no log flush the modem reset would wait for.
+
+Nothing else in the exception or reset handling depends on `emdlogger1`: the
+ready-state `EXCEPTION` branch (EE flag + rild notification) never touches
+it, and no ioctl takes its state as an argument.  With the gate on
+(`persist.mtkoss.mdlog=1`) the replacement is byte-identical to the stock
+blob in every differential case of `tests/ccci_mdinit/run.sh`; with the gate
+off, cases 21-24 of that script pin the absence of any `emdlogger1` ctl
+traffic while the rest of each flow is unchanged.
+
 
 ---
 

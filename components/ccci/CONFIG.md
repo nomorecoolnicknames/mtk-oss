@@ -44,3 +44,10 @@ and live in `platform/mt6735-k3.18/ccci*.h`.  The existence and enable state
 of individual modems is read at run time from `ro.mtk_enable_md1`,
 `ro.mtk_enable_md2` and `ro.mtk_enable_md5` (or from `ccci_mdinit`'s modem
 index argument), not compiled in.
+
+One open-extension property is read by `ccci_mdinit` in addition: 
+`persist.mtkoss.mdlog` (`CCCI_PROP_MDLOG_ENABLE` in `ccci_framework.h`),
+which gates every `emdlogger1` start/stop.  Only the value `1` enables modem
+logging; unset or any other value is off, the default.  It is read once at
+start-up, so set it before the daemon starts.  See SPEC.md "Modem logging
+gate".

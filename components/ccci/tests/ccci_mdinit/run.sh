@@ -57,6 +57,21 @@ scenario() {
 	printf '%s\n' "$scn"
 }
 
+# The same world with modem logging enabled.  The differential cases run in
+# this world: the stock blob always starts emdlogger1 and has no off mode, so
+# comparing against it requires the replacement to be in its enabled mode
+# too.  The default-off behavior is pinned separately by the check_mine cases
+# at the bottom (NON-DIFFERENTIAL: there is no stock off mode to compare
+# against).  The property name is CCCI_PROP_MDLOG_ENABLE in
+# platform/mt6735-k3.18/ccci_framework.h.
+MDLOG_PROP=persist.mtkoss.mdlog
+scenario_mdlog() {
+	local scn=$OUT/$1.mdlog.scn
+	sed "s|HOSTFW|$FW|g" "$here/scenarios/$1.scn" > "$scn"
+	printf 'prop %s=1\n' "$MDLOG_PROP" >> "$scn"
+	printf '%s\n' "$scn"
+}
+
 run_one() {
 	local bin=$1 scn=$2 journal=$3
 	rm -f "$journal"
@@ -71,7 +86,7 @@ case_diff() {
 	local name=$1 want_mode=$2
 	local scn stock_j mine_j stock_rc mine_rc out ok=1
 
-	scn=$(scenario "$name")
+	scn=$(scenario_mdlog "$name")
 	stock_j=$OUT/$name.stock.journal
 	mine_j=$OUT/$name.mine.journal
 	log ""
@@ -106,9 +121,13 @@ case_diff() {
 }
 
 check_mine() {
-	local name=$1 expect=$2
+	local name=$1 expect=$2 mode=${3:-}
 	local scn mine_j rc j ok=1 bad="" pat
-	scn=$(scenario "$name")
+	if [ "$mode" = mdlog ]; then
+		scn=$(scenario_mdlog "$name")
+	else
+		scn=$(scenario "$name")
+	fi
 	mine_j=$OUT/$name.mine.journal
 	log ""
 	log "== case $name (NON-DIFFERENTIAL: replacement only)"
@@ -147,7 +166,7 @@ check_mine() {
 case_read_fail() {
 	local name=$1 scn stock_j mine_j stock_rc mine_rc s_reads s_sleeps m_reads m_sleeps ok=1
 
-	scn=$(scenario "$name")
+	scn=$(scenario_mdlog "$name")
 	stock_j=$OUT/$name.stock.journal
 	mine_j=$OUT/$name.mine.journal
 	log ""
@@ -205,13 +224,27 @@ case_read_fail() {
 
 	# Replacement-only cases, labelled NON-DIFFERENTIAL on purpose: the stock
 	# blob's own journal for these sequences is in 08-dispatcher, which now
-	# compares them; these pin the individual properties.
-	check_mine 05-boot-handshake "pset mtk.md1.status=\"bootup\"|pset mtk.md1.status=\"ready\"|req=0x0*4307|pset mtk.md1.starttime=\"0s |write /sys/kernel/ccci/boot fd=[0-9]* 1 30|pset ctl.start=\"emdlogger1\""
+	# compares them; these pin the individual properties.  They run with
+	# modem logging enabled (third argument "mdlog") so they pin the same
+	# stock-shaped behavior the differential cases compare.
+	check_mine 05-boot-handshake "pset mtk.md1.status=\"bootup\"|pset mtk.md1.status=\"ready\"|req=0x0*4307|pset mtk.md1.starttime=\"0s |write /sys/kernel/ccci/boot fd=[0-9]* 1 30|pset ctl.start=\"emdlogger1\"" mdlog
 
 	# MD EE: only a positive persist.ril.ee.delay reaches rild, and the status
 	# properties stay where the handshake left them.
-	check_mine 06-ee-delay "req=0x4004432b in=d2040c00|pset mtk.md1.status=\"ready\"|!pset mtk.md1.status=\"reset\"|!pset mtk.md1.status=\"exception\""
-	check_mine 07-ee-no-delay "!req=0x4004432b|pset mtk.md1.status=\"ready\"|!pset mtk.md1.status=\"reset\""
+	check_mine 06-ee-delay "req=0x4004432b in=d2040c00|pset mtk.md1.status=\"ready\"|!pset mtk.md1.status=\"reset\"|!pset mtk.md1.status=\"exception\"" mdlog
+	check_mine 07-ee-no-delay "!req=0x4004432b|pset mtk.md1.status=\"ready\"|!pset mtk.md1.status=\"reset\"" mdlog
+
+	# Modem logging off — the default (property unset, or any value but "1").
+	# NON-DIFFERENTIAL on purpose: the stock blob has no off mode, so there is
+	# no stock journal to compare against; these pin that the replacement
+	# never sends ctl.start/ctl.stop for emdlogger1 while the rest of each
+	# flow (status transitions, modem reset ioctls, the other services) is
+	# unchanged.  21/24: a normal boot to ready.  22: early exceptions and
+	# resets (17-state-paths).  23: a reset in the ready state (10-reset).
+	check_mine 21-mdlog-off-boot "pset mtk.md1.status=\"ready\"|pset ctl.start=\"gsm0710muxd\"|!pset ctl.start=\"emdlogger1\"|!pset ctl.stop=\"emdlogger1\""
+	check_mine 22-mdlog-off-exception "pset mtk.md1.status=\"wait to reset\"|req=0x0000430c|pset ctl.stop=\"ccci_fsd\"|pset mtk.md1.status=\"ready\"|pset ctl.start=\"gsm0710muxd\"|!pset ctl.start=\"emdlogger1\"|!pset ctl.stop=\"emdlogger1\""
+	check_mine 23-mdlog-off-reset "req=0x0000430c|pset ctl.stop=\"ril-daemon-mtk\"|pset ctl.stop=\"gsm0710muxd\"|!pset ctl.start=\"emdlogger1\"|!pset ctl.stop=\"emdlogger1\""
+	check_mine 24-mdlog-off-zero "pset mtk.md1.status=\"ready\"|!pset ctl.start=\"emdlogger1\"|!pset ctl.stop=\"emdlogger1\""
 
 	# Check the emulated kernel answers in the journals: the requests must be
 	# the ABI values from platform/mt705-k3.18/ccci_abi.h, on the nodes of

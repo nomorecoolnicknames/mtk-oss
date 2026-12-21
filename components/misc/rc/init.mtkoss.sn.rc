@@ -1,0 +1,19 @@
+# init.mtkoss.sn.rc — the no-binary replacement for /system/bin/sn
+# (components/misc; behavior and evidence in SPEC.md "bin/sn", verdict in
+# NOTES.md).
+#
+# The stock sn copied up to 20 bytes from an SD-card file named "opensesame"
+# (/sdcard, /storage/sdcard0, /storage/sdcard1) into the USB gadget's iSerial
+# attribute and then toggled the mt_usb cmode attribute (0, 2 s, 1) to force
+# the host to re-enumerate.  Nothing in any image tree creates that file, so
+# on a normal boot sn wrote nothing at all; the serial a host sees comes from
+# this write, which is the line the stock init.mt6735.usb.rc also had.
+#
+# The value is the phone's own serial: ro.serialno, which init derives from
+# the bootloader's androidboot.serialno kernel command line parameter
+# (system/core/init/property_service.cpp:1010).  It is never generated,
+# derived or changed here.  If ro.serialno is empty the write stores nothing
+# (a zero-length sysfs write is a no-op, fs/sysfs/file.c:112-113) and the
+# gadget keeps its kernel default, exactly as with the stock rc line.
+on boot
+    write /sys/class/android_usb/android0/iSerial ${ro.serialno}

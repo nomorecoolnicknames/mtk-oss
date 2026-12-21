@@ -1,0 +1,37 @@
+# Modem logging OFF (default): the world of 17-state-paths.scn (early
+# exceptions in bootup/init_done, resets, recoveries), property unset.
+# The exception and reset flows must run unchanged except that no
+# ctl.start/ctl.stop for emdlogger1 is ever sent (case 22).
+time 1600000000
+file /sys/kernel/ccci/version "3\n"
+file /sys/kernel/ccci/kcfg_setting "[modem num]:1\n[modem en]:1-0-0-0-0\n[EVDO_DT_SUPPORT]:0\n[MTK_LTE_DC_SUPPORT]:0\ntotal:78\n"
+file /sys/class/BOOT/BOOT/boot/boot_mode "0\n"
+wfile /sys/kernel/ccci/boot ""
+wfile /sys/power/wake_lock ""
+file /sys/mtk_ssw/mode "0x1\n"
+dir /data/ccci_cfg
+file /data/ccci_cfg/md_new_ver.1 "1\n"
+devinfo 321
+dev /dev/ccci_monitor
+dev /dev/ccci_ioctl0
+prop service.nvram_init=Ready
+prop ro.crypto.state=unencrypted
+prop vold.decrypt=trigger_restart_framework
+prop ril.pid.0=1234
+prop persist.ril.ee.delay=0
+prop init.svc.gsm0710muxd=stopped
+prop init.svc.ril-daemon-mtk=stopped
+prop init.svc.emdlogger1=stopped
+prop init.svc.ccci_fsd=stopped
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0300f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0400f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0600f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0400f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0500f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0600f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0200f5fa 000000f0 00000000
+packet /dev/ccci_monitor ffffffff 0100f5fa 000000f0 00000000
+exit 0
