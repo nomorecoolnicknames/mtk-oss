@@ -1,0 +1,13 @@
+# Allowlist for the device-tree reference scan (tests/run.sh 3a).
+# Patterns are matched against the path relative to the device tree root.
+#
+# proprietary-files.txt is the shipping list itself; listing a file there is
+# what MTKOSS_adsp_REPLACES filters out, not a consumer.
+^proprietary-files\.txt$
+#
+# BoardConfig.mk carries one TARGET_LD_SHIM_LIBS line for
+# libaudiocomponentengine.so.  It exists for the *stock* HAL chain on
+# Android 11; with the open HAL and this component listed it is inert and the
+# porter should drop the line (NOTES.md).  The scan prints it as a note so
+# the match stays visible.
+^BoardConfig\.mk$

@@ -1,0 +1,59 @@
+# blob	verdict	hard loaders after the drop	soft loaders after the drop	soft risk (documented)
+# Verdicts: delete-omx / delete-daemon / delete-wvdrm / delete-guiext drop the
+# file with the named MTKOSS_MMCLEAN_* gate; stub replaces the content (the
+# soname stays); keep-* keeps the closed file.  Columns 3-5 are filled in by
+# tests/run.sh --emit and verified on every run.
+MtkCodecService	delete-omx
+MtkCodecService	delete-omx	-	-	-
+guiext-server	delete-guiext	-	-	-
+libBnMtkCodec.so	delete-omx	-	-	-
+libHEVCdec_sa.ca7.android.so	delete-omx	-	lib/libvcodecdrv.so	lib/libvcodecdrv.so
+libJpgDecPipe.so	delete-omx	-	-	-
+libJpgEncPipe.so	keep-camera	lib/libcam.camadapter.so,lib/libcam.client.so,lib/libcam.iopipe.so,lib/libfeatureio.so	lib/libcam.camadapter.so,lib/libcam.client.so,lib/libcam.iopipe.so,lib/libfeatureio.so	-
+libMtkOmxAdpcmDec.so	delete-omx	-	-	-
+libMtkOmxAdpcmEnc.so	delete-omx	-	-	-
+libMtkOmxAlacDec.so	delete-omx	-	-	-
+libMtkOmxApeDec.so	delete-omx	-	-	-
+libMtkOmxCore.so	delete-omx	-	-	-
+libMtkOmxFlacDec.so	delete-omx	-	-	-
+libMtkOmxG711Dec.so	delete-omx	-	-	-
+libMtkOmxGsmDec.so	delete-omx	-	-	-
+libMtkOmxMp3Dec.so	delete-omx	-	-	-
+libMtkOmxRawDec.so	delete-omx	-	-	-
+libMtkOmxVdecEx.so	delete-omx	-	-	-
+libMtkOmxVenc.so	delete-omx	-	-	-
+libMtkOmxVorbisEnc.so	delete-omx	-	-	-
+libSwJpgCodec.so	delete-omx	-	-	-
+libWVStreamControlAPI_L3.so	delete-wvdrm	-	-	-
+libcam_mmp.so	keep-camera	lib/libcam.camadapter.so,lib/libcam.camnode.so,lib/libcam.client.so,lib/libcam.device1.so,lib/libcam.hal3a.v3.so,lib/libcam_hwutils.so,lib/libcamdrv.so,lib/libfeatureio.so	lib/libcam.camadapter.so,lib/libcam.camnode.so,lib/libcam.client.so,lib/libcam.device1.so,lib/libcam.hal3a.v3.so,lib/libcam_hwutils.so,lib/libcamdrv.so,lib/libfeatureio.so	-
+libdpframework.so	keep-camera	lib/hw/hwcomposer.mt6737t.so,lib/libcam.camadapter.so,lib/libcam.camnode.so,lib/libcam.client.so,lib/libcam.hal3a.v3.so,lib/libcam.iopipe.so,lib/libfeatureio.so,lib/libgpu_aux.so,lib/libimageio_plat_drv.so,lib/libpq_cust.so	lib/hw/hwcomposer.mt6737t.so,lib/libcam.camadapter.so,lib/libcam.camnode.so,lib/libcam.client.so,lib/libcam.hal3a.v3.so,lib/libcam.iopipe.so,lib/libfeatureio.so,lib/libgpu_aux.so,lib/libimageio_plat_drv.so,lib/libpq_cust.so	-
+libgui_ext.so	keep-conditional	lib/hw/hwcomposer.mt6737t.so	lib/hw/hwcomposer.mt6737t.so	-
+libh264enc_sa.ca7.so	keep-vcodec	-	lib/libvcodecdrv.so	-
+libh264enc_sb.ca7.so	keep-vcodec	-	lib/libvcodecdrv.so	-
+libhevce_sb.ca7.android.so	keep-vcodec	-	lib/libvcodecdrv.so	-
+liblic_divx.so	delete-omx	-	lib/libvcodecdrv.so	lib/libvcodecdrv.so
+liblic_s263.so	delete-omx	-	lib/libvcodecdrv.so	lib/libvcodecdrv.so
+libmatv_cust.so	stub	lib/libcamdrv.so	lib/libcamdrv.so	-
+libmhalImageCodec.so	delete-omx	-	-	-
+libmmprofile.so	delete-omx	-	-	-
+libmp4enc_sa.ca7.so	keep-vcodec	lib/libvcodecdrv.so	lib/libvcodecdrv.so	-
+libmp4enc_xa.ca7.so	keep-vcodec	-	lib/libvcodecdrv.so	-
+libmtk_drvb.so	keep-context	bin/ccci_mdinit,bin/mobile_log_d,lib/liba3m.so,lib/libamr_wrap.so,lib/libaudiodcrflt.so,lib/libawb_wrap.so,lib/libbessound_hd_mtk.so,lib/libbessurround_mtk.so,lib/libblisrc.so,lib/libblisrc32.so,lib/libcamalgo.so,lib/libcvsd_mtk.so,lib/libdngop.so,lib/libmsbc_mtk.so,lib/libmtklimiter.so,lib/libmtkshifter.so,lib/libmtksqlite3_android.so,lib/libtimestretch.so,lib/libtouchfilter.so,lib/libvcodec_utility.so,lib/libvcodecdrv.so	bin/ccci_mdinit,bin/mobile_log_d,lib/liba3m.so,lib/libamr_wrap.so,lib/libaudiodcrflt.so,lib/libawb_wrap.so,lib/libbessound_hd_mtk.so,lib/libbessurround_mtk.so,lib/libblisrc.so,lib/libblisrc32.so,lib/libcamalgo.so,lib/libcvsd_mtk.so,lib/libdngop.so,lib/libmsbc_mtk.so,lib/libmtklimiter.so,lib/libmtkshifter.so,lib/libmtksqlite3_android.so,lib/libtimestretch.so,lib/libtouchfilter.so,lib/libvcodec_utility.so,lib/libvcodecdrv.so	-
+libmtk_mmutils.so	keep-camera	lib/libcam3_app.so,lib/libcam_utils.so	lib/libcam3_app.so,lib/libcam_utils.so	-
+libmtkjpeg.so	keep-camera	lib/libJpgEncPipe.so,lib/libcam3_hwnode.so	lib/libJpgEncPipe.so,lib/libcam3_hwnode.so	-
+libpq_cust.so	keep-camera	-	lib/libdpframework.so,lib/libpq_prot.so,lib/libpqservice.so	-
+libpq_prot.so	keep-camera	lib/libdpframework.so	lib/libdpframework.so	-
+libpqservice.so	keep-camera	lib/libdpframework.so	lib/libdpframework.so	-
+libstagefrighthw.so	delete-omx	-	lib/libstagefright_omx.so	lib/libstagefright_omx.so
+libvc1dec_sa.ca7.so	keep-vcodec	lib/libvcodecdrv.so	lib/libvcodecdrv.so	-
+libvcodec_cap.so	keep-unknown	-	-	-
+libvcodec_oal.so	keep-vcodec	lib/libh264enc_sa.ca7.so,lib/libh264enc_sb.ca7.so,lib/libhevce_sb.ca7.android.so,lib/libmp4enc_sa.ca7.so,lib/libmp4enc_xa.ca7.so,lib/libvc1dec_sa.ca7.so,lib/libvcodecdrv.so,lib/libvp8dec_sa.ca7.so,lib/libvp8enc_sa.ca7.so	lib/libh264enc_sa.ca7.so,lib/libh264enc_sb.ca7.so,lib/libhevce_sb.ca7.android.so,lib/libmp4enc_sa.ca7.so,lib/libmp4enc_xa.ca7.so,lib/libvc1dec_sa.ca7.so,lib/libvcodecdrv.so,lib/libvp8dec_sa.ca7.so,lib/libvp8enc_sa.ca7.so	-
+libvcodec_utility.so	keep-vcodec	lib/libh264enc_sa.ca7.so,lib/libh264enc_sb.ca7.so,lib/libhevce_sb.ca7.android.so,lib/libmp4enc_sa.ca7.so,lib/libmp4enc_xa.ca7.so,lib/libvc1dec_sa.ca7.so,lib/libvcodec_cap.so,lib/libvcodecdrv.so,lib/libvp8enc_sa.ca7.so	lib/libh264enc_sa.ca7.so,lib/libh264enc_sb.ca7.so,lib/libhevce_sb.ca7.android.so,lib/libmp4enc_sa.ca7.so,lib/libmp4enc_xa.ca7.so,lib/libvc1dec_sa.ca7.so,lib/libvcodec_cap.so,lib/libvcodecdrv.so,lib/libvp8enc_sa.ca7.so	-
+libvcodecdrv.so	keep-vcodec	lib/libdpframework.so,lib/libvcodec_cap.so	lib/libdpframework.so,lib/libvcodec_cap.so	-
+libvp8dec_sa.ca7.so	keep-vcodec	lib/libvcodecdrv.so	lib/libvcodecdrv.so	-
+libvp8enc_sa.ca7.so	keep-vcodec	-	lib/libvcodecdrv.so	-
+libvp9dec_sa.ca7.so	delete-omx	-	lib/libvcodecdrv.so	lib/libvcodecdrv.so
+libwvdrm_L3.so	delete-wvdrm	-	-	-
+matv	delete-daemon	-	-	-
+mmp	delete-daemon	-	-	-
+pq	delete-daemon	-	-	-

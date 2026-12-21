@@ -44,6 +44,8 @@ like NVRAM defaults, is extracted from your own phone's files at build time.
 | lights, sensors | the two HALs | tested in emulation |
 | fgauge, thermal | daemons that have nothing to do on this kernel; they are dropped or replaced by a no-op | tested in emulation |
 | stubs | libaed, libmrdump, libperfservicenative: libraries other blobs import, as stubs | tested in emulation |
+| adsp | 13 audio processing libraries of the stock HAL (resamplers, BesSound, compensation filter, limiter, shifter, speech enhancement for recording/VoIP, Bluetooth SCO codecs): the open audio HAL needs none of them, so they are left out | loader graph checked against the stock and the open image |
+| mmclean | verdicts for the multimedia leftovers: the OMX stack and what only it loads can be deleted (proof in tests/), libmatv_cust as an open stub; the camera-bound JPEG/PQ/dpframework libraries stay closed | loader graph checked against the stock tree; the stub load-tested differentially under qemu-arm |
 
 "Tested in emulation" means identical to the stock binary in every test, but not yet confirmed on a
 real phone. "Works on the phone" means it ran on a Ctyon CT07 with the stock part removed. All
