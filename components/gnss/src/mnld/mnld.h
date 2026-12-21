@@ -92,6 +92,8 @@ typedef struct {
     char config_table_sha256[65];
     long sv_order_offset;
     char sv_order_sha256[65];
+    int libmnl_known;            /* regions came from gnss_releases.h */
+    char libmnl_sha256[65];      /* set when the build is not in the list */
     int chip_id;
     int tick_ms;
     int ticks_max;      /* stop after this many cycles; 0 = run until signalled */

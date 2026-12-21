@@ -1,0 +1,37 @@
+# Configuration keys: what a phone has to write
+
+mtk-oss is organised by SoC and kernel line (`platform/`), not by phone. A phone on a supported
+platform should need no configuration of its own. This table lists every key a test phone sets
+today and where the value should come from instead.
+
+Classes:
+
+- **K**: the running kernel tells it (sysfs, `/proc`, an ioctl that queries).
+- **S**: it is inside the phone's own stock files and is found there (by ELF symbol, or through a
+  platform list of known builds of the library keyed by the file's SHA-256).
+- **P**: the same on every phone of the platform: a default in `platform/`.
+- **T**: it describes the phone for the emulated kernel of the tests only; the component itself
+  does not read it on a phone.
+- **M**: it has to be written by hand (with the reason).
+
+## Ctyon CT07 (`devices/ctyon-ct07`)
+
+| Component | Key | Class | State |
+|---|---|---|---|
+| venc | `rcpu.file`, `rcpu.offset`, `rcpu.size`, `rcpu.sha256` | S | done: the image is the exported symbol `ucH264RCPUCode_K2` of the phone's `libvcodecdrv.so` (`platform/*/venc_defaults.h`); the keys remain as overrides |
+| venc | `chip.name` | P | done: 14 (`VAL_CHIP_NAME_DENALI_1`) for the MT6735 family |
+| venc | `chip.hw_code`, `chip.expect` | - | removed: never read |
+| gnss | `chip.download_*`, `chip.config_table_*`, `chip.sv_order_*`, `chip.tables_file` | S | done: `libmnl.so` has no symbols for these regions, so `platform/*/gnss_releases.h` lists the libmnl builds by file SHA-256 (a list of MediaTek releases, not of phones); an unknown build is logged with its hash |
+| gnss | `chip.dev`, `chip.pwrctl`, `chip.state`, `chip.nvram`, `chip.calib`, `nmea.dev`, `data.dir`, `hal.socket_dir`, `agps.socket_dir`, `chip.id`, `chip.tick_ms`, `chip.rx_buffer` | P | done: the daemon's defaults were already these values |
+| gnss | `log.verbose`, `log.file`, `log.file_max` | M | the phone's choice of logging, not hardware |
+| fm | all ten keys | P | done: every value equals `platform/*/fm_defaults.h` |
+| graphics | `memtrack_ion_clients_dir` | M | the stock memtrack HAL of this phone uses the `/d` alias of debugfs; the differential test compares paths |
+| hwc | `chip_hw_code` | T | read into the configuration but not used by the composer; the tests' tap reads it. On a phone it would be K (`/proc/chip/hw_code`) |
+| fgauge | `kmsg_writable` | T | builds the emulated `/dev/kmsg`; `fuelgauged` ignores it |
+| nvram | `sensor_nodes` | T | which sensor nodes the emulated kernel creates; this kernel builds only `/dev/gsensor` |
+| ccci | `nvram_sbp_path` | P (open) | the stock path `/data/nvram/APCFG/APRDCL/MD_SBP`; the platform default is still empty (documented difference in `components/ccci/CONFIG.md`); making it the default changes the no-config behaviour and needs its own test pass |
+| camera | `main_sensor_*`, `sub_sensor_*` (index, id, driver name) | K (planned) | the stock search: try the platform's list of imgsensor driver names with `KDIMGSENSORIOC_X_SET_DRIVER` + `KDIMGSENSORIOC_T_CHECK_IS_ALIVE`; the kernel answers for the sensors it was built with |
+| camera | `sensor_mclk_hz`, `sensor_pclk`, `sensor_line_length`, `sensor_frame_length`, `sensor_preview_width`, `sensor_preview_height` | K (planned) | `KDIMGSENSORIOC_X_GETINFO2`, `X_GETRESOLUTION2` and `X_FEATURECONCTROL` (`SENSOR_FEATURE_GET_PERIOD`, `GET_PIXEL_CLOCK_FREQ`) of the selected driver |
+
+What a new phone on the MT6735 family needs today: the component list in its device tree, the
+stock files in `MTKOSS_SYSROOT`, and, until the camera keys are detected, the camera keys.

@@ -37,9 +37,9 @@ fi
 
 # --- build ------------------------------------------------------------
 # The shim finds its run directory through the $OUT/cur link, set per run.
-INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config")
+INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config" -I"$REPO/common/blob" -I"$REPO/platform/mt6735-k3.18")
 "$ARMCC" "${INC[@]}" -std=c11 -Wall -Werror -Wno-unused-parameter \
-    "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" "$SRC/sha256.c" \
+    "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" "$REPO/common/blob/mtkoss_blob.c" \
     "$SRC/mnld/mnld_main.c" "$SRC/mnld/mnld_chip.c" "$SRC/mnld/mnld_frames.c" \
     "$SRC/mnld/mnld_hal.c" "$SRC/mnld/mnld_nmea.c" "$REPO/common/config/mtkoss_config.c" \
     -o "$OUT/mnld" -llog -lm || exit 1
@@ -78,12 +78,13 @@ for line in open(devconf):
         keys[k] = v
 conf = ['chip.nvram = %s/GPS' % d,
         'chip.calib = %s/root/data/nvram/md/NVRAM/CALIBRAT/EL6N_000' % d,
-        'chip.download_file = ' + lib, 'chip.tables_file = ' + lib,
+        'chip.download_file = ' + lib,
         'chip.ticks_max = ' + ticks, 'chip.tick_ms = 1000', 'log.verbose = 1']
 for k in ('chip.download_offset', 'chip.download_size', 'chip.download_sha256',
           'chip.config_table_offset', 'chip.config_table_sha256',
           'chip.sv_order_offset', 'chip.sv_order_sha256', 'chip.id'):
-    conf.append('%s = %s' % (k, keys[k]))
+    if k in keys:
+        conf.append('%s = %s' % (k, keys[k]))
 open(d + '/gnss.conf', 'w').write('\n'.join(conf) + '\n')
 PY
     ln -sfn "$D" "$OUT/cur"

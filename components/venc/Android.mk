@@ -51,10 +51,9 @@ LOCAL_SRC_FILES := \
     src/venc_reg.c \
     src/venc_ion.c \
     src/venc_rcpu.c \
-    src/venc_header.c \
-    src/sha256.c
-LOCAL_C_INCLUDES := $(VENC_INCLUDES) $(LOCAL_PATH)/src
-LOCAL_STATIC_LIBRARIES := libmtkoss_config
+    src/venc_header.c
+LOCAL_C_INCLUDES := $(VENC_INCLUDES) $(LOCAL_PATH)/src $(MTKOSS_PLATFORM_DIR)
+LOCAL_STATIC_LIBRARIES := libmtkoss_config libmtkoss_blob
 LOCAL_CFLAGS := -std=c17 -Wall -Wextra -Werror -fvisibility=hidden
 include $(BUILD_STATIC_LIBRARY)
 
@@ -103,7 +102,7 @@ LOCAL_SHARED_LIBRARIES := \
     libsfplugin_ccodec_utils \
     libstagefright_foundation \
     libutils
-LOCAL_STATIC_LIBRARIES := libmtkoss_venc libvcodecdrv_h264 libmtkoss_config
+LOCAL_STATIC_LIBRARIES := libmtkoss_venc libvcodecdrv_h264 libmtkoss_config libmtkoss_blob
 LOCAL_CFLAGS := -Wall -Wextra -Werror
 LOCAL_CPPFLAGS := -std=c++17
 LOCAL_CONLYFLAGS := -std=c17
@@ -163,7 +162,7 @@ LOCAL_SRC_FILES := \
     src/c2/MtkossVenCore.cpp
 LOCAL_C_INCLUDES := $(VENC_INCLUDES) $(LOCAL_PATH)/src $(LOCAL_PATH)/src/c2
 LOCAL_SHARED_LIBRARIES := liblog libion libion_mtk
-LOCAL_STATIC_LIBRARIES := libmtkoss_venc libmtkoss_config
+LOCAL_STATIC_LIBRARIES := libmtkoss_venc libmtkoss_config libmtkoss_blob
 LOCAL_CFLAGS := -Wall -Wextra -Werror
 LOCAL_CPPFLAGS := -std=c++17
 include $(BUILD_EXECUTABLE)

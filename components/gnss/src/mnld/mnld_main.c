@@ -28,7 +28,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "mtkoss_blob.h"
 #include "mtkoss_config.h"
+#include "gnss_releases.h"
 
 static volatile sig_atomic_t g_stop;
 
@@ -100,6 +102,45 @@ static uint32_t now_ms(void)
     return (uint32_t)(tv.tv_sec * 1000u + (uint32_t)(tv.tv_usec / 1000));
 }
 
+/* Fill in where libmnl.so and its three regions are when gnss.conf does not
+ * say: the library from the usual paths, the regions from the platform's list
+ * of known libmnl builds (gnss_releases.h), keyed by the file's SHA-256. */
+static void libmnl_locate(mnld_cfg_t *cfg)
+{
+    char path[MNLD_PATH_MAX], hex[65];
+    if (!cfg->download_file[0]) {
+        if (!mtkoss_blob_first(GNSS_DEFAULT_LIBMNL_FILES, path, sizeof(path)))
+            return;
+        snprintf(cfg->download_file, sizeof(cfg->download_file), "%s", path);
+    }
+    if (cfg->download_offset && cfg->config_table_offset && cfg->sv_order_offset)
+        return;
+    if (mtkoss_blob_file_sha256(cfg->download_file, hex) != 0)
+        return;
+    for (size_t i = 0; i < sizeof(gnss_libmnl_releases) / sizeof(gnss_libmnl_releases[0]); i++) {
+        const struct gnss_libmnl_release *r = &gnss_libmnl_releases[i];
+        if (strcmp(r->file_sha256, hex) != 0)
+            continue;
+        if (!cfg->download_offset) {
+            cfg->download_offset = r->download_offset;
+            cfg->download_size = r->download_size;
+            snprintf(cfg->download_sha256, sizeof(cfg->download_sha256), "%s", r->download_sha256);
+        }
+        if (!cfg->config_table_offset) {
+            cfg->config_table_offset = r->config_table_offset;
+            snprintf(cfg->config_table_sha256, sizeof(cfg->config_table_sha256), "%s",
+                     r->config_table_sha256);
+        }
+        if (!cfg->sv_order_offset) {
+            cfg->sv_order_offset = r->sv_order_offset;
+            snprintf(cfg->sv_order_sha256, sizeof(cfg->sv_order_sha256), "%s", r->sv_order_sha256);
+        }
+        cfg->libmnl_known = 1;
+        return;
+    }
+    snprintf(cfg->libmnl_sha256, sizeof(cfg->libmnl_sha256), "%s", hex);
+}
+
 static void config_load(mnld_cfg_t *cfg, const char *conf_path)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -165,6 +206,7 @@ static void config_load(mnld_cfg_t *cfg, const char *conf_path)
         snprintf(cfg->log_file, sizeof(cfg->log_file), "%s", s);
     cfg->log_file_max = mtkoss_config_int(c, "log.file_max", 1048576);
     mtkoss_config_free(c);
+    libmnl_locate(cfg);
 }
 
 /* The three cached-data files the stock daemon reads before the chip comes up.

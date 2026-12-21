@@ -61,8 +61,9 @@ ok() { echo "ok: $*"; }
     -L"$STOCK" -lvcodecdrv -lvcodec_utility -lvcodec_oal || exit 1
 "$ARMCC" --so -O2 -std=c17 -Wall -Wextra -Werror -fvisibility=hidden \
     -I"$VENc/include" -I"$VENc/src" -I"$REPO/common/config" \
+    -I"$REPO/common/blob" -I"$REPO/platform/${MTKOSS_PLATFORM_DIRNAME:-mt6735-k3.18}" \
     "$VENc"/src/venc_drv.c "$VENc"/src/venc_reg.c "$VENc"/src/venc_ion.c \
-    "$VENc"/src/venc_rcpu.c "$VENc"/src/venc_header.c "$VENc"/src/sha256.c \
+    "$VENc"/src/venc_rcpu.c "$VENc"/src/venc_header.c "$REPO"/common/blob/mtkoss_blob.c \
     "$REPO"/common/config/mtkoss_config.c \
     -o "$OUT/libmtkoss_venc.so" || exit 1
 "$ARMCC" -O1 -w -I"$HERE/probe" "$HERE/probe/enc2_t.c" -o "$OUT/enc2_open" \

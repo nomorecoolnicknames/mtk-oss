@@ -5,7 +5,7 @@
 // SPEC.md sections 1, 2 and 7.
 
 #include "mnld.h"
-#include "sha256.h"
+#include "mtkoss_blob.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -495,9 +495,8 @@ static uint8_t *read_region(const mnld_cfg_t *cfg, const char *what, const char 
     if (sha && sha[0]) {
         uint8_t md[32];
         char hex[65];
-        sha256(buf, (size_t)n, md);
-        for (int i = 0; i < 32; i++)
-            snprintf(hex + 2 * i, 3, "%02x", md[i]);
+        mtkoss_sha256(buf, (size_t)n, md);
+        mtkoss_sha256_hex(md, hex);
         if (strcasecmp(hex, sha) != 0) {
             mnld_log(cfg, "%s: hash %.16s does not match, skipped", what, hex);
             free(buf);
@@ -510,6 +509,11 @@ static uint8_t *read_region(const mnld_cfg_t *cfg, const char *what, const char 
 
 static void read_image(const mnld_cfg_t *cfg, uint8_t **image, size_t *image_len)
 {
+    if (cfg->libmnl_sha256[0])
+        mnld_log(cfg, "libmnl: %s is a build this platform does not list (sha256 %s); "
+                 "give its regions in gnss.conf", cfg->download_file, cfg->libmnl_sha256);
+    else if (cfg->libmnl_known)
+        mnld_log(cfg, "libmnl: %s is a known build", cfg->download_file);
     size_t want = cfg->download_size ? (size_t)cfg->download_size : (1u << 20);
     size_t n = 0;
     uint8_t *buf = read_region(cfg, "download", cfg->download_file, cfg->download_offset,
