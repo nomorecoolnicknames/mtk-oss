@@ -105,3 +105,30 @@ the exact `0xe7` sender fields, the `0x76` measurement conversion, the EPO
 download protocol and the `/data/misc/codec_sock` consumer beyond commands
 1/2.  No phone run is claimed: the differential suite proves byte parity
 with the stock blob in emulation, not real positioning or SELinux.
+
+## M5c (mt6735-k4.9): the phone's own HAL is this design; the target tree builds another generation
+
+The phone's own stock `gps.mt6737m.so` (the Flyme blob, kept in the vendor
+set as `gps.mt6737m.so.flyme-m2016` and carried by the M5c test sysroot —
+see `devices/meizu-m5c/README.md`) **is** this design: the same build family
+as the CT07 stock HAL (same size, same string table but the module-name
+string, same exports at the same addresses, same `/data/gps_mnl/hal2mnld` +
+`mnld2hal` socket pair). The differential suite runs against it and passes;
+the only observed difference was the stock's own uninitialised-stack bytes
+in the `0x46` inject_time message, masked in the comparison (SPEC.md
+"Deliberate differences" item 2).
+
+The module the LOS 14.1 build output and the lineage-20 target install in
+that slot is a **different generation**: built from the MTK `gps_hal` source
+drop, a pure RPC client for the newer mnld (exported `hal2mnl_*` stubs, no
+file or property imports, marshalled `[u32 1][u32 cmd][args]` messages on
+the `mtk_hal2mnl`/`mtk_mnl2hal` sockets, exactly 48-byte `GpsCallbacks`).
+One source cannot serve both generations — the wire protocols and the
+division of labour between HAL and mnld differ (SPEC.md §10 has the full
+evidence and the mapped command/event tables). A port to that module would
+be a new RPC-client implementation; `tests/run.sh` detects the generation
+by content and stops with a message instead of printing misleading diffs.
+Deploying on the target also means choosing the mnld generation (SPEC.md
+§10.7) — unknown here, no phone run claimed. The k4.9 kernel GPS driver
+itself matches the platform header (the suite's kernel audit passes on the
+M5c tree).

@@ -57,6 +57,14 @@ struct ged_bridge_package {
 #define GED_LOG_BUF_NAME_LENGTH 64     // ged/include/ged_log.h:12
 #define GED_BRIDGE_IN_LOGBUF_SIZE 320  // ged/include/ged_bridge.h:78
 
+/* Largest info value the stock libged accepts in ged_query_info: 17
+ * (0x11). Evidence: CT07 stock libged.so ged_query_info .text:0x247c
+ * compares r1 against #17 (movle/movgt) and rejects above it with
+ * GED_ERROR_INVALID_PARAMS. For context, the 3.18 kernel enum ends at
+ * GED_LATEST_START (0x11) with GED_UNDEFINED = 0x12
+ * (ged/include/ged_type.h:16-38). */
+#define MTK_GED_QUERY_INFO_MAX 0x11
+
 /* Bridge input/output shapes: ged/include/ged_bridge.h:61-102,152-162. */
 struct ged_bridge_in_logbufget {
     char name[GED_LOG_BUF_NAME_LENGTH];

@@ -36,6 +36,10 @@
  *   poll   <path> ready|timeout
  *   nopoll                         never report the fd as readable
  *
+ * A numeric value may be written @NAME@ for a platform constant (currently
+ * @SOC_CHIP_ID@, the platform header's CONNECTIVITY_WMT_SOC_CHIP_ID), so one
+ * scenario file means the same thing on every platform.
+ *
  * An ioctl on an opened fake path that has no scenario line replies what that
  * node's kernel handler replies to a request it does not know: -EINVAL on
  * /dev/stpwmt, -EFAULT on /dev/stpbt and /dev/stpgps, 0 on /dev/wmtdetect.
@@ -166,19 +170,26 @@ static long g_loglines;
 /* Readable address ranges of this process, so that a garbage third ioctl
  * argument (the stock binaries pass uninitialised registers) is never
  * dereferenced.  Parsed from /proc/self/maps with raw syscalls at load time. */
-#define MAX_RANGES 128
+#define MAX_RANGES 1024
 static unsigned long g_rlo[MAX_RANGES], g_rhi[MAX_RANGES];
 static int g_nranges;
 
 static void load_ranges(void) {
-    char buf[8192];
-    long n;
+    /* Read the whole file: a single 8 KiB read used to truncate the longer
+     * AArch64 map lines before the range a pointer argument lives in, which
+     * made the ioctl logger print raw addresses instead of ptr=... */
+    static char buf[65536];
+    long n, total = 0;
     int fd = syscall(__NR_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY, 0);
     if (fd < 0) return;
-    n = syscall(__NR_read, fd, buf, sizeof(buf) - 1);
+    while (total < (long)sizeof(buf) - 1) {
+        n = syscall(__NR_read, fd, buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += n;
+    }
     syscall(__NR_close, fd);
-    if (n <= 0) return;
-    buf[n] = 0;
+    if (total <= 0) return;
+    buf[total] = 0;
     {
         char* p = buf;
         while (*p && g_nranges < MAX_RANGES) {
@@ -260,6 +271,53 @@ static int parse_hex(const char* s, unsigned char* out, size_t max) {
         s += 2;
     }
     return (int)n;
+}
+
+/* Scenario values that are platform constants, written @NAME@ in the scenario
+ * files: the emulated kernel answers them from the platform header, the same
+ * header the replacement is built against, so one scenario means the same
+ * thing on every platform.  The ioctl request numbers matter here beyond
+ * readability: _IOW/_IOR encode the argument size, so a request whose
+ * argument is a pointer has a different number in a 64-bit process than in a
+ * 32-bit one, and the scenario must follow the process bitness.  Anything
+ * else parses as a number. */
+static const struct {
+    const char* name;
+    unsigned long value;
+} scen_constants[] = {
+    { "@SOC_CHIP_ID@", CONNECTIVITY_WMT_SOC_CHIP_ID },
+    { "@COMBO_IOCTL_GET_SOC_CHIP_ID@", COMBO_IOCTL_GET_SOC_CHIP_ID },
+    { "@COMBO_IOCTL_DO_MODULE_INIT@", COMBO_IOCTL_DO_MODULE_INIT },
+    { "@COMBO_IOCTL_MODULE_CLEANUP@", COMBO_IOCTL_MODULE_CLEANUP },
+    { "@COMBO_IOCTL_EXT_CHIP_PWR_ON@", COMBO_IOCTL_EXT_CHIP_PWR_ON },
+    { "@COMBO_IOCTL_EXT_CHIP_PWR_OFF@", COMBO_IOCTL_EXT_CHIP_PWR_OFF },
+    { "@WMT_IOCTL_SET_PATCH_NAME@", WMT_IOCTL_SET_PATCH_NAME },
+    { "@WMT_IOCTL_SET_STP_MODE@", WMT_IOCTL_SET_STP_MODE },
+    { "@WMT_IOCTL_LPBK_POWER_CTRL@", WMT_IOCTL_LPBK_POWER_CTRL },
+    { "@WMT_IOCTL_GET_CHIP_INFO@", WMT_IOCTL_GET_CHIP_INFO },
+    { "@WMT_IOCTL_SET_LAUNCHER_KILL@", WMT_IOCTL_SET_LAUNCHER_KILL },
+    { "@WMT_IOCTL_SET_PATCH_NUM@", WMT_IOCTL_SET_PATCH_NUM },
+    { "@WMT_IOCTL_SET_PATCH_INFO@", WMT_IOCTL_SET_PATCH_INFO },
+    { "@WMT_IOCTL_WMT_COREDUMP_CTRL@", WMT_IOCTL_WMT_COREDUMP_CTRL },
+    { "@WMT_IOCTL_WMT_QUERY_CHIPID@", WMT_IOCTL_WMT_QUERY_CHIPID },
+    { "@WMT_IOCTL_GET_APO_FLAG@", WMT_IOCTL_GET_APO_FLAG },
+};
+
+static long scen_value(const char* tok) {
+    size_t i;
+    for (i = 0; i < sizeof(scen_constants) / sizeof(scen_constants[0]); i++)
+        if (!strcmp(tok, scen_constants[i].name)) return (long)scen_constants[i].value;
+    return strtol(tok, NULL, 0);
+}
+
+/* The same, for a property value, which is a string: the SOC chip id is
+ * written the way the stock scenarios always wrote it. */
+static void scen_prop_value(char* out, size_t outlen, const char* tok) {
+    if (!strcmp(tok, "@SOC_CHIP_ID@")) {
+        snprintf(out, outlen, "0x%04x", (unsigned)CONNECTIVITY_WMT_SOC_CHIP_ID);
+        return;
+    }
+    snprintf(out, outlen, "%s", tok);
 }
 
 /* $FWCN_ROOT, when set, stands in for the device root: qemu-user does not
@@ -571,18 +629,18 @@ static void scenario_init(void) {
         if (sscanf(line, "%31s %255s %255s %255s %255s", kind, a1, a2, a3, a4) < 2) continue;
         if (!strcmp(kind, "prop") && g_nprops < MAX_PROP) {
             snprintf(g_props[g_nprops][0], MAX_PATH, "%s", a1);
-            snprintf(g_props[g_nprops][1], MAX_PATH, "%s", a2);
+            scen_prop_value(g_props[g_nprops][1], MAX_PATH, a2);
             g_nprops++;
         } else if (!strcmp(kind, "ioctl") && g_nioctl < 128) {
             struct ioctl_rule* r = &g_ioctl[g_nioctl++];
             snprintf(r->path, MAX_PATH, "%s", a1);
-            r->req = strtoul(a2, NULL, 0);
-            r->ret = (long)strtol(a3[0] ? a3 : "0", NULL, 0);
+            r->req = scen_value(a2);
+            r->ret = a3[0] ? scen_value(a3) : 0;
         } else if (!strcmp(kind, "ioctldata") && g_nioctl < 128) {
             /* ioctldata <path> <req> <hex bytes the kernel copies back> */
             struct ioctl_rule* r = &g_ioctl[g_nioctl++];
             snprintf(r->path, MAX_PATH, "%s", a1);
-            r->req = strtoul(a2, NULL, 0);
+            r->req = scen_value(a2);
             r->ret = 0;
             r->datalen = parse_hex(a3, r->data, sizeof(r->data));
             r->have_data = 1;
@@ -655,9 +713,9 @@ static void scenario_init(void) {
         } else if (!strcmp(kind, "ioctlarg") && g_nargrule < 32) {
             struct argrule* r = &g_argrule[g_nargrule++];
             snprintf(r->path, MAX_PATH, "%s", a1);
-            r->req = strtoul(a2, NULL, 0);
-            r->arg = strtoul(a3, NULL, 0);
-            r->ret = strtol(a4, NULL, 0);
+            r->req = scen_value(a2);
+            r->arg = scen_value(a3);
+            r->ret = scen_value(a4);
         } else if (!strcmp(kind, "ioctlseq") && g_nseq < MAX_SEQ) {
             /* ioctlseq <path> <req> <ret> [<ret>...] */
             char* tok;
@@ -666,14 +724,14 @@ static void scenario_init(void) {
             int n = 0;
 
             snprintf(q->path, MAX_PATH, "%s", a1);
-            q->req = strtoul(a2, NULL, 0);
+            q->req = scen_value(a2);
             snprintf(rest, sizeof(rest), "%s", a3);
             for (tok = strtok(rest, ","); tok && n < MAX_SEQ; tok = strtok(NULL, ","))
-                q->ret[n++] = strtol(tok, NULL, 0);
+                q->ret[n++] = scen_value(tok);
             q->n = n;
         } else if (!strcmp(kind, "patchsearch")) {
             snprintf(g_ps_path, MAX_PATH, "%s", a1);
-            g_ps_req = strtoul(a2, NULL, 0);
+            g_ps_req = scen_value(a2);
         } else if (!strcmp(kind, "poll")) {
             g_poll_ready = strcmp(a1, "ready") == 0;
         } else if (!strcmp(kind, "nopoll")) {
@@ -1105,15 +1163,23 @@ int ioctl(int fd, int __request, ...) {
         if (ret) errno = EFAULT;
         return ret;
     }
-    if (g_ps_path[0] && req == 0x4004a00fUL) { /* SET_PATCH_INFO */
+    if (g_ps_path[0] && req == (unsigned long)WMT_IOCTL_SET_PATCH_INFO) {
         char hex[2 * 264 + 8];
         hexdump_to(hex, sizeof(hex), (const unsigned char*)(uintptr_t)arg, 264);
         log_line("patch_info %s", hex);
     }
     /* Integer arguments print as a number; anything that looks like a user
      * pointer prints as ptr=... so that the harness can mask the address and
-     * still compare the pointed-to string. */
+     * still compare the pointed-to string.  On AArch64 user pointers live
+     * above 4 GiB, so the bound is wider there; the readable-range test is
+     * what really decides on both. */
+#if defined(__LP64__)
+    /* AArch64 user pointers live anywhere below 2^48; the readable-range
+     * test below is what really decides. */
+    if (arg > 0x1000 && arg < 0x1000000000000UL && addr_is_readable(arg, 97)) {
+#else
     if (arg > 0x1000 && arg < 0x80000000UL && addr_is_readable(arg, 97)) {
+#endif
         const unsigned char* p = (const unsigned char*)(uintptr_t)arg;
         char printable[97];
         int i, ok = 1;

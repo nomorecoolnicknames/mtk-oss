@@ -65,6 +65,21 @@ static int g_mmdvfs_scen_voltage[MEDIA_MMDVFS_SCEN_COUNT];
 static int g_mmdvfs_current_step; /* MMDVFS_VOLTAGE_LOW */
 static int g_env_ready;
 
+#ifdef MEDIA_MMDVFS_V2_MODEL
+/* MMDVFS v2 model state (mmdvfs_mgr_v2.c, MMDVFS_O1 build); the model
+ * functions below emulate_smi document the simplifications. */
+static int g_v2_scen_voltage[MEDIA_MMDVFS_SCEN_COUNT];
+static int g_v2_current_step;
+static int g_v2_current_mmsys_clk;
+static int g_v2_is_lpddr4;
+static unsigned int g_v2_last_sensor_size;
+static unsigned int g_v2_last_sensor_fps;
+static unsigned int g_v2_last_camera_mode;
+static unsigned int g_v2_concurrency;
+/* SMI global concurrency table, smi_common.c:1547-1564. */
+static unsigned int g_smi_concurrency_cnt[MEDIA_SMI_BWC_SCEN_CNT];
+#endif
+
 static void logline(const char* fmt, ...) {
     va_list ap;
     if (!g_log) g_log = stderr;
@@ -86,6 +101,28 @@ static void env_init(void) {
     memset(g_m4u_alloc, 0, sizeof(g_m4u_alloc));
     memset(g_mmdvfs_scen_voltage, 0, sizeof(g_mmdvfs_scen_voltage));
     g_mmdvfs_current_step = 0;
+#ifdef MEDIA_MMDVFS_V2_MODEL
+    /* mmdvfs_init, mmdvfs_mgr_v2.c:1436-1452 (MMDVFS_O1): every scenario
+     * starts at DEFAULT_STEP and the current step at the default step;
+     * current_mmsys_clk starts at MEDIUM (v2.c:126). mmdvfs_init_ddr
+     * (v2.c:1422-1431) maps the DDR type: LPDDR3 -> is_lpddr4 = 0,
+     * anything else -> 1; the emu takes the type from the same fixture as
+     * the ddr_type sysfs file. g_mmdvfs_cmd is zero-initialized. */
+    for (int i = 0; i < MEDIA_MMDVFS_SCEN_COUNT; i++)
+        g_v2_scen_voltage[i] = MEDIA_MMDVFS_VOLTAGE_DEFAULT_STEP;
+    {
+        const char* ddr = getenv("EMU_DDR_TYPE");
+        if (!ddr) ddr = MEDIA_BWC_DDR_DEFAULT;
+        g_v2_is_lpddr4 = strncmp(ddr, "LPDDR3", 6) != 0;
+    }
+    g_v2_current_step = g_v2_is_lpddr4 ? MEDIA_MMDVFS_VOLTAGE_LOW_LOW : MEDIA_MMDVFS_VOLTAGE_LOW;
+    g_v2_current_mmsys_clk = MEDIA_MMSYS_CLK_MEDIUM;
+    g_v2_last_sensor_size = 0;
+    g_v2_last_sensor_fps = 0;
+    g_v2_last_camera_mode = 0;
+    g_v2_concurrency = 0;
+    memset(g_smi_concurrency_cnt, 0, sizeof(g_smi_concurrency_cnt));
+#endif
 }
 
 static void emu_init(void) {
@@ -154,7 +191,7 @@ static int open_node(const char* path, int flags) {
         struct fakefd* f = alloc_fd(NODE_DDR);
         if (!f) return -1;
         const char* v = getenv("EMU_DDR_TYPE");
-        if (!v) v = MEDIA_BWC_DDR_LPDDR3_1600;
+        if (!v) v = MEDIA_BWC_DDR_DEFAULT;
         snprintf(f->buf, sizeof(f->buf), "%s\n", v);
         f->pos = 0;
         f->bufcap = (int)strlen(f->buf);
@@ -274,6 +311,27 @@ ssize_t write(int fd, const void* buf, size_t count) {
     errno = EINVAL;
     return -1;
 }
+
+#ifdef MEDIA_BWC_FORTIFY_SYSCALL_WRAPPERS
+/* The MT6757 stock libraries call the fortified __read_chk/__write_chk,
+ * and the phone's libc implements them with an internal tail call that
+ * bypasses LD_PRELOAD interposition of read/write (stock libc.so
+ * __write_chk at 0x50cac branches to the internal 0x75200; the MT6735
+ * stock libraries call read/write directly). Interpose the chk variants
+ * here so the stock trace sees the same emulated operations as the
+ * replacement. The fortify check aborts like bionic's __fortify_chk_fail;
+ * the stock libraries always pass destlen = (size_t)-1, so it never
+ * fires in the tests. */
+ssize_t __write_chk(int fd, const void* buf, size_t count, size_t destlen) {
+    if (count > destlen) abort();
+    return write(fd, buf, count);
+}
+
+ssize_t __read_chk(int fd, void* buf, size_t count, size_t destlen) {
+    if (count > destlen) abort();
+    return read(fd, buf, count);
+}
+#endif /* MEDIA_BWC_FORTIFY_SYSCALL_WRAPPERS */
 
 int fsync(int fd) {
     emu_init();
@@ -441,9 +499,22 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
                 break;
             }
         }
-        logline("M4U ioctl DMA_OP port=%d type=%u dir=%u va=0x%x size=%u mva=0x%x -> %ld", port,
-                type, dir, va, size, mva, ret);
-        /* m4u_dma_op() returns raw -1 (m4u.c:1130,1137): EPERM. */
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+        /* The MT6757 stock library leaves eDMADir uninitialized for
+         * M4U_DMA_FLUSH_BY_RANGE (the kernel ignores the direction for
+         * this type, m4u.c:1239-1240), so it is not logged for it. */
+        if (type == MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE) {
+            logline("M4U ioctl DMA_OP port=%d type=%u va=0x%x size=%u mva=0x%x -> %ld", port, type,
+                    va, size, mva, ret);
+        } else
+#endif
+        {
+            logline("M4U ioctl DMA_OP port=%d type=%u dir=%u va=0x%x size=%u mva=0x%x -> %ld", port,
+                    type, dir, va, size, mva, ret);
+        }
+        /* m4u_dma_op() returns raw -1 for an unknown mva or a size/va
+         * mismatch (MT6735 m4u.c:1130,1137; MT6757 2.0 m4u.c:1174,1180):
+         * EPERM. */
         if (ret < 0) errno = EPERM;
         return ret;
     }
@@ -471,6 +542,113 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
     return -1;
 }
 
+#ifdef MEDIA_MMDVFS_V2_MODEL
+/* --- MMDVFS v2 model (mmdvfs_mgr_v2.c, MMDVFS_O1 build) -----------------
+ * Simplifications against the kernel, all documented in AUDIT.md:
+ *  - mmdvfs_notify_scenario_enter/exit voltage effects are not modeled;
+ *    only the SMI concurrency table/mask is tracked (smi_common.c:1494-1564).
+ *  - is_force_camera_hpm() / is_force_max_mmsys_clk() are assumed false.
+ *  - the LCD resolution is FHD unless EMU_MMDVFS_LCD_WQHD is set (the
+ *    Pro 7s panel is 1080x1920), so the get_vr_step HPM mask excludes
+ *    IVHDR (mmdvfs_mgr_v2.c:713-748).
+ *  - the check_if_enter_low_low display limiting is not modeled.
+ *  - mmdfvs_adjust_mmsys_clk_by_hopping is modeled as always accepting:
+ *    current_mmsys_clk follows the final step (v2.c:946-971).
+ *  - is_boost_disable (v2.c:510, camera monitor only) is not modeled.
+ */
+
+/* mmdvfs_get_default_step, mmdvfs_mgr_v2.c:201-212 (MMDVFS_O1). */
+static int v2_default_step(void) {
+    return g_v2_is_lpddr4 ? MEDIA_MMDVFS_VOLTAGE_LOW_LOW : MEDIA_MMDVFS_VOLTAGE_LOW;
+}
+
+/* get_vr_step, mmdvfs_mgr_v2.c:713-748 (MMDVFS_O1 branch). */
+static int v2_get_vr_step(unsigned int sensor_size, unsigned int camera_mode) {
+    unsigned int hpm_cam_mode =
+            MEDIA_MMDVFS_CAMERA_MODE_FLAG_PIP | MEDIA_MMDVFS_CAMERA_MODE_FLAG_VFB |
+            MEDIA_MMDVFS_CAMERA_MODE_FLAG_EIS_2_0 | MEDIA_MMDVFS_CAMERA_MODE_FLAG_STEREO;
+    if (getenv("EMU_MMDVFS_LCD_WQHD"))
+        hpm_cam_mode |= MEDIA_MMDVFS_CAMERA_MODE_FLAG_IVHDR;
+    int step = MEDIA_MMDVFS_VOLTAGE_LOW;
+    if (sensor_size >= MEDIA_MMDVFS_PIXEL_NUM_SENSOR_FULL) step = MEDIA_MMDVFS_VOLTAGE_HIGH;
+    if (camera_mode & hpm_cam_mode) step = MEDIA_MMDVFS_VOLTAGE_HIGH;
+    return step;
+}
+
+/* mmdvfs_query, mmdvfs_mgr_v2.c:270-321. Like the kernel, fills the
+ * command from the last SET command in place (the ioctl handler copies
+ * the mutated command back to userspace, smi_common.c:1855-1858). */
+static int v2_mmdvfs_query(uint32_t scen, MTK_MMDVFS_CMD* cmd) {
+    if (cmd->sensor_size == 0) cmd->sensor_size = g_v2_last_sensor_size;
+    if (cmd->sensor_fps == 0) cmd->sensor_fps = g_v2_last_sensor_fps;
+    if (cmd->camera_mode == MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT)
+        cmd->camera_mode = g_v2_last_camera_mode;
+    switch (scen) {
+        case MEDIA_SMI_BWC_SCEN_VR:
+        case MEDIA_SMI_BWC_SCEN_VSS:
+            return v2_get_vr_step(cmd->sensor_size, cmd->camera_mode);
+        case MEDIA_SMI_BWC_SCEN_VR_SLOW:
+            /* get_smvr_step MMDVFS_O1, mmdvfs_mgr_v2.c:767-773. */
+            return g_v2_is_lpddr4 ? MEDIA_MMDVFS_VOLTAGE_LOW_LOW : MEDIA_MMDVFS_VOLTAGE_HIGH;
+        case MEDIA_SMI_BWC_SCEN_ICFP:
+            return MEDIA_MMDVFS_VOLTAGE_HIGH;
+        default:
+            return v2_default_step();
+    }
+}
+
+/* mmsys_clk_query, mmdvfs_mgr_v2.c:220-267. */
+static int v2_mmsys_clk_query(uint32_t scen, MTK_MMDVFS_CMD* cmd) {
+    if (cmd->sensor_size == 0) cmd->sensor_size = g_v2_last_sensor_size;
+    if (cmd->sensor_fps == 0) cmd->sensor_fps = g_v2_last_sensor_fps;
+    if (cmd->camera_mode == MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT)
+        cmd->camera_mode = g_v2_last_camera_mode;
+    switch (scen) {
+        case MEDIA_SMI_BWC_SCEN_VR:
+            if (cmd->sensor_size >= MEDIA_MMDVFS_PIXEL_NUM_SENSOR_FULL) return MEDIA_MMSYS_CLK_HIGH;
+            if (cmd->camera_mode &
+                (MEDIA_MMDVFS_CAMERA_MODE_FLAG_PIP | MEDIA_MMDVFS_CAMERA_MODE_FLAG_STEREO))
+                return MEDIA_MMSYS_CLK_HIGH;
+            return MEDIA_MMSYS_CLK_MEDIUM;
+        case MEDIA_SMI_BWC_SCEN_VR_SLOW:
+        case MEDIA_SMI_BWC_SCEN_ICFP:
+            return MEDIA_MMSYS_CLK_HIGH;
+        default:
+            return MEDIA_MMSYS_CLK_MEDIUM;
+    }
+}
+
+/* mmdvfs_set_step_with_mmsys_clk_low_low, mmdvfs_mgr_v2.c:842-1000
+ * (MMDVFS_O1 branch), simplified as documented above. The mmsys clock
+ * request argument does not influence the modeled clock (the kernel
+ * recomputes it from the scenario voltages). */
+static int v2_set_step_with_mmsys_clk(uint32_t scen, int step, int mmsys_clk_request) {
+    (void)mmsys_clk_request;
+    if (scen >= MEDIA_MMDVFS_SCEN_COUNT) return -1; /* v2.c:880-884 */
+    g_v2_scen_voltage[scen] = step;
+    unsigned int hpm = 0, lpm = 0, ulpm = 0;
+    for (int i = 0; i < MEDIA_MMDVFS_SCEN_COUNT; i++) {
+        if (g_v2_scen_voltage[i] == MEDIA_MMDVFS_VOLTAGE_HIGH) hpm |= 1u << i;
+        if (g_v2_scen_voltage[i] == MEDIA_MMDVFS_VOLTAGE_LOW) lpm |= 1u << i;
+        if (g_v2_scen_voltage[i] == MEDIA_MMDVFS_VOLTAGE_LOW_LOW) ulpm |= 1u << i;
+    }
+    int final_step;
+    if (hpm)
+        final_step = MEDIA_MMDVFS_VOLTAGE_HIGH;
+    else if (lpm)
+        final_step = MEDIA_MMDVFS_VOLTAGE_LOW;
+    else if (ulpm)
+        final_step = MEDIA_MMDVFS_VOLTAGE_LOW_LOW;
+    else
+        final_step = MEDIA_MMDVFS_VOLTAGE_DEFAULT_STEP;
+    g_v2_current_step = final_step;
+    /* mmdfvs_adjust_mmsys_clk_by_hopping calls, v2.c:946-971. */
+    g_v2_current_mmsys_clk =
+            (final_step == MEDIA_MMDVFS_VOLTAGE_HIGH) ? MEDIA_MMSYS_CLK_HIGH : MEDIA_MMSYS_CLK_MEDIUM;
+    return 0;
+}
+#endif /* MEDIA_MMDVFS_V2_MODEL */
+
 static long emulate_smi(unsigned long cmd, void* arg) {
     if (cmd == MEDIA_BWC_IOC_SMI_BWC_CONFIG) {
         MTK_SMI_BWC_CONFIG* c = (MTK_SMI_BWC_CONFIG*)arg;
@@ -482,6 +660,24 @@ static long emulate_smi(unsigned long cmd, void* arg) {
             errno = EPERM;
             return -1;
         }
+#ifdef MEDIA_MMDVFS_V2_MODEL
+        /* smi_bwc_config, smi_common.c:1547-1564 (MMDVFS_HOOK build): the
+         * global concurrency table counts turns on and off (off only when
+         * the count is non-zero) and the mask is recomputed;
+         * mmdvfs_notify_scenario_concurrency stores it
+         * (mmdvfs_mgr_v2.c:1495). */
+        if (on) {
+            g_smi_concurrency_cnt[scen] += 1;
+        } else if (g_smi_concurrency_cnt[scen] > 0) {
+            g_smi_concurrency_cnt[scen] -= 1;
+        }
+        {
+            unsigned int mask = 0;
+            for (int i = 0; i < MEDIA_SMI_BWC_SCEN_CNT; i++)
+                if (g_smi_concurrency_cnt[i]) mask |= 1u << i;
+            g_v2_concurrency = mask;
+        }
+#endif
         logline("SMI ioctl CONFIG scen=%d on=%d -> 0", scen, on);
         return 0;
     }
@@ -546,6 +742,83 @@ static long emulate_smi(unsigned long cmd, void* arg) {
         }
         uint32_t type = w->type;
         uint32_t scen = (uint32_t)w->scen;
+#ifdef MEDIA_MMDVFS_V2_MODEL
+        /* mmdvfs_handle_cmd, mmdvfs_mgr_v2.c:1200-1290 (MMDVFS_O1). */
+        int ret = (int)w->ret;
+        switch (type) {
+            case MEDIA_MMDVFS_CMD_TYPE_SET:
+                /* mmdvfs_update_cmd, v2.c:400-415: sensor_size/fps only
+                 * when non-zero, camera_mode always. */
+                if (w->sensor_size) g_v2_last_sensor_size = w->sensor_size;
+                if (w->sensor_fps) g_v2_last_sensor_fps = w->sensor_fps;
+                g_v2_last_camera_mode = w->camera_mode;
+                if (!(g_v2_concurrency & (scen < 32 ? (1u << scen) : 0u))) {
+                    ret = -1;
+                } else {
+                    int voltage = v2_mmdvfs_query(scen, w);
+                    int clk = v2_mmsys_clk_query(scen, w);
+                    ret = v2_set_step_with_mmsys_clk(scen, voltage, clk);
+                }
+                break;
+            case MEDIA_MMDVFS_CMD_TYPE_QUERY: {
+                /* v2.c:1225-1258: rank table comparison. */
+                static const int rank_table[MEDIA_MMDVFS_VOLTAGE_COUNT] = {
+                        MEDIA_MMDVFS_VOLTAGE_RANK_LOW, MEDIA_MMDVFS_VOLTAGE_RANK_HIGH,
+                        MEDIA_MMDVFS_VOLTAGE_RANK_DEFAULT_STEP, MEDIA_MMDVFS_VOLTAGE_RANK_LOW_LOW};
+                int query_voltage = v2_mmdvfs_query(scen, w);
+                int current_voltage = g_v2_current_step;
+                int query_rank = -1, current_rank = -1;
+                if (query_voltage >= 0 && query_voltage <= MEDIA_MMDVFS_VOLTAGE_LOW_LOW)
+                    query_rank = rank_table[query_voltage];
+                if (current_voltage >= 0 && current_voltage <= MEDIA_MMDVFS_VOLTAGE_LOW_LOW)
+                    current_rank = rank_table[current_voltage];
+                if (current_rank < query_rank)
+                    ret = MEDIA_MMDVFS_STEP_LOW2HIGH;
+                else if (current_rank > query_rank)
+                    ret = MEDIA_MMDVFS_STEP_HIGH2LOW;
+                else
+                    ret = (query_voltage == MEDIA_MMDVFS_VOLTAGE_HIGH) ? MEDIA_MMDVFS_STEP_HIGH2HIGH
+                                                                      : MEDIA_MMDVFS_STEP_LOW2LOW;
+                break;
+            }
+            case MEDIA_MMDVFS_CMD_TYPE_GET:
+                /* v2.c:1260-1270. */
+                ret = (g_v2_current_step & MEDIA_MMDVFS_STEP_FIELD_MASK) |
+                      ((g_v2_current_mmsys_clk << MEDIA_MMDVFS_STEP_FIELD_LEN) &
+                       MEDIA_MMDVFS_MMCLK_FIELD_MASK);
+                break;
+            case MEDIA_MMDVFS_CMD_TYPE_CONFIG:
+                /* v2.c:1272-1281: ret is left untouched. */
+                if (w->ddr_type == MEDIA_MMDVFS_DDR_TYPE_AUTO_SELECT) {
+                    /* mmdvfs_init_ddr, v2.c:1422-1431. */
+                    const char* ddr = getenv("EMU_DDR_TYPE");
+                    if (!ddr) ddr = MEDIA_BWC_DDR_DEFAULT;
+                    g_v2_is_lpddr4 = strncmp(ddr, "LPDDR3", 6) != 0;
+                } else {
+                    g_v2_is_lpddr4 = (int)w->ddr_type;
+                }
+                break;
+            case MEDIA_MMDVFS_CMD_TYPE_STEP_SET: {
+                /* handle_step_mmmclk_set, v2.c:1176-1197: the range check
+                 * only logs, the request goes to set_step_with_mmsys_clk. */
+                int voltage_request = (int)(w->step & MEDIA_MMDVFS_STEP_FIELD_MASK);
+                int mmclk_request = (int)((w->step & MEDIA_MMDVFS_MMCLK_FIELD_MASK) >>
+                                          MEDIA_MMDVFS_STEP_FIELD_LEN);
+                ret = v2_set_step_with_mmsys_clk(scen, voltage_request, mmclk_request);
+                break;
+            }
+            default:
+                /* v2.c:1286-1289: log + dump_stack, ret untouched; unlike
+                 * the D1 model there is no BUG(). */
+                break;
+        }
+        w->ret = (uint32_t)ret;
+        logline("SMI ioctl MMDVFS type=%u scen=%u sensor=%u@%u mode=0x%x boost=%u ddr=%u "
+                "step=0x%x venc=%u -> ret=%d",
+                type, scen, w->sensor_size, w->sensor_fps, w->camera_mode, w->boost_disable,
+                w->ddr_type, w->step, w->venc_size, ret);
+        return 0;
+#else
         uint32_t sensor_size = w->sensor_size;
         uint32_t sensor_fps = w->sensor_fps;
         uint32_t camera_mode = w->camera_mode;
@@ -590,6 +863,7 @@ static long emulate_smi(unsigned long cmd, void* arg) {
         logline("SMI ioctl MMDVFS type=%u scen=%u sensor=%u@%u mode=0x%x venc=%u -> ret=%d", type,
                 scen, sensor_size, sensor_fps, camera_mode, venc_size, ret);
         return 0;
+#endif /* MEDIA_MMDVFS_V2_MODEL */
     }
     /* A 32-bit process enters MTK_SMI_COMPAT_ioctl (smi_common.c:1861-1965):
      * unknown commands return -ENOIOCTLCMD -> -ENOTTY. */

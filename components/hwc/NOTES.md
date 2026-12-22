@@ -14,7 +14,8 @@ pixels.
 
 | stock file | state | notes |
 |---|---|---|
-| `lib/hw/hwcomposer.<platform>.so` | **replaced** | HWC 1.4 module: one internal display over `/dev/mtk_disp_mgr`, overlay inputs for plain RGB layers, the GPU client target otherwise, release and retire fences, blank/unblank, vsync. Deliberate departures are `SPEC.md` section 11. Fixed on this branch: the composer now sends `DISP_IOCTL_SET_SESSION_MODE` at open, without which the kernel never releases the present fence and SurfaceFlinger stops presenting (`NOTES-stall.md`). |
+| `lib/hw/hwcomposer.<platform>.so` (CT07, k3.18) | **replaced** | HWC 1.4 module: one internal display over `/dev/mtk_disp_mgr`, overlay inputs for plain RGB layers, the GPU client target otherwise, release and retire fences, blank/unblank, vsync. Deliberate departures are `SPEC.md` section 11. Fixed on this branch: the composer now sends `DISP_IOCTL_SET_SESSION_MODE` at open, without which the kernel never releases the present fence and SurfaceFlinger stops presenting (`NOTES-stall.md`). |
+| `lib64/hw/hwcomposer.mt6737m.so` + `lib/hw/...` (M5c, k4.9) | **not ported - proven broken on this kernel, target ships its own open module** | The stock blobs speak the 3.18 display ABI; the k4.9 kernel serves it only partially (2 of the 64-bit blob's 13 words match no case label and return -1; the present fence comes back with swapped members; the 32-bit blob's pixel path is unserved entirely). No differential test can pass for any ABI view the kernel serves. The LOS 14.1 and lineage-20 device trees build the open `forge_hwc.c` (native 4.9 ABI) under the same module name instead. Evidence and the runnable proof: `SPEC.md` section 14, `tests/m5c_abi_gap.py`. |
 
 Not replaced and not needed by this component: the stock module's companions
 (`libdpframework`, `libm4u`, `libbwc`, `libgralloc_extra`) stay closed; the

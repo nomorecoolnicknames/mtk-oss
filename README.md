@@ -7,8 +7,14 @@ Android version. Once nobody can rebuild them, the phone is stuck.
 This project rewrites those binaries as open source, so the phones can keep running current Android
 for as long as the hardware works.
 
-It started on a Ctyon CT07 keypad phone (MT6737T) moving from LineageOS 16 to 18.1, and targets the
-MT6735/MT6737 family with MediaTek's 3.18 kernel.
+It started on a Ctyon CT07 keypad phone (MT6737T) moving from LineageOS 16 to 18.1. The code is
+organised by SoC family and kernel line, not by phone:
+
+| Platform | Test phone | State |
+|---|---|---|
+| MT6735/MT6737, kernel 3.18 | Ctyon CT07 | all components in the table below |
+| MT6735/MT6737, kernel 4.9 | Meizu M5c | sensors, nvram, connectivity, gps and graphics match the phone's stock files in emulation; the rest is not ported (`platform/mt6735-k4.9/README.md`) |
+| MT6757, kernel 4.4 | Meizu Pro 7s | lights and media match the phone's stock files in emulation, graphics except gralloc; the rest is not ported (`platform/mt6757-k4.4/README.md`) |
 
 ## How a replacement is made
 
@@ -25,6 +31,8 @@ No vendor binaries or firmware are in this repository. Data that only exists ins
 like NVRAM defaults, is extracted from your own phone's files at build time.
 
 ## What is here
+
+The state of each component on the first platform (MT6735/MT6737, kernel 3.18):
 
 | Component | Replaces | Status |
 |---|---|---|

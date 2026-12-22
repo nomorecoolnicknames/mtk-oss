@@ -110,13 +110,14 @@ int ged_log_disconnect(void* p) {
 
 /* ---- queries --------------------------------------------------------- */
 /* Bad info/context/out gives 7, ioctl failure 1, otherwise 0; *out is written
- * only for size 4 (SPEC.md §9). */
+ * only for size 4 (SPEC.md §9). The accepted info range ends at the maximum
+ * the platform's stock libged accepts (graphics_ged.h). */
 int ged_query_info(void* ged, int info, int size, unsigned int* out) {
     struct ged_ctx* c = ged;
     int in = info;
     int val = 0;
 
-    if (!c || info > 0x11 || !out) return GED_ERROR_INVALID_PARAMS;
+    if (!c || info > MTK_GED_QUERY_INFO_MAX || !out) return GED_ERROR_INVALID_PARAMS;
     if (ged_bridge_call(c->fd, GED_IO_QUERY_INFO, &in, sizeof(in), &val, sizeof(val)) != 0)
         return GED_ERROR_FAIL;
     if (size == 4) *out = (unsigned int)val;

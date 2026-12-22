@@ -37,6 +37,10 @@
 #define MEDIA_BWC_DDR_LPDDR3_1600 "LPDDR3_1600"
 #define MEDIA_BWC_DDR_LPDDR2_1066 "LPDDR2_1066"
 
+/* Default answer of the emulated ddr_type sysfs file in the tests (test-world
+ * fixture; the phone reports its real type at runtime via get_ddr_type()). */
+#define MEDIA_BWC_DDR_DEFAULT MEDIA_BWC_DDR_LPDDR3_1600
+
 /* SMI ioctl requests, mt_smi.h:6-9,143-157. */
 #define MEDIA_BWC_IOC_SMI_BWC_CONFIG _IOW('O', 24, MTK_SMI_BWC_CONFIG)      /* mt_smi.h:143 */
 #define MEDIA_BWC_IOC_SMI_BWC_INFO_SET _IOWR('O', 28, MTK_SMI_BWC_INFO_SET) /* mt_smi.h:149 */
@@ -86,6 +90,44 @@ typedef enum {
 #define MEDIA_MMDVFS_CAMERA_MODE_FLAG_EIS_2_0 (1 << 3)
 #define MEDIA_MMDVFS_CAMERA_MODE_FLAG_IVHDR (1 << 4)
 #define MEDIA_MMDVFS_CAMERA_MODE_FLAG_STEREO (1 << 5)
+
+/* MMDVFS vararg protocol of the stock library (SPEC.md part 2). Pairs of
+ * (type, value) follow the profile argument; MEDIA_MMDVFS_ARG_END
+ * terminates the list. Types without a case are logged as unknown and
+ * consumed. The MT6757 stock library uses different type numbers
+ * (platform/mt6757-k4.4/media_bwc.h). */
+#define MEDIA_MMDVFS_ARG_SENSOR_SIZE 0
+#define MEDIA_MMDVFS_ARG_SENSOR_FPS 1
+#define MEDIA_MMDVFS_ARG_VENC_SIZE 7
+#define MEDIA_MMDVFS_ARG_END 8
+
+/* Camera-mode argument types: X(type, bit). The stock parse loop clears
+ * the bit and sets it when the value is non-zero. */
+#define MEDIA_MMDVFS_CAMERA_ARGS(X) \
+    X(2, MEDIA_MMDVFS_CAMERA_MODE_FLAG_PIP) \
+    X(3, MEDIA_MMDVFS_CAMERA_MODE_FLAG_VFB) \
+    X(4, MEDIA_MMDVFS_CAMERA_MODE_FLAG_EIS_2_0) \
+    X(5, MEDIA_MMDVFS_CAMERA_MODE_FLAG_IVHDR)
+
+/* Stock libbwc.so ABI capability: the MT6735 BWC::_Profile_Add and
+ * BWC::_Profile_Remove return the __android_log_print result of their
+ * "should not be used outside BWC lib" log (stock 0x5c30 and 0x5c70 tail
+ * calls; the epilogue pops straight back with the log result in r0). The
+ * MT6757 stock library's stack-canary epilogue overwrites r0 with the
+ * canary difference, so they return 0 (stock 0x6df0-0x6e00 and
+ * 0x6e68-0x6e78). Defined only on platforms whose stock library returns
+ * the log result. */
+#define MEDIA_BWC_PROFILE_ADD_RETURNS_LOG 1
+
+/* Stock libbwc.so ABI capability: the MT6735 BWC::*_Set wrappers
+ * (SensorSize_Set, VideoRecordSize_Set, DisplaySize_Set, TvOutSize_Set,
+ * Fps_Set, VideoEncodeCodec_Set, VideoDecodeCodec_Set) return the
+ * BWCHelper::set_bwc_mm_property result. The MT6757 stock wrappers discard
+ * it: their stack-canary epilogue leaves the canary difference (0) in r0,
+ * so they return 0 even when the property set fails (stock SensorSize_Set
+ * 0x6a36-0x6a46, Fps_Set 0x6c36-0x6c46). Defined only on platforms whose
+ * stock library returns the helper result. */
+#define MEDIA_BWC_SETTER_RETURNS_HELPER_RESULT 1
 
 /* MMDVFS query result steps, mmdvfs_mgr.c:75-84. */
 typedef enum {

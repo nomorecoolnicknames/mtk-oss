@@ -3,6 +3,11 @@
  * Differential driver for libm4u.so: exercises every exported method and the
  * exported M4U_PORT_* constants. Stock and replacement run this driver under
  * the emulated /proc/m4u and their stdout and syscall traces are compared.
+ *
+ * Platforms whose stock library exports the M4U_PORT_* objects
+ * (MEDIA_M4U_EXPORT_PORT_CONSTANTS) are probed through those objects; the
+ * MT6757 stock library exports none, so the driver prints the platform
+ * header's port enum values there.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +15,70 @@
 #include <string.h>
 
 #include "m4u.h"
+
+/* The port names the driver prints, in order. */
+#define MEDIA_T_PORT_LIST(X) \
+    X(DISP_OVL0) \
+    X(DISP_RDMA0) \
+    X(DISP_WDMA0) \
+    X(DISP_RDMA1) \
+    X(MDP_RDMA) \
+    X(MDP_WDMA) \
+    X(MDP_WROT) \
+    X(HW_VDEC_MC_EXT) \
+    X(HW_VDEC_PP_EXT) \
+    X(HW_VDEC_AVC_MV_EXT) \
+    X(HW_VDEC_PRED_RD_EXT) \
+    X(HW_VDEC_PRED_WR_EXT) \
+    X(HW_VDEC_VLD_EXT) \
+    X(HW_VDEC_PPWRAP_EXT) \
+    X(IMGO) \
+    X(RRZO) \
+    X(AAO) \
+    X(LCSO) \
+    X(ESFKO) \
+    X(IMGO_S) \
+    X(LSCI) \
+    X(LSCI_D) \
+    X(BPCI) \
+    X(BPCI_D) \
+    X(UFDI) \
+    X(IMGI) \
+    X(IMG2O) \
+    X(IMG3O) \
+    X(VIPI) \
+    X(VIP2I) \
+    X(VIP3I) \
+    X(LCEI) \
+    X(RB) \
+    X(RP) \
+    X(WR) \
+    X(VENC_RCPU) \
+    X(VENC_REC) \
+    X(VENC_BSDMA) \
+    X(VENC_SV_COMV) \
+    X(VENC_RD_COMV) \
+    X(JPGENC_RDMA) \
+    X(JPGENC_BSDMA) \
+    X(JPGDEC_WDMA) \
+    X(JPGDEC_BSDMA) \
+    X(VENC_CUR_LUMA) \
+    X(VENC_CUR_CHROMA) \
+    X(VENC_REF_LUMA) \
+    X(VENC_REF_CHROMA) \
+    X(UNKNOWN) \
+    X(VENC_MVQP) \
+    X(VENC_MC) \
+    X(VENC_CDMA_VDEC_CDMA) \
+    X(VENC_BSDMA_VDEC_POST0) \
+    X(VENC_REC_VDEC_WDMA) \
+    X(CAM_AAO) \
+    X(CAM_ESFKO) \
+    X(CAM_IMGI) \
+    X(DISP_OD_R) \
+    X(DISP_OD_W) \
+    X(DISP_FAKE) \
+    X(DISP_OVL1)
 
 class MTKM4UDrv {
   public:
@@ -43,6 +112,9 @@ class MTKM4UDrv {
     int m4u_dump_pagetable(int, unsigned long, unsigned int, unsigned int);
     int m4u_register_buffer(int, unsigned int, unsigned int, int, int, unsigned int*);
     int m4u_cache_flush_all(int);
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+    int m4u_cache_flush_by_range(int, unsigned long, unsigned int, unsigned int);
+#endif
     int m4u_dma_map_area(int, M4U_DMA_DIR, unsigned long, unsigned int, unsigned int);
     int m4u_dma_unmap_area(int, M4U_DMA_DIR, unsigned long, unsigned int, unsigned int);
     int m4u_enable_m4u_func(int);
@@ -59,71 +131,14 @@ static void por(const char* name, int r) {
 }
 
 static void show_ports(void) {
-    const int* ports[] = {
-            &M4U_PORT_DISP_OVL0,
-            &M4U_PORT_DISP_RDMA0,
-            &M4U_PORT_DISP_WDMA0,
-            &M4U_PORT_DISP_RDMA1,
-            &M4U_PORT_MDP_RDMA,
-            &M4U_PORT_MDP_WDMA,
-            &M4U_PORT_MDP_WROT,
-            &M4U_PORT_HW_VDEC_MC_EXT,
-            &M4U_PORT_HW_VDEC_PP_EXT,
-            &M4U_PORT_HW_VDEC_AVC_MV_EXT,
-            &M4U_PORT_HW_VDEC_PRED_RD_EXT,
-            &M4U_PORT_HW_VDEC_PRED_WR_EXT,
-            &M4U_PORT_HW_VDEC_VLD_EXT,
-            &M4U_PORT_HW_VDEC_PPWRAP_EXT,
-            &M4U_PORT_IMGO,
-            &M4U_PORT_RRZO,
-            &M4U_PORT_AAO,
-            &M4U_PORT_LCSO,
-            &M4U_PORT_ESFKO,
-            &M4U_PORT_IMGO_S,
-            &M4U_PORT_LSCI,
-            &M4U_PORT_LSCI_D,
-            &M4U_PORT_BPCI,
-            &M4U_PORT_BPCI_D,
-            &M4U_PORT_UFDI,
-            &M4U_PORT_IMGI,
-            &M4U_PORT_IMG2O,
-            &M4U_PORT_IMG3O,
-            &M4U_PORT_VIPI,
-            &M4U_PORT_VIP2I,
-            &M4U_PORT_VIP3I,
-            &M4U_PORT_LCEI,
-            &M4U_PORT_RB,
-            &M4U_PORT_RP,
-            &M4U_PORT_WR,
-            &M4U_PORT_VENC_RCPU,
-            &M4U_PORT_VENC_REC,
-            &M4U_PORT_VENC_BSDMA,
-            &M4U_PORT_VENC_SV_COMV,
-            &M4U_PORT_VENC_RD_COMV,
-            &M4U_PORT_JPGENC_RDMA,
-            &M4U_PORT_JPGENC_BSDMA,
-            &M4U_PORT_JPGDEC_WDMA,
-            &M4U_PORT_JPGDEC_BSDMA,
-            &M4U_PORT_VENC_CUR_LUMA,
-            &M4U_PORT_VENC_CUR_CHROMA,
-            &M4U_PORT_VENC_REF_LUMA,
-            &M4U_PORT_VENC_REF_CHROMA,
-            &M4U_PORT_UNKNOWN,
-            &M4U_PORT_VENC_MVQP,
-            &M4U_PORT_VENC_MC,
-            &M4U_PORT_VENC_CDMA_VDEC_CDMA,
-            &M4U_PORT_VENC_BSDMA_VDEC_POST0,
-            &M4U_PORT_VENC_REC_VDEC_WDMA,
-            &M4U_PORT_CAM_AAO,
-            &M4U_PORT_CAM_ESFKO,
-            &M4U_PORT_CAM_IMGI,
-            &M4U_PORT_DISP_OD_R,
-            &M4U_PORT_DISP_OD_W,
-            &M4U_PORT_DISP_FAKE,
-            &M4U_PORT_DISP_OVL1,
-    };
-    for (unsigned i = 0; i < sizeof(ports) / sizeof(ports[0]); i++)
-        printf("port[%u]=%d\n", i, *ports[i]);
+    unsigned i = 0;
+#ifdef MEDIA_M4U_EXPORT_PORT_CONSTANTS
+#define MEDIA_T_PORT(name) printf("port[%u]=%d\n", i++, M4U_PORT_##name);
+#else
+#define MEDIA_T_PORT(name) printf("port[%u]=%d\n", i++, MEDIA_M4U_PORT_##name);
+#endif
+    MEDIA_T_PORT_LIST(MEDIA_T_PORT)
+#undef MEDIA_T_PORT
 }
 
 int main(int argc, char** argv) {
@@ -143,6 +158,9 @@ int main(int argc, char** argv) {
         por("cache_sync_new",
             drv.m4u_cache_sync(0, M4U_CACHE_CLEAN_BY_RANGE, 0x1000, 0x100, 0x2000));
         por("dma_map", drv.m4u_dma_map_area(0, M4U_DMA_FROM_DEVICE, 0x1000, 0x100, 0x2000));
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+        por("flush_range", drv.m4u_cache_flush_by_range(0, 0x1000, 0x100, 0x2000));
+#endif
         por("dump_info", drv.m4u_dump_info(0));
         return 0;
     }
@@ -181,7 +199,7 @@ int main(int argc, char** argv) {
     por("arr_add1", drv.m4u_port_array_add(&arr, 3, 1, 0));
     por("arr_add2", drv.m4u_port_array_add(&arr, 4, 0, 1));
     por("arr_add3", drv.m4u_port_array_add(&arr, 5, 1, 1));
-    por("arr_add_oob", drv.m4u_port_array_add(&arr, 51, 1, 1));
+    por("arr_add_oob", drv.m4u_port_array_add(&arr, MEDIA_M4U_PORT_ARRAY_LEN, 1, 1));
     printf("arr[3]=0x%x arr[4]=0x%x arr[5]=0x%x\n", arr.ports[3], arr.ports[4], arr.ports[5]);
     por("config_port_array", drv.m4u_config_port_array(&arr));
 
@@ -203,6 +221,12 @@ int main(int argc, char** argv) {
     por("dma_map_bad", drv.m4u_dma_map_area(7, M4U_DMA_TO_DEVICE, 0x12345000, 0x1000, 0x10000000));
     por("dma_map", drv.m4u_dma_map_area(7, M4U_DMA_TO_DEVICE, 0x12345000, 0x10000, 0x10000000));
     por("dma_unmap", drv.m4u_dma_unmap_area(7, M4U_DMA_TO_DEVICE, 0x12345000, 0x10000, 0x10000000));
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+    /* MT6757-only export: flush the fixed allocation from alloc_fixed
+     * (still mapped) and a size-mismatched range. */
+    por("flush_range", drv.m4u_cache_flush_by_range(25, 0x20000000, 0x2000, mva2));
+    por("flush_range_bad", drv.m4u_cache_flush_by_range(25, 0x20000000, 0x1000, mva2));
+#endif
     por("dump_pagetable", drv.m4u_dump_pagetable(7, 0x12345000, 0x1000, 0x10000000));
 
     por("insert_wrapped", drv.m4u_insert_wrapped_range(7, 9, 0x1000, 0x2000));

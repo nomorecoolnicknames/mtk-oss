@@ -1,0 +1,50 @@
+#!/bin/bash
+# Compile 64-bit ARM (AArch64) code against bionic, for running under run64.
+#   armcc64 [--so] files... -o out [-lfoo]
+# The counterpart of armcc for ELF64 stock binaries: same arguments, same
+# include set, but the AArch64 target, the 64-bit library directory of the
+# sysroot and the arm64 crt objects.
+set -e
+T=${MTKOSS_TREE:?source tools/emu/env.sh first}
+S=${MTKOSS_SYSROOT:?source tools/emu/env.sh first}
+C=$(ls -d "$T"/prebuilts/clang/host/linux-x86/clang-r383902b 2>/dev/null || ls -d "$T"/prebuilts/clang/host/linux-x86/clang-r* | sort | tail -1)
+crt() {
+    local f
+    # MTKOSS_CRT_DIR64: a directory with the AArch64 crtbegin_so.o, crtend_so.o,
+    # crtbegin_dynamic.o, crtend_android.o, for trees whose out/ has no
+    # android_arm64 crt objects. tools/emu/crt64.sh builds them from the
+    # tree's own bionic sources; the objects are toolchain crt, not libc code.
+    if [ -n "${MTKOSS_CRT_DIR64:-}" ]; then
+        f=$MTKOSS_CRT_DIR64/$1.o
+        [ -f "$f" ] || { echo "armcc64: $f not found in MTKOSS_CRT_DIR64" >&2; exit 1; }
+        echo "$f"
+        return
+    fi
+    # The platform variant (not an apex one); crtend_android's object is named crtend.o.
+    f=$(find "${MTKOSS_OUT:-$T/out}"/soong/.intermediates/bionic/libc/"$1" -name "*.o" \
+            -path "*android_arm64*" -not -path "*_apex*" 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo "armcc64: $1.o not built for arm64; run: m $1 (64-bit target), or tools/emu/crt64.sh <dir> and set MTKOSS_CRT_DIR64" >&2; exit 1; }
+    echo "$f"
+}
+so=0; [ "$1" = --so ] && { so=1; shift; }
+cc=clang; link=1
+for a in "$@"; do case $a in *.cpp|*.cc) cc=clang++ ;; -c|-S|-E) link=0 ;; esac; done
+inc=()
+[ $cc = clang++ ] && inc+=(-nostdinc++ -isystem "$T"/external/libcxx/include -isystem "$T"/external/libcxxabi/include)
+inc+=(-isystem "$T"/bionic/libc/include -isystem "$T"/bionic/libc/kernel/uapi/asm-arm64
+      -isystem "$T"/bionic/libc/kernel/uapi -isystem "$T"/bionic/libc/kernel/android/uapi)
+for d in system/core/include system/core/liblog/include system/core/libcutils/include \
+         system/core/libutils/include system/core/libsystem/include hardware/libhardware/include \
+         hardware/libhardware_legacy/include hardware/ril/include external/tinyalsa/include \
+         frameworks/native/include frameworks/native/libs/nativebase/include \
+         frameworks/native/libs/nativewindow/include frameworks/native/libs/arect/include; do
+    inc+=(-I"$T/$d")
+done
+f=(--target=aarch64-linux-android28 -nostdlibinc -fPIC -D__ANDROID__ -DANDROID)
+[ $link = 0 ] && exec "$C/bin/$cc" "${f[@]}" "$@" "${inc[@]}"
+if [ $so = 1 ]; then b=$(crt crtbegin_so); e=$(crt crtend_so); m=(-shared)
+else b=$(crt crtbegin_dynamic); e=$(crt crtend_android); m=(-pie -Wl,-dynamic-linker,/system/bin/linker64); fi
+x=(); [ $cc = clang++ ] && x=(-lc++)
+rt=$(ls "$C"/lib64/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a | head -1)
+exec "$C/bin/$cc" "${f[@]}" -fuse-ld=lld -nostdlib "${m[@]}" "$b" "$@" "${inc[@]}" \
+    -L"$S"/system/lib64 -Wl,--allow-shlib-undefined "${x[@]}" -lc -lm -ldl "$rt" "$e"

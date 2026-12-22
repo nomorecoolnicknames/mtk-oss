@@ -3,11 +3,11 @@
 prop service.wcn.driver.ready yes
 prop persist.mtk.wcn.combo.chipid 0x6735
 prop ro.build.type eng
-ioctlseq /dev/stpwmt 0x8004a016 0x6735
-ioctl /dev/stpwmt 0x4004a004 0
-ioctl /dev/stpwmt 0x4004a005 0
-ioctl /dev/stpwmt 0x4004a018 0
-ioctl /dev/stpwmt 0x4004a00d 0
-ioctl /dev/stpwmt 0x8004a01c -1
-ioctl /dev/stpwmt 0x4004a007 0
+ioctlseq /dev/stpwmt @WMT_IOCTL_WMT_QUERY_CHIPID@ 0x6735
+ioctl /dev/stpwmt @WMT_IOCTL_SET_PATCH_NAME@ 0
+ioctl /dev/stpwmt @WMT_IOCTL_SET_STP_MODE@ 0
+ioctl /dev/stpwmt @WMT_IOCTL_WMT_COREDUMP_CTRL@ 0
+ioctl /dev/stpwmt @WMT_IOCTL_SET_LAUNCHER_KILL@ 0
+ioctl /dev/stpwmt @WMT_IOCTL_GET_APO_FLAG@ -1
+ioctl /dev/stpwmt @WMT_IOCTL_LPBK_POWER_CTRL@ 0
 poll /dev/stpwmt timeout

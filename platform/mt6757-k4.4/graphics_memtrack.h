@@ -29,4 +29,27 @@
 #define MTK_MALI_GPU_MEMORY_CTX_FMT "  %s-0x%p %10u %10u\n"
 #define MTK_MALI_GPU_MEMORY_SCAN_FMT "  %*s %u %u"
 
+/* ION debugfs tree and client lines, identical formats to MT6735; line
+ * references are to the Pro 7s 4.4 kernel (pro7s-kernel-4.4-base,
+ * drivers/staging/android/ion/ion.c): :1889 (debugfs "ion" dir), :1899-1900
+ * ("clients" dir), :929-930 (display name "%s-%d"), :948-950 (client
+ * debugfs file), :818-819 (header line), :832-833 (handle line), :839
+ * (total header), :843 (total line). The multimedia heap is named
+ * "ion_mm_heap" (mtk/ion_drv.c:752, platform heap table :739-792; debugfs
+ * symlink :721). */
+#define MTK_ION_DEBUGFS_ROOT "ion"
+#define MTK_ION_DEBUGFS_CLIENTS "clients"
+#define MTK_ION_CLIENTS_DIR \
+    MTK_GRAPHICS_DEBUGFS_ROOT "/" MTK_ION_DEBUGFS_ROOT "/" MTK_ION_DEBUGFS_CLIENTS "/"
+#define MTK_ION_CLIENTS_DIR_NOSLASH \
+    MTK_GRAPHICS_DEBUGFS_ROOT "/" MTK_ION_DEBUGFS_ROOT "/" MTK_ION_DEBUGFS_CLIENTS
+#define MTK_ION_CLIENTS_LOG_PATH MTK_ION_CLIENTS_DIR_NOSLASH
+#define MTK_ION_CLIENT_NAME_FMT "%s-%d"
+#define MTK_ION_CLIENT_HEADER_FMT "%16.s %8.s %8.s %8.s %8.s %8.s\n"
+#define MTK_ION_CLIENT_HANDLE_FMT "%16.s %3d %8zu %3d %p %p.\n"
+#define MTK_ION_CLIENT_SCAN_FMT "%s %d %8zu %d\n"
+#define MTK_ION_MM_HEAP_NAME "ion_mm_heap" /* mtk/ion_drv.c:752 */
+#define MTK_ION_CLIENT_TOTAL_HEADER_FMT "%16.16s: %16.16s\n"
+#define MTK_ION_CLIENT_TOTAL_FMT "%16.16s: %16zu\n"
+
 #endif /* MTK_GRAPHICS_MEMTRACK_H */

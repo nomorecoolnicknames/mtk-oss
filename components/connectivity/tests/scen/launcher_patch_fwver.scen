@@ -4,15 +4,15 @@
 prop service.wcn.driver.ready yes
 prop persist.mtk.wcn.combo.chipid 0x6735
 prop ro.build.type userdebug
-ioctl /dev/stpwmt 0x8004a016 0x6735      # WMT_QUERY_CHIPID
-ioctl /dev/stpwmt 0x4004a004 0         # SET_PATCH_NAME
-ioctl /dev/stpwmt 0x4004a005 0         # SET_STP_MODE
-ioctl /dev/stpwmt 0x4004a018 0         # WMT_COREDUMP_CTRL
-ioctl /dev/stpwmt 0x4004a00d 0         # SET_LAUNCHER_KILL
-ioctl /dev/stpwmt 0x8004a01c -1        # GET_APO_FLAG: not in this kernel
-ioctlarg /dev/stpwmt 0x8004a00c 0 0x6735   # GET_CHIP_INFO(CHIPID)
-ioctlarg /dev/stpwmt 0x8004a00c 2 0x8a01     # GET_CHIP_INFO(FWVER)
-ioctl /dev/stpwmt 0x4004a00e 0         # SET_PATCH_NUM
-ioctl /dev/stpwmt 0x4004a00f 0         # SET_PATCH_INFO
-patchsearch /dev/stpwmt 0x4004a007     # LPBK_POWER_CTRL(1) asks for srh_patch
+ioctl /dev/stpwmt @WMT_IOCTL_WMT_QUERY_CHIPID@ 0x6735      # WMT_QUERY_CHIPID
+ioctl /dev/stpwmt @WMT_IOCTL_SET_PATCH_NAME@ 0         # SET_PATCH_NAME
+ioctl /dev/stpwmt @WMT_IOCTL_SET_STP_MODE@ 0         # SET_STP_MODE
+ioctl /dev/stpwmt @WMT_IOCTL_WMT_COREDUMP_CTRL@ 0         # WMT_COREDUMP_CTRL
+ioctl /dev/stpwmt @WMT_IOCTL_SET_LAUNCHER_KILL@ 0         # SET_LAUNCHER_KILL
+ioctl /dev/stpwmt @WMT_IOCTL_GET_APO_FLAG@ -1        # GET_APO_FLAG: not in this kernel
+ioctlarg /dev/stpwmt @WMT_IOCTL_GET_CHIP_INFO@ 0 0x6735   # GET_CHIP_INFO(CHIPID)
+ioctlarg /dev/stpwmt @WMT_IOCTL_GET_CHIP_INFO@ 2 0x8a01     # GET_CHIP_INFO(FWVER)
+ioctl /dev/stpwmt @WMT_IOCTL_SET_PATCH_NUM@ 0         # SET_PATCH_NUM
+ioctl /dev/stpwmt @WMT_IOCTL_SET_PATCH_INFO@ 0         # SET_PATCH_INFO
+patchsearch /dev/stpwmt @WMT_IOCTL_LPBK_POWER_CTRL@     # LPBK_POWER_CTRL(1) asks for srh_patch
 poll /dev/stpwmt timeout

@@ -26,10 +26,14 @@ int ion_close(int fd) {
 }
 
 /*
- * The stock libion.so probes the kernel once per process with
- * ION_IOC_FREE(handle 0): -ENOTTY means the legacy ABI, anything else this
- * kernel. 0 = unprobed, 1 = legacy, 2 = this kernel (SPEC.md §6).
+ * The stock libion.so of the 3.18 platform probes the kernel once per process
+ * with ION_IOC_FREE(handle 0): -ENOTTY means the legacy ABI, anything else
+ * this kernel. 0 = unprobed, 1 = legacy, 2 = this kernel (SPEC.md §6).
+ * Whether the stock probes at all is a property of the platform's stock
+ * userspace, declared as ION_CLIENT_PROBES_LEGACY_ABI in the platform
+ * graphics_ion.h; where it is 0 the whole machinery is compiled out.
  */
+#if ION_CLIENT_PROBES_LEGACY_ABI
 static int g_ion_legacy;
 
 static void ion_probe_legacy(int fd) {
@@ -58,6 +62,20 @@ int ion_is_legacy(void) {
     /* The stock returns 1 for the modern answer, 0 for legacy (SPEC.md §6). */
     return g_ion_legacy == 2 ? 1 : 0;
 }
+#else
+static void ion_maybe_probe(int fd) {
+    (void)fd;
+}
+
+int ion_is_legacy(void) {
+    /* No stock probe on this platform (platform graphics_ion.h). The kernel
+     * ABI the platform header declares is the modern one - compat_ion.c
+     * forwards ION_IOC_FREE to the native handler, which answers -EINVAL
+     * for an unknown handle, not -ENOTTY - so a probe would answer
+     * "modern" anyway. */
+    return 1;
+}
+#endif
 
 int ion_alloc(int fd, size_t len, size_t align, unsigned int heap_mask, unsigned int flags,
               ion_user_handle_t* handle) {
@@ -65,7 +83,9 @@ int ion_alloc(int fd, size_t len, size_t align, unsigned int heap_mask, unsigned
 
     if (!handle) return -EINVAL;
     ion_maybe_probe(fd);
+#if ION_CLIENT_PROBES_LEGACY_ABI
     if (g_ion_legacy == 1) return -EINVAL; /* legacy ABI */
+#endif
     memset(&data, 0, sizeof(data));
     data.len = len;
     data.align = align;
@@ -234,3 +254,34 @@ int ion_cache_sync_flush_all(int fd) {
     data.dma_param.dma_type = ION_DMA_CACHE_FLUSH_ALL;
     return ion_custom_ioctl(fd, ION_CMD_SYSTEM, &data);
 }
+
+#if MTK_ION_HAS_FLUSH_RANGE
+/* The stock exports this under the same code address as
+ * ion_cache_sync_flush_all (an alias), so it sends ION_DMA_CACHE_FLUSH_ALL
+ * too, not a by-range flush. */
+int ion_cache_sync_flush_range(int fd) {
+    return ion_cache_sync_flush_all(fd);
+}
+
+/* The stock sends ION_SYS_DMA_OP with the argument va and size and
+ * dma_type ION_DMA_FLUSH_BY_RANGE_USE_VA (platform graphics_ion.h). */
+int ion_cache_sync_flush_range_va(int fd, void* start, size_t size) {
+    ion_sys_data_t data;
+
+    memset(&data, 0, sizeof(data));
+    data.sys_cmd = ION_SYS_DMA_OP;
+    data.dma_param.va = start;
+    data.dma_param.size = size;
+    data.dma_param.dma_type = ION_DMA_FLUSH_BY_RANGE_USE_VA;
+    return ion_custom_ioctl(fd, ION_CMD_SYSTEM, &data);
+}
+#endif
+
+#if MTK_ION_HAS_ALLOC_CAMERA
+/* Camera heap id 12, so the mask is 1 << 12 (platform graphics_ion.h); the
+ * stock tail-calls ion_alloc with that mask. */
+int ion_alloc_camera(int fd, size_t len, size_t align, unsigned int flags,
+                     ion_user_handle_t* handle) {
+    return ion_alloc(fd, len, align, ION_HEAP_CAMERA_MASK, flags, handle);
+}
+#endif

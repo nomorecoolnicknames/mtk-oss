@@ -1,0 +1,50 @@
+abi m4u=0x40046700,0xc0046704,0x40046705,0x4004670a,0x4004670b,0x40046717,0x4004671a,0x4004671d
+abi m4u2=0x40046703,0x4004670e,0x4004670f,0x40046715,0x4004671b,0x4004671c
+abi bwc=0x40084f18,0xc00c4f1c,0xc0384f1d,0x40284f58
+abi sizes m4u=28,20,24,24,20,8,71 bwc=8,12,56,40
+abi paths=/proc/m4u /dev/MTK_SMI /sys/bus/platform/drivers/mem_bw_ctrl/concurrency_scenario /sys/bus/platform/drivers/ddr_type/ddr_type
+abi ports=0,71,46 scenarios=18,24 ovl=0xdd7c00
+m4u open=fd
+m4u alloc ret=0 mva_set=1
+m4u alloc_zero ret=-1 errno=EINVAL
+m4u alloc_fix0 ret=-1 errno=EINVAL
+m4u alloc_fix ret=0 mva=0x80000000
+m4u alloc_fix_overlap ret=-1 errno=EINVAL
+m4u cache_match ret=0
+m4u cache_mismatch ret=-1 errno=EPERM
+m4u cache_invalid_all ret=-1 errno=EPERM
+m4u dma_match ret=0
+m4u dma_mismatch ret=-1 errno=EPERM
+m4u dma_flush_match ret=0
+m4u dma_flush_mismatch ret=-1 errno=EPERM
+m4u config_port ret=0
+m4u config_mau ret=-1 errno=ENOTTY
+m4u config_tf ret=-1 errno=ENOTTY
+m4u dump_pagetable ret=-1 errno=ENOTTY
+m4u sec_init ret=-1 errno=EINVAL
+m4u unknown ret=-1 errno=ENOTTY
+m4u dealloc ret=0
+m4u dealloc_again ret=-1 errno=EINVAL
+smi open=fd
+smi config_ok ret=0
+smi config_bad ret=-1 errno=EPERM
+smi info_set ret=0
+smi info_get ret=0 sensor=640x480 ovl=0xdd7c00
+smi mmdvfs_set ret=0 cmd_ret=0
+smi mmdvfs_set_noconc ret=0 cmd_ret=-1
+smi config_vr_on ret=0
+smi mmdvfs_set_vr ret=0 cmd_ret=0
+smi mmdvfs_get ret=0 cmd_ret=0x200
+smi mmdvfs_query_vr ret=0 cmd_ret=2
+smi mmdvfs_query_icfp ret=0 cmd_ret=4
+smi mmdvfs_config ret=0 cmd_ret=0x77
+smi mmdvfs_query_normal ret=0 cmd_ret=2
+smi mmdvfs_step_set ret=0 cmd_ret=0
+smi mmdvfs_get_high ret=0 cmd_ret=0x101
+smi mmdvfs_step_set_bad ret=0 cmd_ret=-1
+smi mmdvfs_set_bad ret=0 cmd_ret=-1
+smi mmdvfs_invalid ret=0 cmd_ret=0x77
+smi unknown ret=-1 errno=ENOTTY
+ddr open=fd read=LPDDR4_2667
+emi open=fd write=17
+prop=0

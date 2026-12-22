@@ -8,6 +8,8 @@
 
 #include <system/window.h>
 
+#include "graphics_ui_ext.h"
+
 /* Only the addresses of the singleton symbols are imported by callers. */
 struct graphic_buffer_util {
     int unused;
@@ -64,23 +66,14 @@ int util_dump_info(struct graphic_buffer_util* self, const void* info, const cha
 int util_get_bpp_format(struct graphic_buffer_util* self,
                         int format) __asm__("_ZN7android17GraphicBufferUtil15getBitsPerPixelEi");
 int util_get_bpp_format(struct graphic_buffer_util* self, int format) {
-    /* Stock pixel-depth answers; unknown formats log and answer 32. */
+    /* Stock pixel-depth answers from the platform table; unknown formats
+     * answer the platform default. The stock logs on unknown formats, the
+     * replacement does not (SPEC.md §9). */
     (void)self;
-    switch (format) {
-        case 3:
-            return 24;
-        case 4:
-        case 0x10c:
-            return 16;
-        case 0x32315659:
-        case 0x32315669:
-        case 0x32315679:
-        case 0x7f000001:
-        case 0x7f000002:
-            return 12;
-        default:
-            return 32;
-    }
+    for (size_t i = 0; i < MTK_UI_EXT_BPP_TABLE_LEN; i++)
+        if (mtk_ui_ext_bpp_table[i].format == format)
+            return mtk_ui_ext_bpp_table[i].bpp;
+    return MTK_UI_EXT_BPP_DEFAULT;
 }
 
 int util_draw_line(

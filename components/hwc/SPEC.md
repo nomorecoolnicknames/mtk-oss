@@ -1,7 +1,10 @@
 # hwcomposer.<platform>.so specification
 
 Replaces the stock 32-bit `hwcomposer.<platform>.so` (HWC 1.4) of MediaTek
-MT6735/MT6737 phones on a 3.18 kernel.  Every claim below comes from the stock
+MT6735/MT6737 phones on a 3.18 kernel.  On the mt6735-k4.9 device (Meizu
+M5c) the stock composer cannot be differentially tested against any
+replacement - section 14 proves why and records what the target ships
+instead.  Every claim below comes from the stock
 binary's disassembly and symbol table, the kernel source of the reference
 phone, or the AOSP headers and callers named in the text.  Kernel ABI values and
 the MT6735 family defaults are in `platform/mt6735-k3.18/hwc*.h`; values that
@@ -408,3 +411,136 @@ the tap emulator, the harness and the world probe, then:
 
 All logs are written under `<outdir>`; none are committed.  The test fails on
 any difference or failed property check.
+
+## 14. Meizu M5c (mt6735-k4.9): the stock composer cannot be differentially tested
+
+This component's differential suite runs on the CT07 (k3.18) configuration.
+On the M5c the stock composer speaks an ABI this kernel serves only
+partially, so no replacement can both match the stock vocabulary and be
+served; the section proves that and records what the target image does
+instead.  Everything below is **read** (blob call sites, kernel source);
+the runnable proof is `tests/m5c_abi_gap.py`, driven by `tests/run.sh`
+when `MTKOSS_DEVICE=meizu-m5c`.
+
+### 14.1 Which stock file loads
+
+The M5c userspace is 64-bit: the test sysroot's `build.prop` has
+`ro.product.cpu.abi=arm64-v8a` and `ro.product.cpu.abilist64=arm64-v8a`,
+and the lineage-20 device tree sets `TARGET_ARCH := arm64` with
+`TARGET_2ND_ARCH := arm` (`BoardConfig.mk:36-44`).  SurfaceFlinger
+therefore loads `system/lib64/hw/hwcomposer.mt6737m.so` (ELF64, 333872
+bytes, the C++ `DispDevice`/`BlitDevice` generation).  The 32-bit
+`system/lib/hw/hwcomposer.mt6737m.so` (190204 bytes, the same build family
+as the CT07 blob) sits in the image for 32-bit processes, but no 64-bit
+process loads a composer HAL.
+
+### 14.2 The vocabulary both stock blobs speak
+
+`tools/hwc-scan-calls.py` resolves the `ioctl` PLT stub through its GOT
+slot and reconstructs the cmd argument at every call site (content-based,
+no offsets).  The 64-bit blob issues 21 call sites with 13 distinct
+`/dev/mtk_disp_mgr` words plus `FBIOBLANK`:
+
+| word | 3.18 meaning | call sites (blob VA) |
+|---|---|---|
+| `0x40244fc9` | CREATE_SESSION (201, 36) | 0x2aeb0, 0x3a6ac |
+| `0x40244fca` | DESTROY_SESSION (202, 36) | 0x2b3b4, 0x3abc0 |
+| `0x40244fcb` | TRIGGER_SESSION (203, 36) | 0x28c0c, 0x29090 |
+| `0x40244fcc` | PREPARE_INPUT_BUFFER (204, 36) | 0x29364 |
+| `0x40244fcd` | PREPARE_OUTPUT_BUFFER (205, 36) | 0x29180 |
+| `0x44904fce` | SET_INPUT_BUFFER (206, LP64 3.18 size 1168) | 0x28b98, 0x29d1c |
+| `0x40484fcf` | SET_OUTPUT_BUFFER (207, LP64 3.18 size 72) | 0x297bc |
+| `0x40484fd0` | GET_SESSION_INFO (208, 3.18 18-word info) | 0x2888c, 0x28910, 0x2af78 |
+| `0x40244fd1` | SET_SESSION_MODE (209, 36) | 0x287cc |
+| `0x40184fd5` | WAIT_FOR_VSYNC (213, 24) | 0x2a2e4 |
+| `0x400c4fd8` | GET_PRESENT_FENCE (216 in 3.18 numbering, 12) | 0x28988 |
+| `0x40184fda` | GET_DISPLAY_CAPS (218 in 3.18 numbering, 24) | 0x29f00 |
+| `0x40104fdb` | INSERT_SESSION_BUFFERS (219 in 3.18 numbering, 16) | 0x2b09c |
+| `0x00004611` | FBIOBLANK on `/dev/graphics/fb0` | 0x28efc, 0x28f80 |
+
+The 32-bit blob speaks the same 3.18 layout with ILP32 sizes
+(`0x442c4fce` = 206/1068, `0x40384fcf` = 207/56; the pointer-free words
+are identical to the 64-bit blob's).  Both blobs were built against 3.18
+headers; the LP64 sizes (1168, 72) are the 3.18 structs compiled for
+arm64, which is also what the kernel's legacy-shim case labels encode.
+
+### 14.3 What the k4.9 kernel serves
+
+- 64-bit callers reach `mtk_disp_mgr_ioctl` directly
+  (`mtk_disp_mgr.c:2439`, fops `:2641-2651`).  Its switch matches the
+  native 4.9 labels (LP64 sizes, `platform/mt6735-k4.9/hwc_disp.h`) plus
+  four legacy-shim labels (`:2473`, `:2475`, `:2481`, `:2487`).  A word
+  that matches nothing falls to `default:` (`:2540-2545`) and the
+  function returns its initial `ret = -1` (`:2441`, `:2548`) - userspace
+  sees -1/EPERM.
+- 32-bit callers reach `mtk_disp_mgr_compat_ioctl` (`:2552`), whose
+  switch lists only the `COMPAT_DISP_IOCTL_*` labels (built from
+  `compat_mtk_disp_mgr.h`) and the PQ/AAL commands; its `default:`
+  returns -ENOIOCTLCMD (`:2631-2633`).  The vfs then does **not** fall
+  back to `unlocked_ioctl`: `fs/compat_ioctl.c:1600-1617` consults the
+  generic compat table and `do_ioctl_trans()` and returns -ENOTTY.
+  Drivers pass pointer-free commands through themselves inside their
+  compat handler (example: `compat_ion_ioctl`, which calls
+  `filp->f_op->unlocked_ioctl` explicitly for its pass-through cases).
+  The legacy shim is therefore unreachable from 32-bit tasks.
+
+### 14.4 The gap, word by word (64-bit blob, the one that loads)
+
+| word | served by | verdict |
+|---|---|---|
+| 201, 202, 203, 204, 205, 209 (36-byte words) | native label (identical word; 3.18 and 4.9 layouts of `disp_session_config`/`disp_buffer_info` are the same) | served, compatible |
+| 213 (`0x40184fd5`) | native label (vsync config unchanged) | served, compatible |
+| 206 (`0x44904fce`) | legacy shim (`_ioctl_set_input_buffer_legacy`, `mtk_disp_mgr.c:1623`; legacy input config is the 3.18 field order verbatim) | served, compatible |
+| 208 (`0x40484fd0`) | legacy shim (`_ioctl_get_info_legacy`, `:1942`) | served, compatible |
+| 218 (`0x40184fda`) | legacy shim (`_ioctl_get_display_caps_legacy`, `:2086`) | served, compatible |
+| 216 (`0x400c4fd8`) | legacy shim (`_ioctl_prepare_present_fence_legacy`, `:679`) | **served with swapped outputs** - see below |
+| 207 (`0x40484fcf`) | nothing (native 207 label encodes 88, `0x40584fcf`) | **unserved, returns -1** |
+| 219 (`0x40104fdb`) | nothing (native 219 is GET_DISPLAY_CAPS, 156; native INSERT_SESSION_BUFFERS is nr 220) | **unserved, returns -1** |
+
+The present-fence swap is proven through the blob's own reads.  In
+`DispDevice::prepareOverlayInput` (0x292c8) the blob reads the
+`disp_buffer_info` reply at offsets 20 and 24 into param+0xc and
+param+0x10 (0x29368-0x29374); the verified 3.18/4.9 `disp_buffer_info`
+layout puts `index` at 20 and `fence_fd` at 24, so param+0xc is the index
+field and param+0x10 the fence-fd field.  `prepareOverlayPresentFence`
+(0x28944) then reads the present-fence reply at offset 4 into param+0x10
+(the fd field) and offset 8 into param+0xc (the index field)
+(0x2898c-0x29998) - the 3.18 order (fd@4, index@8).  The shim's
+`disp_present_fence_legacy` orders the members (index@4, fence_fd@8) and
+`_ioctl_prepare_present_fence_legacy` writes them that way, so the blob
+receives the fence index as its fd and the fd as its index on every
+call.  (The 4.9 native `disp_present_fence` keeps the 3.18 order.)
+
+For the 32-bit blob the compat labels decide: 201-205, 209 and 213 match
+(`compat_disp_session_config`/`compat_disp_buffer_info`/
+`compat_disp_session_vsync_config` agree with the 3.18 layouts) and are
+served through the compat handlers; 206 (compat label encodes 1212),
+207 (64), 208 (80), 216 (compat 216 is SET_VSYNC_FPS, 4 bytes), 218
+(GET_IS_DRIVER_SUSPEND, 4) and 219 (GET_DISPLAY_CAPS, 92) match nothing
+and get -ENOTTY - including SET_INPUT_BUFFER, the per-frame pixel path.
+Nothing loads that blob anyway (14.1).
+
+### 14.5 Consequence and what the target ships
+
+No ABI view lets a replacement both match the stock vocabulary and be
+served on this kernel: the native view mismatches the vocabulary by
+design, and a stock-word-compatible 64-bit build would validate a
+configuration with two unserved calls and a swapped present fence.  The
+device tree reports that configuration broken on this kernel (frames
+stall; on A13 the blob aborts in `GameDetector::LayersStrategy` and the
+boot ends on a black screen - vendor tree `m5c-vendor-blobs.mk` header).
+Which of the three gaps causes the stall is **unknown** (no phone
+attached); all three are proven to exist.
+
+The target image therefore ships no stock composer: both the LOS 14.1
+and the lineage-20 device trees build the open `forge_hwc.c` under the
+module name `hwcomposer.mt6737m` (HWC1 facade over the **native** 4.9
+session ABI, `compile_multilib: "both"`, loaded through
+`composer@2.1-service` + `HWC2On1Adapter`; its `disp_session_uapi.h` is a
+byte copy of the kernel's `disp_session.h`).  This component does not
+duplicate it; the CT07 (k3.18) configuration is unchanged, and
+`platform/mt6735-k4.9/hwc_disp.h` documents both ABI views with the
+serving rules above.  `tests/run.sh` on `MTKOSS_DEVICE=meizu-m5c` still
+compiles the component against the k4.9 headers, then runs
+`tests/m5c_abi_gap.py`, which re-derives the table in 14.4 from the stock
+blob and the platform header and exits non-zero if any of it changes.

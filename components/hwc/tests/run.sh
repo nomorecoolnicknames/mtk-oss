@@ -34,10 +34,31 @@ mkdir -p "$OUT/config" "$OUT/config-none"
 cp "$DEV"/*.conf "$OUT/config"/
 "$HERE/build.sh" "$OUT" || exit 1
 echo "strict-build=ok" > "$LOGS/strict.txt"
+
+if [ "${MTKOSS_DEVICE:-ctyon-ct07}" = meizu-m5c ]; then
+    # The M5c stock composer (ELF64, the blob a 64-bit userspace loads)
+    # speaks the 3.18 display ABI, which the k4.9 kernel serves only
+    # partially: two of its words match no case label and the present
+    # fence comes back with swapped members.  No differential run against
+    # it can pass for any ABI view the kernel serves, and the target
+    # image builds the device tree's own open forge_hwc.c instead.
+    # Prove the gap mechanically instead; see SPEC.md, mt6735-k4.9
+    # section.  The build above still checks that the component compiles
+    # against this platform's headers.
+    exec python3 "$HERE/m5c_abi_gap.py" "$REPO" "$SYS" \
+        "${MTKOSS_PLATFORM_DIR:?source tools/emu/env.sh first}" "$OUT"
+fi
+
 STOCK_FILE=${MTKOSS_hwc_STOCK:-$SYS$STOCK}
 python3 "$REPO/tools/hwc-extract-ioctls.py" "$STOCK_FILE" > "$OUT/hwc-ioctls.txt" || exit 1
 
-PRELOAD="$OUT/b/libhwctap.so /system/vendor/lib/libmtkshim_gui.so"
+# The CT07 sysroot carries a gui shim the stock module needs under the
+# harness; a sysroot without it (the M5c one has the real vendor
+# libui_ext/libgui_ext) preloads only the kernel tap.
+GUISHIM=/system/vendor/lib/libmtkshim_gui.so
+[ -f "$SYS$GUISHIM" ] || GUISHIM=
+PRELOAD="$OUT/b/libhwctap.so"
+[ -n "$GUISHIM" ] && PRELOAD="$PRELOAD $GUISHIM"
 
 scenario_env() {
     case "$1" in
@@ -105,7 +126,7 @@ echo "== running with no configuration file (platform defaults)"
     cd "$OUT" || exit 1
     "$RUN32" \
         -E LD_LIBRARY_PATH="$OUT/b:.:/system/lib:/system/vendor/lib" \
-        -E LD_PRELOAD="$OUT/b/libhwctap_default.so /system/vendor/lib/libmtkshim_gui.so" \
+        -E LD_PRELOAD="$OUT/b/libhwctap_default.so${GUISHIM:+ $GUISHIM}" \
         -E HWC_TAP_LOG="$LOGS/noconfig.repl.tap.log" \
         -E HWC_TAP_TMP="$OUT/tmp" \
         -E HWC_TAP_PROPS="" \

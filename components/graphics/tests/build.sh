@@ -28,9 +28,9 @@ INC=(-I"$COMP" -I"$PLAT" -I"$COMMON" "-DMTKOSS_CONFIG_DIR=\"$CONF_DIR\"")
 "$ARMCC" --so "${INC[@]}" "$HERE/emu.c" "$COMMON/mtkoss_config.c" -o "$OUT/libemu.so"
 "$ARMCC" "${INC[@]}" "$HERE/gralloc/dt.c" -o "$OUT/dt"
 "$ARMCC" "${INC[@]}" "$HERE/gralloc/td.c" -o "$OUT/td"
-"$ARMCC" "$HERE/ion/probe.c" -o "$OUT/ion_probe"
+"$ARMCC" "${INC[@]}" "$HERE/ion/probe.c" "$COMMON/mtkoss_config.c" -o "$OUT/ion_probe"
 "$ARMCC" --so "${INC[@]}" "$HERE/gedlib/emul.c" -o "$OUT/libemul_ged.so"
-"$ARMCC" "$HERE/gedlib/probe.c" -o "$OUT/ged_probe"
+"$ARMCC" "${INC[@]}" "$HERE/gedlib/probe.c" -o "$OUT/ged_probe"
 "$ARMCC" --so "${INC[@]}" "$HERE/memtrack/emu_dbgfs.c" "$COMMON/mtkoss_config.c" \
     -o "$OUT/libemu_dbgfs.so"
 "$ARMCC" "$HERE/memtrack/t6mt.c" -o "$OUT/t6mt"

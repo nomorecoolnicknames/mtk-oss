@@ -19,20 +19,27 @@
  *    src_v_pitch and compress; compat_disp_session_input_config lacks
  *    ccorr_config; compat_disp_session_info lacks density;
  *    compat_disp_caps_info and compat_disp_layer_info are smaller).
- *    Consequence for a 32-bit caller using the native sizes below:
- *    SET_INPUT_BUFFER (206) and QUERY_VALID_LAYER (222) match neither
- *    the compat labels nor the native labels (both payloads contain
- *    pointers, so their ILP32 and LP64 sizes differ) and are unserved;
- *    every other command is served, either by the compat path or - for
- *    the pointer-free structs, whose ILP32 and LP64 sizes are equal -
- *    by the native path through the compat fallback
- *    (fs/compat_ioctl.c:1603-1616).
+ *    A 32-bit caller is served EXACTLY what that switch matches: when the
+ *    driver's compat handler returns -ENOIOCTLCMD the vfs does not fall
+ *    back to unlocked_ioctl - fs/compat_ioctl.c:1600-1617 sends the word
+ *    to the generic compat table and do_ioctl_trans() and then returns
+ *    -ENOTTY (drivers pass pointer-free commands through themselves
+ *    inside their compat handler, e.g. compat_ion_ioctl). So a 32-bit
+ *    caller using the native ILP32 sizes below is served only where the
+ *    compat layout agrees with the native one; SET_INPUT_BUFFER (206),
+ *    GET_SESSION_INFO (208), GET_DISPLAY_CAPS (219) and QUERY_VALID_LAYER
+ *    (222) match no compat label and are unserved.
  *  - a vendor "legacy" shim that re-serves 3.18-layout calls
  *    (disp_session.h:583-716, handlers in mtk_disp_mgr.c). It is a
- *    device-tree patch, not the native ABI; the kernel comments around it
- *    claim the device's userspace speaks the 3.18 layout, which the
- *    device's own composer contradicts (it calls the native numbers, e.g.
- *    GET_PRESENT_FENCE at nr 217).
+ *    device-tree patch, not the native ABI, and its case labels are
+ *    compiled LP64, so it is reachable only from 64-bit callers; from a
+ *    32-bit caller every legacy word gets -ENOTTY (same vfs path as
+ *    above). The kernel comments around it say the device's userspace
+ *    speaks the 3.18 layout, and the call-site scan of the phone's own
+ *    stock composer blobs confirms it for both of them (32-bit and
+ *    64-bit) - see components/hwc/SPEC.md, the mt6735-k4.9 section. The
+ *    native-numbers caller is forge_hwc.c, the device tree's own open
+ *    build, not the stock blob.
  *
  * Ioctl command words encode the struct size through _IOW, so the sizes
  * matter as much as the numbers; the static asserts at the bottom give
@@ -664,21 +671,29 @@ typedef enum {
  * and mtk_disp_mgr_ioctl() dispatches them (cases at mtk_disp_mgr.c:2473,
  * :2475, :2481, :2487) to _ioctl_prepare_present_fence_legacy (:679),
  * _ioctl_set_input_buffer_legacy (:1623), _ioctl_get_info_legacy (:1942)
- * and _ioctl_get_display_caps_legacy (:2086). The kernel comments claim
- * this is "the ABI this device's userspace actually speaks"; that claim
- * is not supported by the tree - the device's own composer uses the
- * native numbers above. Caveats verified against the code:
- *  - the case labels are compiled with LP64 sizes, so a 32-bit caller
- *    (ILP32 sizes) never matches DISP_IOCTL_SET_INPUT_BUFFER_LEGACY
- *    (1068 vs 1168 bytes); the pointer-free legacy ioctls do match from
- *    both models via the compat fallback (fs/compat_ioctl.c:1603-1616);
+ * and _ioctl_get_display_caps_legacy (:2086). The kernel comments call
+ * this "the ABI this device's userspace actually speaks", and the
+ * call-site scan of the phone's own stock composer confirms it: both
+ * stock blobs (32-bit and 64-bit) send exactly these 3.18-layout words
+ * (components/hwc/SPEC.md, mt6735-k4.9 section). Caveats verified
+ * against the code:
+ *  - the case labels are compiled LP64 (the kernel is arm64), so the
+ *    shim is reachable only from 64-bit callers, and only with the LP64
+ *    sizes below; a 32-bit caller's legacy word matches no compat label
+ *    and gets -ENOTTY (fs/compat_ioctl.c:1600-1617);
  *  - disp_present_fence_legacy orders its outputs (index, fence_fd),
  *    which matches neither the verified 3.18 disp_present_fence
- *    (present_fence_fd, present_fence_index) nor the 4.9 native one;
+ *    (present_fence_fd, present_fence_index) nor the 4.9 native one -
+ *    and the stock 64-bit blob reads the 3.18 order (fd at offset 4,
+ *    index at offset 8, proven through its disp_buffer_info reads in
+ *    DispDevice::prepareOverlayInput), so the shim hands it a swapped
+ *    fence fd and index on every call;
  *  - the header comments misstate the sizes (they call the 3.18 layer
- *    list "1168 bytes"; the verified 3.18 ILP32 size is 1068).
+ *    list "1168 bytes"; the verified 3.18 ILP32 size is 1068, the LP64
+ *    size this kernel's case label encodes is 1168).
  * The names are kept here so a component can reach every interface this
- * kernel serves; prefer the native ioctls above.
+ * kernel serves; which view a caller must use depends on its bitness -
+ * see the block at the top of this file.
  * --------------------------------------------------------------------------- */
 
 /* disp_session.h:605-623 (18 words, no pointers: same size in both
@@ -786,14 +801,14 @@ typedef struct disp_present_fence_legacy_t {
  * (compat_mtk_disp_mgr.h) are built from compat structs that are out of
  * sync with these native layouts (compat session_input_config 1212 vs
  * native-ILP32 1428, compat session_info 80 vs 84, compat caps_info 92 vs
- * 156, compat layer_info 44 vs 56). Of the affected commands, only
- * SET_INPUT_BUFFER (206) and QUERY_VALID_LAYER (222) are unserved from a
- * 32-bit caller using the native sizes: their payloads contain pointers,
- * so the ILP32 word matches neither the compat label nor the LP64 native
- * label. GET_SESSION_INFO (208) and GET_DISPLAY_CAPS (219) still work -
- * those structs are pointer-free, so the ILP32 word equals the LP64
- * native label and the native handler serves it through the compat
- * fallback (fs/compat_ioctl.c:1603-1616).
+ * 156, compat layer_info 44 vs 56). A 32-bit caller is served only what
+ * mtk_disp_mgr_compat_ioctl's switch matches - the vfs does not fall
+ * back to the native handler (fs/compat_ioctl.c:1600-1617 returns
+ * -ENOTTY for an unmatched word). So of the commands above, a 32-bit
+ * caller using the native ILP32 sizes is unserved on SET_INPUT_BUFFER
+ * (206), GET_SESSION_INFO (208), GET_DISPLAY_CAPS (219) and
+ * QUERY_VALID_LAYER (222); every other command's compat label equals
+ * its native-ILP32 word and is served by the compat handler.
  * --------------------------------------------------------------------------- */
 
 #if defined(__LP64__) && __LP64__

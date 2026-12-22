@@ -65,15 +65,38 @@ check_world() {
 }
 check_world
 
+# Stock-generation guard: the module the LOS 14.1 m5c build output and the
+# lineage-20 target install is built from the MTK gps_hal source drop and is
+# an RPC stub for mnld (SPEC.md section 10) — a different generation than
+# the HAL this component replaces.  The phone's own Flyme HAL (which the M5c
+# sysroot carries, see devices/meizu-m5c/README.md) is the CT07 generation
+# and contains no hal2mnl_* strings, so its runs are unaffected; comparing
+# against the RPC stub would only print misleading diffs, so detect it by
+# content and stop.
+if grep -aq 'hal2mnl_gps_init' "$STOCK"; then
+    echo "STOP: the stock module is the RPC-stub generation built from the MTK"
+    echo "gps_hal source drop (mnld owns the engine), not the phone's own HAL"
+    echo "generation this component replaces - see SPEC.md section 10"
+    exit 2
+fi
+
 [ -f "$OUT/config/gps.conf" ] || fail "device gps.conf was not installed into the test config directory"
 [ ! -e "$OUT/no-config/gps.conf" ] || fail "no-config directory is not empty"
 
 # ---- emulated /dev/gps and property answers --------------------------------
+# The stock HAL epolls fd 0 next to its sockets; an always-readable stdin
+# (e.g. /dev/null) wakes its reader thread with EOF, the thread exits and
+# later calls hang.  Give every run a stdin that never becomes readable: a
+# FIFO this script holds open (opened read-write so open never blocks).
+SILENT=$OUT/.silent-stdin
+rm -f "$SILENT"
+mkfifo "$SILENT" || exit 1
+exec 9<>"$SILENT"
 rm -rf "$OUT/answers-root"
 mkdir -p "$OUT/answers-root"
 "$RUN32" -E "LD_PRELOAD=$SHIM" -E "GPSSIM_ROOT=$OUT/answers-root" \
     -E "GPSSIM_TRACE=$OUT/answers.simtrace" \
-    "$OUT/answers" >"$OUT/answers.out" 2>"$OUT/answers.err"
+    "$OUT/answers" <&9 >"$OUT/answers.out" 2>"$OUT/answers.err"
 ans_rc=$?
 cat >"$OUT/answers.expected" <<'EOF'
 device=/dev/gps
@@ -114,7 +137,7 @@ run_one() { # tag mode module root
     mkdir -p "$root"
     timeout 60 "$RUN32" -E "LD_PRELOAD=$SHIM" -E "GPSDIFF_ROOT=$root" \
         -E "GPSSIM_ROOT=$root" -E "GPSSIM_TRACE=$OUT/$tag.simtrace" \
-        "$DRIVER" "$mode" "$mod" >"$OUT/$tag.stdout" 2>"$OUT/$tag.stderr"
+        "$DRIVER" "$mode" "$mod" <&9 >"$OUT/$tag.stdout" 2>"$OUT/$tag.stderr"
     rc=$?
     if [ $rc -ne 0 ]; then
         fail "$tag: driver exited $rc (see $OUT/$tag.stderr)"
@@ -137,13 +160,31 @@ check_trace() { # tag [mnl]
     fi
 }
 
+# The stock module's inject_time (0x46) message carries four bytes of
+# uninitialised stack at message offsets 24-27: its inject_time (0x5eb1 in
+# both the CT07 and the M5c stock blob, byte-identical) copies 24 bytes from
+# a stack slot whose last word it never writes (SPEC.md "Deliberate
+# differences" item 2).  On CT07 runs those bytes read as 00 00 00 00; on
+# the M5c run as leftover stack floats.  The replacement writes zeros
+# (defined behaviour, not a replicated bug), so the comparison masks exactly
+# those four byte positions in SEND inject_time lines.  Raw stdout files are
+# kept unmodified; only the compared streams are normalised.
+normalize() { # in out
+    awk '/^SEND inject_time / && NF >= 31 {
+             for (i = 28; i <= 31; i++) $i = "xx"
+         }
+         { print }' "$1" >"$2"
+}
+
 compare_case() { # tag
     local tag=$1
-    if cmp -s "$OUT/$tag.stock.stdout" "$OUT/$tag.new.stdout"; then
+    normalize "$OUT/$tag.stock.stdout" "$OUT/$tag.stock.norm"
+    normalize "$OUT/$tag.new.stdout" "$OUT/$tag.new.norm"
+    if cmp -s "$OUT/$tag.stock.norm" "$OUT/$tag.new.norm"; then
         pass "$tag: stdout identical"
     else
         fail "$tag: stdout differs, see $OUT/$tag.stdout.diff"
-        diff -u "$OUT/$tag.stock.stdout" "$OUT/$tag.new.stdout" |
+        diff -u "$OUT/$tag.stock.norm" "$OUT/$tag.new.norm" |
             sed -n '1,60p' >"$OUT/$tag.stdout.diff"
     fi
 }
@@ -176,11 +217,13 @@ check_trace cb48.new mnl
 run_one noconf.stock full "$STOCK" "$OUT/root.noconf.stock"
 run_one noconf.new full "$NEW_NOCONF" "$OUT/root.noconf.new"
 if [ -f "$OUT/noconf.new.stdout" ] && [ -f "$OUT/noconf.stock.stdout" ]; then
-    if cmp -s "$OUT/noconf.stock.stdout" "$OUT/noconf.new.stdout"; then
+    normalize "$OUT/noconf.stock.stdout" "$OUT/noconf.stock.norm"
+    normalize "$OUT/noconf.new.stdout" "$OUT/noconf.new.norm"
+    if cmp -s "$OUT/noconf.stock.norm" "$OUT/noconf.new.norm"; then
         pass "noconfig: platform defaults match the stock module"
     else
         fail "noconfig: platform defaults differ, see $OUT/noconf.stdout.diff"
-        diff -u "$OUT/noconf.stock.stdout" "$OUT/noconf.new.stdout" |
+        diff -u "$OUT/noconf.stock.norm" "$OUT/noconf.new.norm" |
             sed -n '1,60p' >"$OUT/noconf.stdout.diff"
     fi
 fi
@@ -190,11 +233,13 @@ check_trace noconf.new mnl
 run_one override.stock full "$STOCK" "$OUT/root.override.stock"
 run_one override.new full "$NEW_OVERRIDE" "$OUT/override"
 if [ -f "$OUT/override.new.stdout" ] && [ -f "$OUT/override.stock.stdout" ]; then
-    if cmp -s "$OUT/override.stock.stdout" "$OUT/override.new.stdout"; then
+    normalize "$OUT/override.stock.stdout" "$OUT/override.stock.norm"
+    normalize "$OUT/override.new.stdout" "$OUT/override.new.norm"
+    if cmp -s "$OUT/override.stock.norm" "$OUT/override.new.norm"; then
         pass "override: configured socket and file paths behave like the stock module"
     else
         fail "override: configured paths differ, see $OUT/override.stdout.diff"
-        diff -u "$OUT/override.stock.stdout" "$OUT/override.new.stdout" |
+        diff -u "$OUT/override.stock.norm" "$OUT/override.new.norm" |
             sed -n '1,60p' >"$OUT/override.stdout.diff"
     fi
 fi

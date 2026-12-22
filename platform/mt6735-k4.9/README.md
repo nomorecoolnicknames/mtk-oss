@@ -30,16 +30,20 @@ Headers present (each cites the 4.9 kernel source per value):
 
 | Header | Component | Status |
 |---|---|---|
-| `sensors_kernel.h` | sensors | see file |
-| `nvram_kernel.h`, `nvram_platform.h` | nvram | see file |
-| `ccci_*.h` | ccci | see files |
-| `connectivity*.h` | connectivity | see files |
-| `gps_*.h` | gps | see files |
-| `media_*.h` | media | see files |
-| `graphics_*.h` | graphics | see files |
-| `hwc*.h` | hwc | see files |
-| `audio_*.h` | audio | see files |
+| `sensors_kernel.h` | sensors | replaced: differential suite passes against the M5c stock HAL |
+| `nvram_kernel.h`, `nvram_platform.h` | nvram | replaced: differential suite passes against the M5c stock libraries and daemon |
+| `ccci_*.h` | ccci | not ported: the headers are here, but the M5c stock `muxreport` is ELF64 and the suite still runs the stock side as 32-bit |
+| `connectivity*.h` | connectivity | replaced: loader and launcher differential tests pass against the M5c ELF64 stock under `run64` (28/28 cases); Bluetooth side passes 32-bit; SOC chip id 0x0335 (MT6735M) |
+| `gps_*.h` | gps | kernel driver matches the header (suite kernel audit passes on the M5c tree); differential suite passes against the phone's own stock HAL (Flyme blob, same build family as the CT07 one — SPEC.md §10); the lineage-20 target builds a different-generation RPC module from the MTK gps_hal source drop in that slot — porting to it is mapped in SPEC.md §10, not done; mnld generation choice on the target unknown |
+| `media_*.h` | media | not ported: the headers are here, but the stock-library macros of `media_bwc.h` and the test answers are missing, so it does not build for this platform; the M5c `libbwc.so` is another build than the CT07 one |
+| `graphics_*.h` | graphics | replaced: full differential suite passes against the M5c stock (ION contract 49 cases, libion_mtk API, all gralloc scenarios, ged/gpu_aux, memtrack with and without conf, ui_ext); header declares the 32-bit userspace struct view (evidence in `components/graphics/M5C-ION-FINDINGS.md`); emulator citations and policies platform-driven; deliberate differences in `components/graphics/SPEC.md` §10 |
+| `hwc*.h` | hwc | not ported, proven: the M5c userspace is 64-bit and its stock composer (ELF64) speaks the 3.18 display ABI, which this kernel serves only partially — SET_OUTPUT_BUFFER (207/72) and INSERT_SESSION_BUFFERS (219/16) match no case label and return -1, and the shim-served present fence comes back with swapped fd/index members; the 32-bit blob's pixel path is unserved entirely (-ENOTTY, no vfs fallback to the native handler). No differential test can pass for any ABI view the kernel serves; the target builds the device tree's open `forge_hwc.c` (native 4.9 ABI) instead. Component still compiles against these headers; `tests/run.sh` on the M5c runs the ABI-gap proof (`components/hwc/SPEC.md` §14) |
+| `audio_*.h` | audio | not ported: the headers are here, the device test world (mixer paths, kernel configuration) is missing |
+| - | lights | not replaced: the M5c stock HAL is another implementation (`components/lights/SPEC.md` §13) |
+| - | fgauge, fm, thermal, stubs, gnss | not ported: no 4.9 headers yet. The M5c `libmnl.so` is another build than the listed ones, so gnss also needs its row in `gnss_releases.h` |
 
-Headers of `platform/mt6735-k3.18` without a 4.9 counterpart yet are listed in
-the project `NOTES.md`; a component that includes one does not build for this
-platform until its header is ported.
+An empty file under `devices/meizu-m5c/` means that nothing is set for the phone, not that the
+component was tested on it; this table says what was.
+
+A component that includes a header missing here does not build for this platform until the header
+is ported.

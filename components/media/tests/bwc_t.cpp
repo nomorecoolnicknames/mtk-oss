@@ -3,27 +3,33 @@
  * Differential driver for libbwc.so: exercises the profile tables and helper,
  * throughput math, getters/setters, Profile_Change, band control, DDR parsing,
  * MMDVFS query/set and the unsupported-property helpers.
+ *
+ * The platform headers (media_bwc.h) and the profile table extracted from the
+ * phone's stock library (media_stock_generated.h) drive the loop bounds and
+ * the MMDVFS argument protocol, so the same source builds for every platform.
  */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "media_bwc.h"
+#include "media_stock_generated.h"
+
 typedef enum { BWC_PROFILE_NONE = 0 } BWC_PROFILE_TYPE;
 typedef enum { BWC_VCODEC_NONE = 0 } BWC_VCODEC_TYPE;
 
-typedef struct {
-    int flag;
-    int concurrent_profile;
-    int sensor_size[2];
-    int video_record_size[2];
-    int display_size[2];
-    int tv_out_size[2];
-    int fps;
-    int video_encode_codec;
-    int video_decode_codec;
-    int hw_ovl_limit;
-} MTK_SMI_BWC_MM_INFO_USER;
+static_assert(MEDIA_BWC_PROFILE_COUNT ==
+                      (int)(sizeof(media_bwc_profiles) / sizeof(media_bwc_profiles[0])),
+              "profile count matches the extracted table");
+
+/* Camera-mode argument types of the platform MMDVFS protocol, from the
+ * platform header's X-macro list. */
+enum {
+#define MEDIA_T_CAM_ARG(type, bit) MEDIA_T_CAM_##type = type,
+    MEDIA_MMDVFS_CAMERA_ARGS(MEDIA_T_CAM_ARG)
+#undef MEDIA_T_CAM_ARG
+};
 
 class BWC_SIZE {
   public:
@@ -76,8 +82,17 @@ class BWC {
     int _Profile_Get();
     int property_name_str_get(const char*, char*);
     int smi_bw_ctrl_set(BWC_PROFILE_TYPE, BWC_VCODEC_TYPE, bool);
+#ifdef MEDIA_BWC_EMI_CTRL_SET_WITH_BUFFER
+    /* The MT6757 stock library's emi_bw_ctrl_set takes a caller-supplied
+     * buffer; the MT6735 one has an internal buffer. */
+    int emi_bw_ctrl_set(BWC_PROFILE_TYPE, BWC_VCODEC_TYPE, bool, char*);
+#else
     int emi_bw_ctrl_set(BWC_PROFILE_TYPE, BWC_VCODEC_TYPE, bool);
+#endif
     int emi_ddr_type_get();
+#ifdef MEDIA_BWC_DDR_TYPE_STRING_GET
+    int emi_ddr_type_string_get(char*, int);
+#endif
 };
 
 class BWC_MONITOR {
@@ -116,6 +131,16 @@ class BWCHelper {
 
 extern "C" int mmdvfs_query(int, ...);
 extern "C" int mmdvfs_set(int, ...);
+#ifdef MEDIA_BWC_MMDVFS_V2_EXPORTS
+/* MMDVFS v2 helpers exported only by the MT6757 stock library. */
+extern "C" int mmdvfs_get_current_step(void);
+extern "C" int mmdvfs_get_current_mmclk(void);
+extern "C" int mmdvfs_get_current_mmclk_step(void);
+extern "C" int mmdvfs_platform_config(int, int);
+extern "C" int mmdvfs_resovle_step_from_cmd(int);
+extern "C" int mmdvfs_resovle_mmclk_from_cmd(int);
+extern "C" int mmdvfs_direct_mmclk_step_set(int, int, int);
+#endif
 const char* BwcProfileType_GetStr(BWC_PROFILE_TYPE);
 
 static void p2(const char* name, BWC_SIZE s) {
@@ -132,11 +157,11 @@ int main(int argc, char** argv) {
     int mq = mon.query_hwc_max_pixel();
     printf("monitor state=%d query=%d ctorstate=%d\n", ms, mq, mon.state);
 
-    for (int i = -1; i < 19; i++)
+    for (int i = -1; i < MEDIA_BWC_PROFILE_COUNT + 3; i++)
         printf("profile[%d]=%s\n", i, BwcProfileType_GetStr((BWC_PROFILE_TYPE)i));
 
     if (!strcmp(scen, "normal")) {
-        for (int i = -1; i < 17; i++) {
+        for (int i = -1; i < MEDIA_BWC_PROFILE_COUNT + 1; i++) {
             char* name = profileHelper.getName(i);
             char* emi = profileHelper.getEmiProfileStr(i);
             printf("helper[%d] smi=%d name=%s emi=%s\n", i, profileHelper.getSMIProfile(i),
@@ -203,7 +228,7 @@ int main(int argc, char** argv) {
     }
 
     if (!strcmp(scen, "change")) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < MEDIA_BWC_PROFILE_COUNT; i++) {
             printf("change %d on=%d\n", i, b.Profile_Change((BWC_PROFILE_TYPE)i, true));
             printf("change %d off=%d\n", i, b.Profile_Change((BWC_PROFILE_TYPE)i, false));
         }
@@ -213,35 +238,100 @@ int main(int argc, char** argv) {
 
     if (!strcmp(scen, "ddr")) {
         printf("ddr=%d\n", b.emi_ddr_type_get());
+#ifdef MEDIA_BWC_DDR_TYPE_STRING_GET
+        /* The MT6757 stock library exports emi_ddr_type_string_get; probe
+         * the buffer content, a small size and the NULL path. */
+        char db[128];
+        memset(db, 0, sizeof(db));
+        int r = b.emi_ddr_type_string_get(db, (int)sizeof(db));
+        printf("ddr_str=%d buf=%s\n", r, db);
+        memset(db, 0, sizeof(db));
+        r = b.emi_ddr_type_string_get(db, 8);
+        printf("ddr_str_small=%d buf=%s\n", r, db);
+        printf("ddr_str_null=%d\n", b.emi_ddr_type_string_get(nullptr, 128));
+#endif
     }
 
     if (!strcmp(scen, "ctrl")) {
-        for (int i = 0; i < 16; i++)
+        for (int i = 0; i < MEDIA_BWC_PROFILE_COUNT; i++)
             printf("smi %d=%d\n", i,
                    b.smi_bw_ctrl_set((BWC_PROFILE_TYPE)i, (BWC_VCODEC_TYPE)1, (i & 1) == 0));
-        for (int i = 0; i < 16; i++)
+#ifdef MEDIA_BWC_EMI_CTRL_SET_WITH_BUFFER
+        char eb[128];
+        for (int i = 0; i < MEDIA_BWC_PROFILE_COUNT; i++) {
+            memset(eb, 0, sizeof(eb));
+            int r = b.emi_bw_ctrl_set((BWC_PROFILE_TYPE)i, (BWC_VCODEC_TYPE)1, (i & 1) == 0, eb);
+            printf("emi %d=%d buf=%s\n", i, r, eb);
+        }
+        printf("smi bad=%d\n", b.smi_bw_ctrl_set((BWC_PROFILE_TYPE)-1, (BWC_VCODEC_TYPE)0, true));
+        memset(eb, 0, sizeof(eb));
+        printf("emi bad=%d\n",
+               b.emi_bw_ctrl_set((BWC_PROFILE_TYPE)-1, (BWC_VCODEC_TYPE)0, true, eb));
+        printf("emi nullbuf=%d\n",
+               b.emi_bw_ctrl_set((BWC_PROFILE_TYPE)0, (BWC_VCODEC_TYPE)0, true, nullptr));
+#else
+        for (int i = 0; i < MEDIA_BWC_PROFILE_COUNT; i++)
             printf("emi %d=%d\n", i,
                    b.emi_bw_ctrl_set((BWC_PROFILE_TYPE)i, (BWC_VCODEC_TYPE)1, (i & 1) == 0));
         printf("smi bad=%d\n", b.smi_bw_ctrl_set((BWC_PROFILE_TYPE)-1, (BWC_VCODEC_TYPE)0, true));
         printf("emi bad=%d\n", b.emi_bw_ctrl_set((BWC_PROFILE_TYPE)-1, (BWC_VCODEC_TYPE)0, true));
+#endif
     }
 
     if (!strcmp(scen, "mmdvfs")) {
         int r;
-        r = mmdvfs_query(7, 0, 640 * 480, 1, 30, 2, 1, 7, 1280 * 720, 8);
+        r = mmdvfs_query(7, MEDIA_MMDVFS_ARG_SENSOR_SIZE, 640 * 480, MEDIA_MMDVFS_ARG_SENSOR_FPS, 30,
+                         MEDIA_T_CAM_2, 1, MEDIA_MMDVFS_ARG_VENC_SIZE, 1280 * 720,
+                         MEDIA_MMDVFS_ARG_END);
         printf("query7=%d\n", r);
-        r = mmdvfs_query(5, 0, 0, 8);
+        r = mmdvfs_query(5, MEDIA_MMDVFS_ARG_SENSOR_SIZE, 0, MEDIA_MMDVFS_ARG_END);
         printf("query5=%d\n", r);
-        r = mmdvfs_query(15, 2, 1, 8);
+        r = mmdvfs_query(15, MEDIA_T_CAM_2, 1, MEDIA_MMDVFS_ARG_END);
         printf("query15=%d\n", r);
-        r = mmdvfs_query(9, 6, 123, 3, 1, 8);
+#ifdef MEDIA_MMDVFS_V2_MODEL
+        /* Argument type 12 is unknown to the MT6757 parse loop (its cases
+         * stop at 10); the MT6735 loop does not know type 6 either. */
+        r = mmdvfs_query(9, 12, 123, MEDIA_T_CAM_3, 1, MEDIA_MMDVFS_ARG_END);
+#else
+        r = mmdvfs_query(9, 6, 123, MEDIA_T_CAM_3, 1, MEDIA_MMDVFS_ARG_END);
+#endif
         printf("query9_bad=%d\n", r);
-        r = mmdvfs_set(9, 0, 320 * 240, 1, 30, 3, 1, 7, 320 * 240, 8);
+        r = mmdvfs_set(9, MEDIA_MMDVFS_ARG_SENSOR_SIZE, 320 * 240, MEDIA_MMDVFS_ARG_SENSOR_FPS, 30,
+                       MEDIA_T_CAM_3, 1, MEDIA_MMDVFS_ARG_VENC_SIZE, 320 * 240,
+                       MEDIA_MMDVFS_ARG_END);
         printf("set9=%d\n", r);
-        r = mmdvfs_set(8, 0, 0, 8);
+        r = mmdvfs_set(8, MEDIA_MMDVFS_ARG_SENSOR_SIZE, 0, MEDIA_MMDVFS_ARG_END);
         printf("set8=%d\n", r);
-        r = mmdvfs_query(8, 8);
+        r = mmdvfs_query(8, MEDIA_MMDVFS_ARG_END);
         printf("query8=%d\n", r);
+#ifdef MEDIA_MMDVFS_V2_MODEL
+        /* The v2 kernel refuses SET for a scenario whose concurrency bit is
+         * off (mmdvfs_mgr_v2.c handle_cmd); turn profiles 9 and 8 on
+         * through the SMI CONFIG ioctl and repeat the sets. */
+        printf("conc9=%d\n", b.smi_bw_ctrl_set((BWC_PROFILE_TYPE)9, (BWC_VCODEC_TYPE)1, true));
+        printf("conc8=%d\n", b.smi_bw_ctrl_set((BWC_PROFILE_TYPE)8, (BWC_VCODEC_TYPE)1, true));
+        r = mmdvfs_set(9, MEDIA_MMDVFS_ARG_SENSOR_SIZE, 320 * 240, MEDIA_MMDVFS_ARG_SENSOR_FPS, 30,
+                       MEDIA_T_CAM_3, 1, MEDIA_MMDVFS_ARG_VENC_SIZE, 320 * 240,
+                       MEDIA_MMDVFS_ARG_END);
+        printf("set9_conc=%d\n", r);
+        r = mmdvfs_set(8, MEDIA_MMDVFS_ARG_SENSOR_SIZE, 0, MEDIA_MMDVFS_ARG_END);
+        printf("set8_conc=%d\n", r);
+        /* Camera argument types 6-9 exist only in the MT6757 protocol. */
+        r = mmdvfs_query(9, MEDIA_T_CAM_6, 1, MEDIA_T_CAM_7, 1, MEDIA_T_CAM_8, 0, MEDIA_T_CAM_9, 1,
+                         MEDIA_MMDVFS_ARG_END);
+        printf("query9_cams=%d\n", r);
+        /* MMDVFS v2 helper exports. */
+        printf("cur_step=%d\n", mmdvfs_get_current_step());
+        printf("cur_mmclk=%d\n", mmdvfs_get_current_mmclk());
+        printf("cur_both=%d\n", mmdvfs_get_current_mmclk_step());
+        printf("resovle_step=%d\n", mmdvfs_resovle_step_from_cmd(0x1234));
+        printf("resovle_mmclk=%d\n", mmdvfs_resovle_mmclk_from_cmd(0x1234));
+        printf("plat_cfg=%d\n", mmdvfs_platform_config(1, 0));
+        printf("direct_set=%d\n", mmdvfs_direct_mmclk_step_set(1, 1, 1));
+        printf("direct_set_bad=%d\n",
+               mmdvfs_direct_mmclk_step_set(MEDIA_MMDVFS_SCEN_COUNT, 1, 1));
+        printf("cur_after=%d\n", mmdvfs_get_current_mmclk_step());
+#endif
     }
 
     if (!strcmp(scen, "helpers")) {

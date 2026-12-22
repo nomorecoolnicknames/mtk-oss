@@ -27,6 +27,7 @@ else
 fi
 
 mkdir -p "$OUT/gen"
+echo "$PLAT" >"$OUT/platform-dir"
 rm -rf "$OUT/config" "$OUT/noconfig" "$OUT/override"
 mkdir -p "$OUT/config" "$OUT/noconfig" "$OUT/override"
 for f in "$DEV"/*.conf; do
@@ -68,10 +69,18 @@ build_bwc "$OUT/libbwc.so" "$OUT/config" "$OUT/mtkoss_config.config.o"
 build_bwc "$OUT/libbwc.noconfig.so" "$OUT/noconfig" "$OUT/mtkoss_config.noconfig.o"
 build_bwc "$OUT/libbwc.override.so" "$OUT/override" "$OUT/mtkoss_config.override.o"
 
+# The differential drivers link against the phone's stock libraries (run.sh
+# selects stock or replacement at run time with LD_LIBRARY_PATH). The stock
+# libm4u/libbwc live in system/lib on the CT07 and in system/vendor/lib on
+# the Pro 7s.
+STOCKLIB=$MTKOSS_SYSROOT/system/lib
+[ -f "$STOCKLIB/libm4u.so" ] || STOCKLIB=$MTKOSS_SYSROOT/system/vendor/lib
+[ -f "$STOCKLIB/libm4u.so" ] || { echo "build.sh: no stock libm4u.so under $MTKOSS_SYSROOT" >&2; exit 2; }
+
 "$ARMCC" --so "${INC[@]}" "$HERE/emu.c" -o "$OUT/libemu.so" -Wall -Wno-unused-parameter
 "$ARMCC" "${INC[@]}" "$HERE/answers.c" -o "$OUT/answers" -lcutils -std=c11 -Wall -Werror \
     -Wno-unused-parameter
-"$ARMCC" "${INC[@]}" "$HERE/m4u_t.cpp" -o "$OUT/m4u_t" -lm4u -std=c++17 -Wall \
+"$ARMCC" "${INC[@]}" "$HERE/m4u_t.cpp" -o "$OUT/m4u_t" -L"$STOCKLIB" -lm4u -std=c++17 -Wall \
     -Wno-unused-parameter
-"$ARMCC" "${INC[@]}" "$HERE/bwc_t.cpp" -o "$OUT/bwc_t" -lbwc -std=c++17 -Wall \
+"$ARMCC" "${INC[@]}" "$HERE/bwc_t.cpp" -o "$OUT/bwc_t" -L"$STOCKLIB" -lbwc -std=c++17 -Wall \
     -Wno-unused-parameter

@@ -169,6 +169,11 @@ is already `yes`.
 - `EXT_CHIP_PWR_OFF` receives an uninitialised stock register; the kernel
   ignores the argument, and the replacement passes 0.  The differential test
   normalises that argument.
+- `EXT_CHIP_PWR_ON` is the same on both stocks: the argument register is left
+  unset (64-bit stock call sites `0xc5c`/`0x119c`, 32-bit `0xb18`/`0xb90`),
+  so the traced argument is register garbage. The replacement passes the
+  stored chip id (§36); the 64-bit device's `normalize.sed` masks the
+  argument because its garbage does not coincide with the chip id.
 - A chip id outside the accepted table is still written by the slow path and
   still aliased; only the fast-path gate checks the table.
 - The property is the only state surviving the process; no file is written.
@@ -590,6 +595,8 @@ whether the real controller accepts the stock script; SELinux labels for
 | BT transport (`bt_session.cc`, not the installed path) | one `open` | bounded 10 × 100 ms retry and `O_CLOEXEC` | avoids leaking the fd and tolerates driver-start timing |
 | launcher `srh_patch` (`launcher.c`) | copies patch info at `seq - 1` without bounds validation | rejects `seq` outside `1..count` and records larger than the set, logging and continuing | safety: the kernel copies at `seq - 1` without a bounds check (`wmt_dev.c:2155`) |
 | loader `EXT_CHIP_PWR_OFF` | uninitialised third argument | passes 0 | the kernel ignores the argument; deterministic call |
+| loader `EXT_CHIP_PWR_ON` | uninitialised third argument (both stocks leave the register unset; what appears is leftover garbage — 0x10 or a stack address on the 64-bit stock, the chip id by accident on the 32-bit one) | passes the stored chip id | the kernel ignores the argument (`wmt_detect.c`, case `COMBO_IOCTL_EXT_CHIP_PWR_ON`); deterministic call |
+| launcher patch folder without `-p` | the 64-bit stock opens an uninitialized pointer (stock bug; the `/etc/firmware` default string exists in the binary but the branch storing it is not taken) | opens `CONNECTIVITY_DEFAULT_PATCH_FOLDER` (`/etc/firmware`) | deterministic default; both opens fail ENOENT on a phone, where `/etc/firmware` does not exist, and both log `patch path cannot be opened` |
 
 ### 37. Device and platform data
 

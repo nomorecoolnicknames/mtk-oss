@@ -8,6 +8,8 @@
 #   MTKOSS_DEVICE   optional: directory under devices/ with your phone's values (default ctyon-ct07)
 #   MTKOSS_CRT_DIR  optional: directory with prebuilt bionic crt objects (crtbegin_so.o etc.)
 #                   when the tree's own out/ has none (see tools/emu/armcc)
+#   MTKOSS_CRT_DIR64 optional: the same for AArch64 (see tools/emu/armcc64); tools/emu/crt64.sh
+#                   builds the objects from the tree's bionic sources
 #   MTKOSS_KERNEL_SRC the phone's kernel tree; the audio, fm and gps tests check the emulated
 #                   kernel against it
 #   MTKOSS_KERNEL_VERSION optional: kernel line, e.g. 4.9 (default: the platform's entry in
@@ -42,5 +44,7 @@ MTKOSS_KERNEL_VERSION=${MTKOSS_KERNEL_VERSION:-$MTKOSS_KERNEL_DEFAULT}
 MTKOSS_PLATFORM_DIR=${MTKOSS_PLATFORM_DIR:-$MTKOSS_REPO/platform/$MTKOSS_FAMILY-k$MTKOSS_KERNEL_VERSION}
 [ -d "$MTKOSS_PLATFORM_DIR" ] || { echo "env.sh: no platform directory at $MTKOSS_PLATFORM_DIR" >&2; return 2 2>/dev/null || exit 2; }
 export MTKOSS_KERNEL_SRC MTKOSS_TREE MTKOSS_SYSROOT MTKOSS_PLATFORM MTKOSS_EMU MTKOSS_DEVICE MTKOSS_CRT_DIR
+export MTKOSS_CRT_DIR64
 export MTKOSS_KERNEL_VERSION MTKOSS_PLATFORM_DIR
 export ARMCC=$MTKOSS_EMU/armcc RUN32=$MTKOSS_EMU/run32
+export ARMCC64=$MTKOSS_EMU/armcc64 RUN64=$MTKOSS_EMU/run64

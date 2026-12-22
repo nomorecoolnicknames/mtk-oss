@@ -29,6 +29,10 @@ for f in "$STOCK_M4U" "$STOCK_BWC"; do
 done
 
 "$HERE/build.sh" "$OUT" || exit 1
+PLAT=$(cat "$OUT/platform-dir")
+for f in media-answers.expected media-answers.trace.pats media-ddr-types; do
+    [ -f "$PLAT/$f" ] || { echo "missing platform test data: $PLAT/$f"; exit 2; }
+done
 FAIL=0
 fail() {
     echo "FAIL $*"
@@ -44,72 +48,16 @@ cp "$OUT/libbwc.override.so" "$OUT/mods/override/libbwc.so"
 # ---- platform ABI and emulated kernel answers ------------------------------
 "$RUN32" -E LD_PRELOAD="$OUT/libemu.so" "$OUT/answers" \
     >"$OUT/answers.out" 2>"$OUT/answers.trace"
-cat >"$OUT/answers.expected" <<'EOF'
-abi m4u=0x40046700,0xc0046704,0x40046705,0x4004670a,0x4004670b,0x40046717,0x4004671a,0x4004671d
-abi m4u2=0x40046703,0x4004670e,0x4004670f,0x40046715,0x4004671b,0x4004671c
-abi bwc=0x40084f18,0xc00c4f1c,0xc0384f1d,0x401c4f58
-abi sizes m4u=28,20,24,24,20,8,51 bwc=8,12,56,28
-abi paths=/proc/m4u /dev/MTK_SMI /sys/bus/platform/drivers/mem_bw_ctrl/concurrency_scenario /sys/bus/platform/drivers/ddr_type/ddr_type
-abi ports=0,48,-1 scenarios=14,20 ovl=0xdd7c00
-m4u open=fd
-m4u alloc ret=0 mva_set=1
-m4u alloc_zero ret=-1 errno=EINVAL
-m4u alloc_fix0 ret=-1 errno=EINVAL
-m4u alloc_fix ret=0 mva=0x80000000
-m4u alloc_fix_overlap ret=-1 errno=EINVAL
-m4u cache_match ret=0
-m4u cache_mismatch ret=-1 errno=EPERM
-m4u cache_invalid_all ret=-1 errno=EPERM
-m4u dma_match ret=0
-m4u dma_mismatch ret=-1 errno=EPERM
-m4u config_port ret=0
-m4u config_mau ret=-1 errno=ENOTTY
-m4u config_tf ret=-1 errno=ENOTTY
-m4u dump_pagetable ret=-1 errno=ENOTTY
-m4u sec_init ret=-1 errno=EINVAL
-m4u unknown ret=-1 errno=ENOTTY
-m4u dealloc ret=0
-m4u dealloc_again ret=-1 errno=EINVAL
-smi open=fd
-smi config_ok ret=0
-smi config_bad ret=-1 errno=EPERM
-smi info_set ret=0
-smi info_get ret=0 sensor=640x480 ovl=0xdd7c00
-smi mmdvfs_set ret=0 cmd_ret=0
-smi mmdvfs_query_high ret=0 cmd_ret=5
-smi mmdvfs_query_low ret=0 cmd_ret=3
-smi mmdvfs_set_bad ret=0 cmd_ret=-1
-smi mmdvfs_mmsys ret=0 cmd_ret=0x77
-smi unknown ret=-1 errno=ENOTTY
-ddr open=fd read=LPDDR3_1600
-emi open=fd write=17
-prop=0
-EOF
+cp "$PLAT/media-answers.expected" "$OUT/answers.expected"
 if diff -u "$OUT/answers.expected" "$OUT/answers.out" >"$OUT/answers.diff"; then
     pass "platform ABI values and emulator answers"
 else
     fail "platform ABI or emulator answers, see $OUT/answers.diff"
 fi
-for pat in \
-    '^open /proc/m4u flags=0 -> fd=' \
-    '^M4U ioctl ALLOC port=26 va=0x1000 size=4096 .* -> mva=' \
-    '^M4U ioctl ALLOC port=26 va=0x0 size=0 -> -EINVAL$' \
-    '^M4U ioctl cmd=0x4004671b -> -ENOTTY$' \
-    '^M4U ioctl cmd=0x40046732 -> -EINVAL$' \
-    '^M4U ioctl DEALLOC port=26 mva=0x10000000 -> 0$' \
-    '^M4U ioctl DEALLOC port=26 mva=0x10000000 -> -EINVAL$' \
-    '^open /dev/MTK_SMI flags=0 -> fd=' \
-    '^SMI ioctl CONFIG scen=0 on=1 -> 0$' \
-    '^SMI ioctl CONFIG scen=14 on=1 -> -1 (EPERM)$' \
-    '^SMI ioctl INFO_GET .* ovl=14515200 -> 0$' \
-    '^SMI ioctl MMDVFS type=1 scen=8 .* -> ret=5$' \
-    '^SMI ioctl MMDVFS type=1 scen=0 .* -> ret=3$' \
-    '^SMI ioctl cmd=0x40084f99 -> -ENOTTY$' \
-    '^open /sys/bus/platform/drivers/ddr_type/ddr_type flags=0 -> fd=' \
-    '^write fd=[0-9]* len=17 data="CON_SCE_NORMAL ON" -> 17$' \
-    '^property_get "mtk.m4u.mau.enable" -> "0"$'; do
+while IFS= read -r pat; do
+    [ -n "$pat" ] || continue
     grep -q -- "$pat" "$OUT/answers.trace" || fail "emulator trace missing '$pat'"
-done
+done <"$PLAT/media-answers.trace.pats"
 
 # ---- differential runs -----------------------------------------------------
 run_one() { # prefix moddir driver scenario [qemu options...]
@@ -160,7 +108,7 @@ compare bwc_setget bwc_t setget
 compare bwc_change bwc_t change
 compare bwc_change_fail_config bwc_t change -E EMU_SMI_FAIL_CONFIG=1
 compare bwc_ddr bwc_t ddr
-for ddr in LPDDR3_1600 LPDDR2_1066 LPDDR2 DDR3 LPDDR3 mDDR HBM; do
+for ddr in $(cat "$PLAT/media-ddr-types"); do
     compare "bwc_ddr_$ddr" bwc_t ddr -E EMU_DDR_TYPE=$ddr
 done
 compare bwc_ddr_openfail bwc_t ddr -E EMU_FAIL_DDR_OPEN=1

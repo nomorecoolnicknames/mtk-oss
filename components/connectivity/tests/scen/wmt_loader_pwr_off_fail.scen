@@ -1,7 +1,7 @@
 # Same world, but the power-off reports a failure; the loader has a message for
 # that (stock) and must not print the success one.
-ioctl /dev/wmtdetect 0x80047706 -1
-ioctl /dev/wmtdetect 0x80047703 0x0321
-ioctl /dev/wmtdetect 0x80047707 -1
-ioctl /dev/wmtdetect 0x80047704 0
-ioctl /dev/wmtdetect 0x80047705 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_EXT_CHIP_PWR_ON@ -1
+ioctl /dev/wmtdetect @COMBO_IOCTL_GET_SOC_CHIP_ID@ @SOC_CHIP_ID@
+ioctl /dev/wmtdetect @COMBO_IOCTL_EXT_CHIP_PWR_OFF@ -1
+ioctl /dev/wmtdetect @COMBO_IOCTL_DO_MODULE_INIT@ 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_MODULE_CLEANUP@ 0

@@ -2,13 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare libged/libgpu_aux probe reports and emulator logs.
 
-Usage: compare.py <outdir> [aux_table]
+Usage: compare.py <outdir> <aux_table> [platform_dir]
 
 aux_table is the table produced by tools/graphics-aux-table.py from the stock
 libgpu_aux.so: one "<format> <answer>" line per tested format.
+
+platform_dir is the platform header directory (platform/<family>-k<version>).
+When given, its graphics_gpu_aux.h decides which stock libgpu_aux generation
+the rules expect: the newer generation (MTK_GPU_AUX_HAS_IS_UIPQ_FORMAT 1,
+Pro 7s) implements a real conversion path in GpuAuxDoConversionIfNeed and
+answers -1 on the probe's synthetic context, where the older generation
+(CT07) dereferences NULL and faults.
 """
 
 import os
+import re
 import sys
 
 AUX_INPUTS = {
@@ -31,6 +39,30 @@ RULES = {
 }
 for key in AUX_INPUTS:
     RULES[key] = ("BLOB_TABLE", "GpuAuxIsSupportFormat (SPEC.md §9)")
+
+
+def platform_rules(platform_dir):
+    """RULES adjusted for the stock libgpu_aux generation of the platform."""
+    rules = dict(RULES)
+    if not platform_dir:
+        return rules
+    header = os.path.join(platform_dir, "graphics_gpu_aux.h")
+    try:
+        with open(header, "r", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return rules
+    m = re.search(r"^#define\s+MTK_GPU_AUX_HAS_IS_UIPQ_FORMAT\s+(\d+)",
+                  text, re.M)
+    if m and m.group(1) == "1":
+        # Newer generation (Pro 7s stock .text:0x24ec -> 0x2884): a real
+        # conversion path (MTKGralloc::getBufferInfo) that rejects the
+        # probe's synthetic context in userspace with -1, no syscall.
+        rules["gpuaux.do_conversion_if_need.ret"] = (
+            "BLOB_ERR",
+            "stock's conversion path returns an error on the synthetic context",
+        )
+    return rules
 
 WORKER_SECTIONS = ("setup.ged_swd_create", "ged.swd_create.nonnull")
 
@@ -94,10 +126,11 @@ def is_worker_line(line):
 
 def main(argv):
     if len(argv) < 3:
-        print("usage: compare.py <outdir> <aux_table>", file=sys.stderr)
+        print("usage: compare.py <outdir> <aux_table> [platform_dir]", file=sys.stderr)
         return 2
     outdir = argv[1]
     aux_table = read_aux_table(argv[2])
+    rules = platform_rules(argv[3] if len(argv) > 3 else None)
     problems = []
     compared = 0
 
@@ -126,7 +159,7 @@ def main(argv):
         for key in bvals:
             if key == "dlopen":
                 continue
-            rule = RULES.get(key, ("EQ", ""))[0]
+            rule = rules.get(key, ("EQ", ""))[0]
             b = bvals.get(key)
             r = rvals.get(key)
             if r is None:
@@ -148,6 +181,18 @@ def main(argv):
             elif rule == "BLOB_FAULTS":
                 if not b.startswith("CRASH"):
                     problems.append("%s: %s: expected stock fault, got %s" % (lib, key, b))
+                if r != "0":
+                    problems.append("%s: %s: replacement answered %s, want 0" % (lib, key, r))
+            elif rule == "BLOB_ERR":
+                # The stock answers an error (negative) or faults; the
+                # replacement is a no-op that returns 0 (SPEC.md §9).
+                try:
+                    stock_err = int(b) < 0
+                except ValueError:
+                    stock_err = b.startswith("CRASH")
+                if not stock_err:
+                    problems.append(
+                        "%s: %s: expected stock error or fault, got %s" % (lib, key, b))
                 if r != "0":
                     problems.append("%s: %s: replacement answered %s, want 0" % (lib, key, r))
             elif rule == "LOG_RET":

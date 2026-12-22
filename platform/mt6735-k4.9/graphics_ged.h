@@ -88,6 +88,11 @@ struct ged_bridge_package {
 #define GED_LOG_BUF_NAME_LENGTH 64     // ged_bridge_id.h:90 (3.18: ged_log.h:12)
 #define GED_BRIDGE_IN_LOGBUF_SIZE 320  // ged_type.h:103 (3.18: ged_bridge.h:78)
 
+/* Largest info value the stock libged accepts in ged_query_info: 17
+ * (0x11), above it GED_ERROR_INVALID_PARAMS. Evidence: M5c stock libged.so
+ * ged_query_info .text:0x247c; its .text is byte-identical to the CT07 one. */
+#define MTK_GED_QUERY_INFO_MAX 0x11
+
 /* Bridge input/output shapes: ged_bridge_id.h:93-199. The dispatch copies
  * i32InBufferSize/i32OutBufferSize bytes and requires them to be at least
  * sizeof() the kernel struct (SET_FUNC_AND_CHECK, ged_main.c:140-148). */

@@ -1,0 +1,8 @@
+The Pro 7s stock image ships no memtrack HAL module: no memtrack.<variant>.so
+exists in any lib/hw directory (system/lib/hw, system/vendor/lib/hw and their
+64-bit counterparts; the image file list agrees). The only memtrack file is
+the AOSP client library system/lib/libmemtrack.so, which resolves the module
+by name through hw_get_module("memtrack") and finds nothing, so stock
+memtrack_proc_* report no memory. There is no stock module to replace or to
+differentially test against; the graphics tests prove the absence instead.
+Evidence: components/graphics/NOTES.md, "memtrack on the Pro 7s".

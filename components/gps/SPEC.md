@@ -862,11 +862,24 @@ Each deliberate difference from the stock binary, with its reason:
    44 and 48 and maps slot 11 to `gnss_sv_status_cb` for the 48-byte layout,
    while preserving the stock 44-byte meaning (slot 10).  Reason: required
    for the real Android 11 framework, preserves old layouts.
-2. **Zero uninitialised padding in the `0x47` message and `LOCATION.DAT`.**
-   The stock sends bytes 20..27 and 30..31 from the stack and writes the same
-   stack bytes into `/data/misc/gps/LOCATION.DAT`.  The replacement zeroes
+2. **Zero uninitialised padding in the `0x47` and `0x46` messages and
+   `LOCATION.DAT`.**  The stock sends bytes 20..27 and 30..31 of the `0x47`
+   struct from the stack and writes the same stack bytes into
+   `/data/misc/gps/LOCATION.DAT`.  The same bug class exists in the `0x46`
+   (inject_time) message: the stock `inject_time` (0x5eb1 in both the CT07
+   stock blob and the phone's own M5c HAL — the two functions are
+   byte-identical) builds the
+   message with `buff_put_int(0x46)` + `buff_put_struct(sp+0x30, 24)` +
+   `mtk_daemon_send`, copying time (sp+0x30), timeReference (sp+0x38),
+   uncertainty (sp+0x40) and four bytes at sp+0x44 that the function never
+   writes — message offsets 24..27 (struct bytes 20..23).  On the CT07 runs
+   those four bytes read as `00 00 00 00`; on the M5c run as `28 de 7f 40`
+   (leftover stack floats; the two blobs differ in 1478 `.text` bytes
+   elsewhere, so the leftovers differ).  The replacement zeroes all of
    them.  Reason: data integrity and not leaking stack contents to mnld or a
    persistent file; those bytes have no defined meaning in the protocol.
+   The differential comparison masks exactly the `0x46` message bytes 24..27
+   (`tests/run.sh` `normalize`, raw stdout kept unmodified).
 3. **Zero `ipaddr` outside the `0xe8` AGpsStatus size and the discarded
    `0xed` word.**  The stock leaves stale stack bytes outside the 8-byte
    `size` for `0xe8` and discards the trailing `0xed` word leaving ipaddr
@@ -933,3 +946,215 @@ does not dial, send messages or touch emergency calls.
    dump would document them.
 7. **Real MT6625L positioning and SELinux**: the engine, chip firmware and
    device policies are outside this component; no phone run is claimed.
+
+## 10. The M5c gps modules: two generations, and which one is whose
+
+Three artifacts matter on the M5c, and they are not the same file
+(see `devices/meizu-m5c/README.md` for the provenance rules):
+
+1. **The phone's own stock HAL** — `gps.mt6737m.so.flyme-m2016` in the
+   vendor set (md5 `f35bfca6…`; the `.flyme-*` suffix is the maintainer's
+   backup rename).  This is the blob the phone shipped with, and it is the
+   **same build family as the CT07 stock HAL**: both are 87816 bytes, their
+   string tables are identical except the module-name string
+   (`gps.mt6737t.so` vs `gps.mt6737m.so`), both have 13 NEEDED entries,
+   both export the same dynamic symbols at the same addresses, and both
+   talk to mnld over the `/data/gps_mnl/hal2mnld` + `/data/gps_mnl/mnld2hal`
+   socket pair with the same `[hal2mnld]` log formats.  This is the
+   generation this component implements (§5); the differential suite runs
+   against it and passes (NOTES.md).
+2. **The module the LOS 14.1 m5c build output and the lineage-20 m5c target
+   install** — `gps.mt6737m.so` built from the MTK `gps_hal` source drop
+   (`src/hal2mnl_interface.c`, `src/hal_mnl_interface_common.c`,
+   `src/data_coder.c`, …; `src/` byte-identical between the LOS 14.1 device
+   tree copy and the lineage-20 vendor tree copy, only the `Android.mk`
+   wiring differs).  A **different generation**: a pure marshalled-RPC
+   client for the newer mnld.  Everything in §10.1–§10.6 was read in that
+   binary (the LOS 14.1 build output's `lib/hw/gps.mt6737m.so`, md5
+   `af00cbbf…`; addresses are blob .text addresses, string addresses
+   .rodata).  No M5c code was executed against a phone.
+3. **The mnld peers** — the phone's own `mnld.flyme-m2016` +
+   `libmnl.so.flyme-m2016` (the generation-A peer set) and the plain
+   `xbin/mnld` + `lib/libmnl.so` the target installs (the generation-B peer
+   set; the sysroot carries the plain ones byte-identical to the vendor
+   set).
+
+### 10.1 Evidence of the difference
+
+The phone's own HAL (item 1) matches the CT07 column of this table in every
+row — same imports, same export surface (`HMI` plus the same 78 dynamic
+symbols at the same addresses), same 40/44-byte `GpsCallbacks` acceptance,
+same 1-byte-command protocol — which is why the suite runs against it
+unchanged.  The table contrasts that generation with the source-built
+module (item 2):
+
+| property | CT07 stock `gps.mt6737t.so` (= phone's own M5c HAL) | source-built module (LOS 14.1 output / lineage-20 target) |
+|---|---|---|
+| imports | `property_get`, `open`/`read` (files, `/dev/gps`), NMEA parsed in the HAL | **no** `open`, `read`, `write`, `property_get`, `pthread_*` at all; only sockets, epoll, logging |
+| exported symbols | `HMI` + 78 exported functions (`mtk_gps_start`, `mtk_daemon_send`, `buff_put_*`, `get_val`, …) — the identical set, at the same addresses, in the phone's own M5c HAL | `HMI`, `hal2mnl_*` (22 RPC client stubs), `mnl2hal_hdlr`, `put_*`/`get_*` marshallers, `socket_bind_udp`, `safe_sendto`/`safe_recvfrom`, `dump_*` debug printers, `gpshal_worker_thread` |
+| GpsCallbacks size | accepts 40 or 44 | **exactly 48** (`gpshal_gpscbs_save` 0x50bc: `ldr r3,[r4]; cmp r3,#48; bne` → "Bad callback, size: %zd, expected: %zd" at 0x9622) |
+| mnld protocol | 1-byte commands to `/data/gps_mnl/hal2mnld` (§5) | marshalled RPC on sockets `mtk_hal2mnl` / `mtk_mnl2hal` (§10.2) |
+| engine location | `libmnl.so` inside mnld; HAL proxies | **mnld owns everything** (NMEA, fixes, AGPS); the HAL is a pure RPC client |
+
+The plain M5c `xbin/mnld` (ELF32, API 24; the generation-B peer the target
+installs, item 3) confirms the protocol side: its strings
+include `mtk_mnl2hal`, `mnl2hal_mnld_reboot`, `mnl2hal_location`,
+`mnl2hal_gps_status`, `mnl2hal_gps_sv`, `mnl2hal_nmea`,
+`mnl2hal_gps_capabilities`, `mnl2hal_gps_measurements`.
+
+### 10.2 Socket layer
+
+- HAL→mnld: every stub ends in `safe_sendto("mtk_hal2mnl", buf, len)`
+  (string at 0x81f6, resolved from `hal2mnl_gps_init` 0x22e2-0x22ea; log tag
+  `mtk_lbs_utility` at 0x9171).  `safe_sendto` creates the sending socket per
+  call (its error strings at 0x9418/0x4e4c).
+- HAL←mnld: `create_mnl2hal_fd` (0x37e0) = `socket_bind_udp("mtk_mnl2hal")`
+  (string at 0x8b95) + `socket_set_blocking(fd, 0)`; the fd is added to the
+  HAL's epoll (`gpshal_gpscbs_save` 0x510a-0x512e).
+- `socket_bind_udp` (0x4ac8): `socket(AF_UNIX, SOCK_DGRAM, 0)`, builds a
+  110-byte `sockaddr_un` (family 1, path copied with `strlen`), `unlink(path)`,
+  `bind(fd, sa, 110)`.
+- Both paths are **relative** (no leading `/`): the sockets live in the
+  process working directory (on the phone, init's `/`).
+
+### 10.3 Message framing and marshalling
+
+Every message is `[u32 version=1][u32 cmd][args...]` in a 16384-byte buffer
+that each stub `memclr`s (`hal2mnl_gps_init` 0x2298-0x22c4); `safe_sendto`
+sends the cursor length.  `mnl2hal_hdlr` (0x313c) does
+`safe_recvfrom(fd, buf, 16384)` (0x3172) then two `get_int` (version, cmd)
+(0x318c-0x3194).  All values are little-endian at a byte cursor:
+
+| helper | address | encoding |
+|---|---|---|
+| `put_byte` | 0x4580 | 1 byte |
+| `put_short` | 0x458c | 2 bytes LE |
+| `put_int` | 0x45a2 | 4 bytes LE |
+| `put_long`/`put_double` | 0x45d8 | two `put_int` (low, high) |
+| `put_float` | 0x45f2 | 4 bytes (float bits) |
+| `put_string` | 0x45f6 | `[u8 present][u32 len incl NUL][bytes]`; NULL string is just `[u8 0]` |
+| `put_binary` | 0x4646 | `[u32 len][bytes]` |
+| `get_string` | 0x4516 | mirror: `u8` flag, then `u32 len`, returns a pointer into the buffer |
+
+### 10.4 Outgoing commands (HAL → mnld)
+
+| cmd | stub (address) | marshalled args | log string (evidence) |
+|---|---|---|---|
+| 0 | `hal2mnl_hal_reboot` 0x2204 | — | 0x81cc |
+| 101 | `hal2mnl_gps_init` 0x2294 | — | 0x8202 |
+| 102 | `hal2mnl_gps_start` 0x2324 | — | 0x8228 |
+| 103 | `hal2mnl_gps_stop` 0x23b4 | — | 0x8250 |
+| 104 | `hal2mnl_gps_cleanup` 0x2444 | — | 0x8276 |
+| 105 | `hal2mnl_gps_inject_time` 0x24d4 | `put_long` time, `put_long` timeReference, `put_int` uncertainty | 0x82a2 |
+| 106 | `hal2mnl_gps_inject_location` 0x25a4 | `put_double` lat, `put_double` lng, `put_float` accuracy | 0x8304 |
+| 107 | `hal2mnl_gps_delete_aiding_data` 0x2689 | `put_int` flags | 0x8356 |
+| 108 | `hal2mnl_gps_set_position_mode` 0x2725 | 5×`put_int`: mode, recurrence, min_interval, preferred_accuracy, preferred_time | 0x83a3 |
+| 201 | `hal2mnl_data_conn_open` 0x2859 | `put_string` apn | 0x845c |
+| 202 | `hal2mnl_data_conn_open_with_apn_ip_type` 0x28f4 | `put_string` apn, `put_int` ip_type | 0x8498 |
+| 203 | `hal2mnl_data_conn_closed` 0x29a4 | — | 0x8501 |
+| 204 | `hal2mnl_data_conn_failed` 0x2a34 | — | 0x8537 |
+| 301 | `hal2mnl_set_server` 0x2ac4 | `put_int` type, `put_string` hostname, `put_int` port | 0x856d |
+| 302 | `hal2mnl_set_ref_location` 0x2b88 | 5×`put_int`: type, mcc, mnc, lac, cid | 0x85b6 |
+| 303 | `hal2mnl_set_id` 0x2c68 | `put_int` type, `put_string` setid | 0x8611 |
+| 401 | `hal2mnl_ni_message` 0x2d1c | `put_binary` msg | 0x8647 |
+| 402 | `hal2mnl_ni_respond` 0x2dc4 | `put_int` notif_id, `put_int` user_response | 0x8679 |
+| 501 | `hal2mnl_update_network_state` 0x2e78 | 4×`put_int` + `put_string` extra_info (log lists connected, type, roaming; the 4th int is not yet mapped) | 0x86c1 |
+| 502 | `hal2mnl_update_network_availability` 0x2f48 | `put_int` available, `put_string` apn | 0x8730 |
+| 601 | `hal2mnl_set_gps_measurement` 0x2ffc | `put_int` enabled (`movw r2,#601` at 0x3048) | 0x8793 |
+| 602 | `hal2mnl_set_gps_navigation` 0x309c | `put_int` enabled | 0x87db |
+
+### 10.5 Incoming events (mnld → HAL)
+
+`mnl2hal_hdlr` dispatches on the cmd with two jump tables (`tbh` at 0x31a6 for
+cmds 101-109, at 0x323e for 301-306), direct compares for 201/202
+(0x326a-0x3272) and 1 (0x3292); anything else logs "unknown cmd=%d"
+(0x8b73, path from 0x3572).  Each case first checks a function pointer in the
+HAL context (`ldr r0,[r4,#N]; cmp r0,#0`) and logs "`<event>` is NULL" when
+absent; the event names come from those log strings:
+
+| cmd | event | ctx slot | NULL-log string (address) |
+|---|---|---|---|
+| 1 | `mnld_reboot` | +0 | 0x8865 (load at 0x32a0) |
+| 101 | `location` | +4 | 0x88ad (stub 0x369a, branch at 0x358c) |
+| 102 | `gps_status` | +8 | 0x88d1 (stub 0x3654) |
+| 103 | `gps_sv` | +12 | 0x88f7 (stub 0x35e4) |
+| 104 | `nmea` | +16 | 0x8919 (stub 0x35f2) |
+| 105 | `gps_capabilities` | +20 | 0x8939 (stub 0x3600) |
+| 106 | `gps_measurements` | +24 | 0x8965 (stub 0x3662) |
+| 107 | `gps_navigation` | +28 | 0x8991 (stub 0x3670) |
+| 108 | `gnss_measurements` | +32 | 0x89bb (stub 0x360e) |
+| 109 | `gnss_navigation` | +36 | 0x89e8 (stub 0x367e) |
+| 201 | `request_wakelock` | +40 | 0x8a13 (stub 0x3646) |
+| 202 | `release_wakelock` | +44 | 0x8a3f (inline load 0x328c) |
+| 301 | `request_utc_time` | +48 | 0x8a6b (inline load 0x3264) |
+| 302 | `request_data_conn` | +52 | 0x8a97 (stub 0x361c) |
+| 303 | `release_data_conn` | +56 | 0x8ac4 (inline load 0x34d4) |
+| 304 | `request_ni_notify` | +60 | 0x8af1 (stub 0x362a) |
+| 305 | `request_set_id` | +64 | 0x8b1e (stub 0x3638) |
+| 306 | `request_ref_loc` | +68 | 0x8b48 (stub 0x368c) |
+
+The ctx slots +4..+20 line up with the 48-byte `GpsCallbacks` field offsets
+(location_cb @4, status_cb @8, sv_status_cb @12, nmea_cb @16,
+set_capabilities_cb @20); the higher slots hold the callbacks of the
+measurement, navigation, AGps, AGpsRil and NI interfaces.  The per-event
+**payload layouts** (the `get_*` sequence and the struct each case fills)
+are **not yet mapped** — that is the main missing piece for a port.
+
+### 10.6 Init-time callback contract (source-built module)
+
+`gpshal_gpscbs_save` (0x50ac), after the size==48 check:
+
+1. logs "Use GpsCallbacks" (0x95f9) and stores the callbacks pointer;
+2. calls `set_capabilities_cb(0x41)` (0x50de-0x50e2; 0x41 =
+   SCHEDULING|MEASUREMENTS);
+3. calls the slot at offset 40 — `set_system_info_cb` in the 48-byte layout —
+   with `GnssSystemInfo {size=8, year_of_hw=2016}` built on the stack
+   (0x50e6-0x50fc; struct per gps.h `GnssSystemInfo`, "e.g. 2016");
+4. `create_mnl2hal_fd`, `epoll_create(50)`, `epoll_add_fd`;
+5. calls the slot at offset 32 — `create_thread_cb` — with
+   `("gpshal_worker_thread", gpshal_worker_thread, NULL)` (0x5130-0x5148,
+   name string at 0x9683) and stores the returned thread handle;
+6. sends the RPC `gps_init` (cmd 101).
+
+The 48-byte layout is the same one Android 11's `gps.h` defines (LOS 14.1
+already had `set_system_info_cb` and `gnss_sv_status_cb`), so the M5c stock
+HAL is framework-compatible with Android 11 unchanged — unlike the CT07
+stock, which rejects 48.
+
+### 10.7 Consequence for this component
+
+- **Against the phone's own HAL (item 1) the existing source serves.**  It
+  is the CT07 generation — the same build family, byte-identical
+  `inject_time` and interface tables — and the differential suite runs
+  against the phone's own blob and passes (NOTES.md).  One source serves
+  both phones' own stock HALs; the only observed behavioural difference
+  was the stock's own uninitialised-stack bytes in the `0x46` message
+  ("Deliberate differences" item 2), which the comparison masks.
+- **Against the source-built module (item 2) one source cannot serve
+  both**:
+  - the replacement speaks the CT07 protocol (1-byte commands to
+    `/data/gps_mnl/hal2mnld`, §5); that module's mnld expects
+    `[u32 1][u32 cmd][args]` on `mtk_hal2mnl` — different socket name and
+    framing, so the replacement's commands would be misinterpreted;
+  - the source-built module opens no files and reads no properties, so the
+    CT07 behaviours (NMEA parsing from `/dev/gps`, chip-id property,
+    `LOCATION.DAT`, `codec_sock`) have no counterpart on that path — there
+    mnld owns `/dev/gps` and the engine, and the HAL is only an RPC client.
+
+A port to the source-built module therefore means a **new RPC-client
+implementation** of this component (selected per platform, not a fork of
+the CT07 logic): the outgoing command map (§10.4) and the incoming event
+ids (§10.5) are mapped above; the per-event payload layouts and the
+callback-argument conversions are still missing.  `tests/run.sh` stops
+with a clear message when the stock module is that generation (it detects
+the `hal2mnl_gps_init` string) — that module is the MTK-source build the
+LOS trees install, not the phone's own HAL.
+
+Deploying the replacement on the lineage-20 target additionally means
+choosing the mnld generation: the target installs the generation-B plain
+`mnld`/`libmnl.so`; the phone's own generation-A pair survives only as
+`.flyme-m2016` backups in the vendor set.  Which pair works with the 4.9
+kernel GPS driver on Android 13 is **unknown** here — what would settle it
+is booting the target image with the generation-A pair.  `mnld` stays
+closed on both phones — on the M5c target it is additionally the position
+engine itself.

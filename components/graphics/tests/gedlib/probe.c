@@ -14,6 +14,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* MTK_GED_QUERY_INFO_MAX: the bound the stock libged enforces on
+ * query_info's info argument (platform graphics_ged.h). */
+#include "graphics_ged.h"
+
+/* MTK_GPU_AUX_HAS_*: which libgpu_aux exports exist on this platform
+ * (platform graphics_gpu_aux.h). */
+#include "graphics_gpu_aux.h"
+
 /* Buffer shape read by GpuAuxIsSupportFormat. */
 struct ged_fake {
     /* ANativeWindowBuffer-shaped; GuiExtAuxIsSupportFormat (libgpu_aux
@@ -48,7 +56,12 @@ static int (*f_aux_is_support)(void*);
 static void* (*f_aux_create)(unsigned, unsigned);
 static int (*f_aux_destroy)(void*);
 static int (*f_aux_prepare)(void*, void*, int, int);
+#if MTK_GPU_AUX_HAS_SET_BUFFER_CROP_SIZE
 static int (*f_aux_crop)(void*, int, int);
+#endif
+#if MTK_GPU_AUX_HAS_IS_UIPQ_FORMAT
+static int (*f_aux_is_uipq)(void*);
+#endif
 static int (*f_aux_convert)(void*);
 static int (*f_aux_idx)(void*);
 static void* (*f_aux_auxbuf)(void*);
@@ -102,6 +115,14 @@ static long c_q11(void) {
 static long c_q12(void) {
     return q(0x12, 4, 0, 0);
 }
+#if MTK_GED_QUERY_INFO_MAX >= 0x12
+/* First info value beyond the stock's accepted maximum: pins the bound.
+ * Compiled only on platforms whose enum reaches past 0x12, so the MT6735
+ * case list is unchanged. */
+static long c_qabove(void) {
+    return q(MTK_GED_QUERY_INFO_MAX + 1, 4, 0, 0);
+}
+#endif
 static long c_qnullhandle(void) {
     return q(5, 4, 1, 0);
 }
@@ -231,9 +252,28 @@ static long c_aux_prepare_null(void) {
 static long c_aux_prepare(void) {
     return f_aux_prepare(G_aux, &g_buf, 240, 320);
 }
+#if MTK_GPU_AUX_HAS_SET_BUFFER_CROP_SIZE
 static long c_aux_crop(void) {
     return f_aux_crop(G_aux, 240, 320);
 }
+#endif
+
+#if MTK_GPU_AUX_HAS_IS_UIPQ_FORMAT
+/* GpuAuxIsUIPQFormat reads the format at buffer+0x2c: 1..4 is UIPQ. */
+static long c_aux_uipq(int32_t fmt, int null_arg) {
+    g_buf.format = fmt;
+    return f_aux_is_uipq(null_arg ? NULL : &g_buf);
+}
+static long c_aux_uipq_1(void) {
+    return c_aux_uipq(1, 0);
+}
+static long c_aux_uipq_5(void) {
+    return c_aux_uipq(5, 0);
+}
+static long c_aux_uipq_null(void) {
+    return c_aux_uipq(1, 1);
+}
+#endif
 static long c_aux_convert(void) {
     return f_aux_convert(G_aux);
 }
@@ -253,6 +293,9 @@ static const struct case_t g_ged_cases[] = {
         {"ged.query_info.0xc.ret", c_qc},
         {"ged.query_info.0x11.ret", c_q11},
         {"ged.query_info.0x12.ret", c_q12},
+#if MTK_GED_QUERY_INFO_MAX >= 0x12
+        {"ged.query_info.above_max.ret", c_qabove},
+#endif
         {"ged.query_info.nullhandle.ret", c_qnullhandle},
         {"ged.query_info.nullout.ret", c_qnullout},
         {"ged.query_info.0.out", c_qout0},
@@ -294,7 +337,14 @@ static const struct case_t g_aux_cases[] = {
         /* Both NULL: the stock returns 0 without touching the buffer. */
         {"gpuaux.prepare_buffer.null.ret", c_aux_prepare_null},
         {"gpuaux.prepare_buffer.ret", c_aux_prepare},
+#if MTK_GPU_AUX_HAS_SET_BUFFER_CROP_SIZE
         {"gpuaux.set_buffer_crop_size.ret", c_aux_crop},
+#endif
+#if MTK_GPU_AUX_HAS_IS_UIPQ_FORMAT
+        {"gpuaux.is_uipq_format.1.ret", c_aux_uipq_1},
+        {"gpuaux.is_uipq_format.5.ret", c_aux_uipq_5},
+        {"gpuaux.is_uipq_format.null.ret", c_aux_uipq_null},
+#endif
         {"gpuaux.do_conversion_if_need.ret", c_aux_convert},
         {"gpuaux.destory_context.ret", c_aux_destroy},
 };
@@ -400,7 +450,12 @@ int main(int argc, char** argv) {
         f_aux_create = (void* (*)(unsigned, unsigned))Sym("GpuAuxCreateContext");
         f_aux_destroy = (int (*)(void*))Sym("GpuAuxDestoryContext");
         f_aux_prepare = (int (*)(void*, void*, int, int))Sym("GpuAuxPrepareBuffer");
+#if MTK_GPU_AUX_HAS_SET_BUFFER_CROP_SIZE
         f_aux_crop = (int (*)(void*, int, int))Sym("GpuAuxSetBufferCropSize");
+#endif
+#if MTK_GPU_AUX_HAS_IS_UIPQ_FORMAT
+        f_aux_is_uipq = (int (*)(void*))Sym("GpuAuxIsUIPQFormat");
+#endif
         f_aux_convert = (int (*)(void*))Sym("GpuAuxDoConversionIfNeed");
         f_aux_idx = (int (*)(void*))Sym("GpuAuxGetCurrentIdx");
         f_aux_auxbuf = (void* (*)(void*))Sym("GpuAuxGetCurrentAuxBuffer");

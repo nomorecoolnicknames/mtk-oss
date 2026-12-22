@@ -545,8 +545,15 @@ The device is created at `smi_common.c:1565-1573`; compat dispatch is
 
 `tools/media-extract.py` reads the static initializer of the stock
 `libbwc.so` (dynamic symbol `BWCProfile` constructor calls in `.init_array`)
-and emits `media_stock_generated.h` with the 16 profile entries; no vendor
-table or blob is committed. The device names the stock library in
+and emits `media_stock_generated.h` with the profile entries; no vendor
+table or blob is committed. The profile count comes from the exported
+`profileSetting`/`defaultProfileSetting` data symbols (16 bytes per
+`BWCProfile`), and the initializer is identified by checking that its
+constructor calls write exactly those two exported tables in order — the
+MT6735 stock library has 16 profiles, the MT6757 stock library 18, and the
+two tables can differ per entry (the MT6757 default table repeats id 7 at
+index 9, where the platform table has id 9), so the generated header carries
+per-table id and name fields. The device names the stock library in
 `BoardConfig.mk` as `MTKOSS_media_STOCK_BWC_LIB`; the build falls back to
 `$(MTKOSS_SYSROOT)/system/lib/libbwc.so`, and the tests use
 `$MTKOSS_SYSROOT`.
@@ -569,3 +576,83 @@ drivers. It checks:
   state zero fallback).
 
 Logs, traces and generated files stay under `<outdir>`; none are committed.
+
+## Part 7 — MT6757 (Meizu Pro 7s) port
+
+The same component source compiles for the MT6757 platform headers
+(`platform/mt6757-k4.4/media_m4u.h`, `media_bwc.h`); every stock ABI
+difference sits behind a capability macro defined in one platform header
+only. Stock addresses below are file offsets in the Pro 7s
+`system/vendor/lib/libbwc.so` / `libm4u.so` (Thumb, symbol value includes
+the thumb bit); kernel citations are the pristine 4.4 drop
+(`drivers/misc/mediatek/...`).
+
+### 7.1 Stock ABI differences found by the differential test
+
+| area | MT6735 stock | MT6757 stock | macro (defined on) |
+|---|---|---|---|
+| `BWC::emi_bw_ctrl_set` | 3 args, internal buffer, fsync on open failure, info log on success | 4 args `(profile, codec, on, char* buf)`: NULL buf or unmapped profile -> -1; `strcpy`+`strcat` into the caller buffer; no fsync, no success log (0x7070) | `MEDIA_BWC_EMI_CTRL_SET_WITH_BUFFER` (mt6757) |
+| DDR type read | `emi_ddr_type_get` reads the sysfs file inline | exports `emi_ddr_type_string_get(char*, int)` (0x7144): byte-at-a-time read via `__read_chk`, stops at `\n`/`\r`/short read, returns `close()`'s result; error paths return the log result; `emi_ddr_type_get` (0x71d0) parses through it, result unchecked; `Profile_Change` calls it directly | `MEDIA_BWC_DDR_TYPE_STRING_GET` (mt6757) |
+| `BWCProfile` ctor | `(int, char*, int, char*)` | `(int, const char*, int, const char*)` | `MEDIA_BWC_PROFILE_CTOR_CONST` (mt6757) |
+| `BWC::_Profile_Add`/`_Profile_Remove` | return the `__android_log_print` result (0x5c30/0x5c70 tail, plain epilogue) | return 0: the stack-canary epilogue overwrites r0 with the canary difference (0x6df0-0x6e00, 0x6e68-0x6e78) | `MEDIA_BWC_PROFILE_ADD_RETURNS_LOG` (mt6735) |
+| the seven `BWC::*_Set` wrappers | return the `set_bwc_mm_property` result | return 0: same canary epilogue discards the helper result, even on failure (SensorSize_Set 0x6a36-0x6a46, Fps_Set 0x6c36-0x6c46) | `MEDIA_BWC_SETTER_RETURNS_HELPER_RESULT` (mt6735) |
+| MMDVFS vararg protocol | types 0-7, terminator 8; camera types 2-5 | types 0-10, terminator 11; camera types 2-9 (7/8 alias IVHDR, 9 aliases STEREO); parse loop 0x7538, jump table 0x7564-0x758c | `MEDIA_MMDVFS_ARG_*` / `MEDIA_MMDVFS_CAMERA_ARGS` (both headers) |
+| MMDVFS exports | `mmdvfs_query`/`mmdvfs_set` only | adds `mmdvfs_get_current_step` (0x76f8), `mmdvfs_get_current_mmclk` (0x7702), `mmdvfs_get_current_mmclk_step` (0x7628), `mmdvfs_platform_config` (0x7710, returns 0 always — canary epilogue), `mmdvfs_resovle_step_from_cmd` (0x761c), `mmdvfs_resovle_mmclk_from_cmd` (0x7620), `mmdvfs_direct_mmclk_step_set` (0x78f8) | `MEDIA_BWC_MMDVFS_V2_EXPORTS` (mt6757) |
+| MMDVFS command struct | 28 bytes, ioctl 0x401c4f58, types SET/QUERY/MMSYS_SET | 40 bytes (adds boost_disable, ddr_type, step, venc_size), ioctl 0x40284f58, types SET/QUERY/GET/CONFIG/STEP_SET | platform header struct + `MEDIA_MMDVFS_V2_MODEL` (mt6757) |
+| `mmdvfs_query`/`mmdvfs_set` | zero cmd, camera_mode=DEFAULT before parse, type after parse; set keeps a static camera_mode across calls | identical behaviour (verified: query 0x7430 sets camera_mode=1 at 0x7462 via the post-incremented base register, type=1 at 0x747e; set 0x77e4 loads/stores the camera_mode global at 0x7816-0x782e, type=0 at 0x7838; both zero the full 40-byte cmd with NEON stores) | unchanged code |
+| `libm4u.so` exports | 61 `M4U_PORT_*` OBJECT symbols | none; adds `m4u_cache_flush_by_range(int, unsigned long, unsigned int, unsigned int)` (0x1bec) issuing DMA_OP with `M4U_DMA_FLUSH_BY_RANGE`, eDMADir left uninitialised | `MEDIA_M4U_EXPORT_PORT_CONSTANTS` (mt6735), `MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE` (mt6757) |
+| fortified syscalls | plain `read`/`write` (interposable) | `__read_chk`/`__write_chk`; the phone's libc `__write_chk` (0x50cac) tail-branches to an internal implementation that bypasses LD_PRELOAD | `MEDIA_BWC_FORTIFY_SYSCALL_WRAPPERS` (mt6757, test emulator interposes the chk variants) |
+| profile tables | 16 profiles, 32 ctor calls | 18 profiles (adds `BWCPT_VIDEO_PLAYBACK_HIGH_FPS`, `BWCPT_VIDEO_PLAYBACK_HIGH_RESOLUTION`), 36 ctor calls, const ctor mangling; default table repeats id 7 at index 9 | extracted by symbol, `tools/media-extract.py` |
+
+### 7.2 MMDVFS v2 emulated kernel model (audit)
+
+`tests/emu.c` answers the 40-byte `MTK_IOC_MMDVFS_CMD` with the v2 model
+behind `MEDIA_MMDVFS_V2_MODEL`; `tests/answers.c` probes it and
+`platform/mt6757-k4.4/media-answers.expected` holds the hand-computed
+values, which the run confirmed. Kernel evidence (pristine drop):
+
+| emulator answer | kernel evidence |
+|---|---|
+| init: every scenario voltage DEFAULT_STEP, current step = default step, mmsys clk MEDIUM, `g_mmdvfs_cmd` zeroed | `mmdvfs_mgr_v2.c:1436-1452` (mmdvfs_init), `:126` (current_mmsys_clk), `:1422-1431` (init_ddr: LPDDR3 -> is_lpddr4=0 else 1) |
+| default step: LPDDR4 -> LOW_LOW (3), else LOW (0) | `mmdvfs_get_default_step` `:201-212` (MMDVFS_O1) |
+| SET: update_cmd keeps non-zero sensor_size/fps and always camera_mode; concurrency bit missing -> ret=-1; else set_step(query, clk_query) | `mmdvfs_handle_cmd` `:1208-1221`; `mmdvfs_update_cmd` `:400-415`; concurrency mask from the SMI table `smi_common.c:1547-1566` |
+| query fills the cmd in place from the last SET cmd when sensor_size/fps are 0 and camera_mode == DEFAULT(1); VR/VSS -> get_vr_step, VR_SLOW -> get_smvr_step, ICFP -> HIGH, else default step | `mmdvfs_query` `:270-321`; `get_vr_step` O1 `:713-748`; `get_smvr_step` O1 `:767-773`; voltage enum `mtk_smi.h:71-76` |
+| get_vr_step: sensor >= 10 MP or camera_mode & (PIP\|VFB\|EIS\|STEREO) -> HIGH, else LOW; IVHDR joins the mask only on a WQHD panel | `get_vr_step` O1 `:722-748`; `MMDVFS_PIXEL_NUM_SENSOR_FULL` |
+| mmsys clk query: VR -> HIGH on >=10 MP or PIP\|STEREO, else MEDIUM; VR_SLOW/ICFP -> HIGH; else MEDIUM | `mmsys_clk_query` `:220-267` |
+| set_step: scen >= 24 -> -1; recompute final = any HIGH ? HIGH : any LOW ? LOW : any LOW_LOW ? LOW_LOW : DEFAULT_STEP; mmsys clk = final==HIGH ? HIGH : MEDIUM | `mmdvfs_set_step_with_mmsys_clk_low_low` O1 `:842-1000` (scen check `:880-884`, final `:946-971`) |
+| QUERY: rank table {1,2,-1,0} over {LOW,HIGH,DEFAULT_STEP,LOW_LOW}; current<query -> LOW2HIGH(4), > -> HIGH2LOW(3), equal -> HIGH?HIGH2HIGH(5):LOW2LOW(2) | `mmdvfs_handle_cmd` QUERY `:1225-1258` |
+| GET: ret = current_step & 0xFF \| (mmsys_clk << 8) & 0xFF00 | `:1260-1270`; field masks `mmdvfs_mgr.h:126-128` |
+| CONFIG: ret untouched; ddr_type == 0xFF -> init_ddr else is_lpddr4 = ddr_type | `:1272-1281` |
+| STEP_SET: ret = set_step(scen, step&0xFF, (step>>8)&0xFF); range check only logs | `handle_step_mmmclk_set` `:1176-1197` |
+| unknown type: ret untouched, no BUG (D1 BUGs) | `:1286-1289` default case |
+| SMI CONFIG updates the concurrency count/mask (off only when the count is non-zero) | `smi_bwc_config` `smi_common.c:1547-1565` |
+| ioctl copies the mutated cmd back to userspace | `smi_common.c:1837-1858` |
+| DMA_OP FLUSH_BY_RANGE: same buffer lookup as MAP/UNMAP (unknown mva or size/va mismatch -> raw -1), direction ignored | `m4u/2.0/m4u.c:1150-1180` (lookup), `:1239-1240` (flush ignores dir) |
+| MMDVFS ioctl number 0x40284f58 (40-byte struct) | `mtk_smi.h:178` (`_IOW('O', 88, MTK_MMDVFS_CMD)`) |
+
+Simplifications of the v2 model (all also listed in the emu.c header
+comment): `mmdvfs_notify_scenario_enter/exit` voltage effects are not
+modelled (only the SMI concurrency mask is tracked); `is_force_camera_hpm()`
+and `is_force_max_mmsys_clk()` are assumed false; the LCD resolution is FHD
+unless `EMU_MMDVFS_LCD_WQHD` is set (the Pro 7s panel is 1080x1920), so the
+get_vr_step HPM mask excludes IVHDR; the `check_if_enter_low_low` display
+limiting is not modelled; `mmdfvs_adjust_mmsys_clk_by_hopping` is modelled
+as always accepting (current_mmsys_clk follows the final step);
+`is_boost_disable` (camera monitor only) is not modelled; the mmsys clk
+request argument of set_step does not influence the modelled clock (the
+kernel recomputes it from the scenario voltages).
+
+### 7.3 Test status
+
+`components/media/tests/run.sh` passes against the Pro 7s stock blobs
+(`MTKOSS_SYSROOT` = the Pro 7s system dump, `MTKOSS_PLATFORM=mt6757`,
+`MTKOSS_DEVICE=meizu-pro7s`): the ABI probe matches
+`platform/mt6757-k4.4/media-answers.expected` and the trace patterns, and
+every driver scenario (m4u normal/openfail/allocfail/deallocfail; bwc
+normal/setget/change/ddr over seven strings/ctrl/mmdvfs/helpers plus the
+failure injections, the no-configuration build and the two config overrides)
+produces identical stdout, exit status and emulated kernel trace between
+the stock libraries and the replacement. The CT07 run still passes with
+all outputs byte-identical to the pre-port baseline. Not claimed: behaviour
+on the phone; the Binder service classes remain unimplemented on both
+platforms.

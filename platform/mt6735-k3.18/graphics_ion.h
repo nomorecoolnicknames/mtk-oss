@@ -168,4 +168,65 @@ typedef struct ion_mm_data {
 /* Error code returned by CONFIG_BUFFER after the MVA exists: mtk/ion_drv.h:45-47. */
 #define ION_ERROR_CONFIG_LOCKED 0x10000
 
+/* ---- Emulator citations and policies ------------------------------------
+ * The test emulator (components/graphics/tests/emu.c) prints these citation
+ * strings in its log lines so a log can be checked against the kernel it
+ * models; each platform header states the lines of its own kernel tree
+ * (drivers/staging/android/ion/ here). The policies describe how this
+ * kernel's ion_mm_heap.c answers, where 3.18 and 4.9 disagree. */
+
+/* Kernel line citations printed in the emulator's log lines. */
+#define ION_CITE_CACHE_SYNC_EINVAL  "ion_drv.c:131-134"   /* handle lookup fails in ion_sys_cache_sync */
+#define ION_CITE_GET_PHYS_EINVAL    "ion_drv.c:438-441"   /* handle lookup fails in ION_SYS_GET_PHYS */
+#define ION_CITE_GET_PHYS_EFAULT    "ion_mm_heap.c:348-351" /* eModuleID == -1: buffer not configured */
+#define ION_CITE_DMA_OP_DROP        "ion_drv.c:462"       /* ION_SYS_DMA_OP case drops the return */
+#define ION_CITE_SYS_CMD_EFAULT     "ion_drv.c:488-491"   /* unknown sys_cmd in ion_sys_ioctl */
+#define ION_CITE_CUSTOM_NOCASE      "ion_drv.c:506"       /* switch (cmd) in ion_custom_ioctl, no default */
+#define ION_CITE_CONFIG_EFAULT      "ion_mm_heap.c:827-830" /* CONFIG_BUFFER with handle 0 */
+#define ION_CITE_CONFIG_EINVAL      "ion_mm_heap.c:763-767" /* CONFIG_BUFFER, handle lookup fails */
+#define ION_CITE_CONFIG_NOTMM       "ion_mm_heap.c:821-825" /* CONFIG_BUFFER, not an mm/fb heap: ret 0 */
+#define ION_CITE_CONFIG_LOCKED      "ion_mm_heap.c:780-793" /* MVA set + sec/coherent change */
+#define ION_CITE_SFINFO_EFAULT      "ion_mm_heap.c:947, 986" /* SF_BUF_INFO with handle 0 (SET, GET) */
+#define ION_CITE_SFINFO_EINVAL      "ion_mm_heap.c:922, 962" /* SF_BUF_INFO, handle lookup fails (SET, GET) */
+#define ION_CITE_MM_CMD_EFAULT      "ion_mm_heap.c:990-992" /* unknown mm_cmd in ion_mm_ioctl */
+#define ION_CITE_ALLOC_LEN0         "ion.c:565"           /* ion_alloc: len == 0 */
+#define ION_CITE_ALLOC_1G           "ion.c:571"           /* ion_alloc: len > 1 GiB */
+#define ION_CITE_ALLOC_ENODEV       "ion.c:589-591"       /* ion_alloc: no heap matched */
+#define ION_CITE_REQ_NOTTY          "compat_ion.c:820"    /* unknown ioctl number */
+
+/* ION_MM_CONFIG_BUFFER reconfigure policy (ion_mm_heap.c CONFIG_BUFFER case):
+ * 3.18 writes the config only while MVA == 0; once the MVA exists a
+ * security/coherent change answers -ION_ERROR_CONFIG_LOCKED. */
+#define ION_MM_CONFIG_LOCKED_ON_RECONFIG 1
+/* 3.18 has no module_id sign check in CONFIG_BUFFER. */
+#define ION_MM_CONFIG_NEG_MODULE_EFAULT 0
+
+/* The stock libion.so of this platform probes the kernel once per process
+ * with ION_IOC_FREE(handle 0) to tell the legacy ABI from this one
+ * (-ENOTTY means legacy); it exports ion_is_legacy() and ion_query_*.
+ * The replacement reproduces that probe. */
+#define ION_CLIENT_PROBES_LEGACY_ABI 1
+
+/* The dma_type this platform's stock libion_mtk sends for
+ * ion_cache_sync_flush_all. On 3.18 it is the kernel enum value itself
+ * (kept a literal so the test scripts can read it with awk). */
+#define ION_DMA_CACHE_FLUSH_ALL_STOCK 4
+
+/* The layouts above are the 32-bit userspace ABI this header declares (the
+ * reduced compat view: no record_param in the ion_sys_data union, so the
+ * largest member is the 20-byte dma_param); a 64-bit compile sees different
+ * pointer sizes, so the sizes are pinned only for 32-bit. */
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4
+_Static_assert(sizeof(struct ion_allocation_data) == 20,
+               "k3.18 32-bit ion_allocation_data is 20 bytes");
+_Static_assert(sizeof(struct ion_sys_data) == 24,
+               "k3.18 32-bit ion_sys_data is 24 bytes (reduced compat view)");
+_Static_assert(sizeof(struct ion_mm_data) == 72,
+               "k3.18 32-bit ion_mm_data is 72 bytes");
+_Static_assert(sizeof(struct ion_mm_sf_buf_info) == 68,
+               "k3.18 32-bit sf buf info is 68 bytes");
+_Static_assert(sizeof(struct ion_mm_buf_debug_info) == 36,
+               "k3.18 32-bit debug info is 36 bytes");
+#endif
+
 #endif /* MTK_GRAPHICS_ION_H */

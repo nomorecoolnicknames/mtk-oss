@@ -97,17 +97,42 @@ for the aux-table extractor; nothing is written outside the output directory.
 - All differences with reasons are listed in `SPEC.md` §10; open questions are
   in §11.
 
-## M5c (mt6735-k4.9) state: blocked on the ion ABI
+## M5c (mt6735-k4.9) state: ported, differential tests pass
 
-Building the tests against `platform/mt6735-k4.9/graphics_ion.h` fails: the
-header declares the kernel compat layer's struct view, but the M5c 32-bit
-userspace passes differently-sized structs, and the two disagree in real
-ways (the kernel compat layer mis-reads several commands from 32-bit
-userspace on this kernel).  `M5C-ION-FINDINGS.md` holds the full evidence:
-the blob-verified userspace sizes (ion_sys_data 92, ion_mm_data 72 with the
-union at offset 4, ion_mm_sf_buf_info 68, ion_mm_buf_debug_info 36,
-ion_allocation_data 20), the five kernel-compat vs userspace disagreements,
-and the proposed platform-driven asserts.  What the emulator should model
-— the userspace layout, or the kernel's mis-reads — is an open design
-decision; until it is made, the M5c verdict for this component is blocked,
-not differing.
+The component builds for `mt6735-k4.9` without forking and the whole
+differential suite passes against the M5c stock files
+(`bash tests/run.sh <outdir>` with the M5c environment, see
+`docs/PORTING.md`): the ION contract stage (49 cases), the libion_mtk API
+comparison, every gralloc scenario, ged/gpu_aux, memtrack (with and without
+`graphics.conf`) and ui_ext all match the stock.
+
+What the port changed, all platform-driven (no per-phone offsets):
+
+- `platform/mt6735-k4.9/graphics_ion.h` declares the **32-bit userspace
+  layout** the M5c blobs were built against (ion_sys_data 92, ion_mm_data 72
+  with the union at offset 4, name[16], 4-field config_buffer_param), which
+  disagrees with the kernel compat view on this kernel line; the evidence is
+  in `M5C-ION-FINDINGS.md`. The kernel compat view stays in the header
+  comments with its `compat_ion.c` citations.
+- The emulator's log-line kernel citations and its CONFIG_BUFFER reconfigure
+  policy come from the platform header (`ION_CITE_*`,
+  `ION_MM_CONFIG_*`), so an M5c log cites the 4.9 kernel's lines and a CT07
+  log the 3.18 kernel's; the CT07 results are byte-identical to before the
+  port.
+- The legacy-ABI probe exists only where the platform's stock libion.so has
+  one (`ION_CLIENT_PROBES_LEGACY_ABI`): the M5c stock libion.so predates the
+  probe, so the replacement does not send it there.
+- `ion_cache_sync_flush_all` sends the running kernel's CACHE_FLUSH_ALL value
+  (6 on 4.9, 4 on 3.18); the M5c stock blob sends the 2016-header value 4,
+  which the 4.9 kernel reads as FLUSH_BY_RANGE — a stock vintage bug, listed
+  as a deliberate difference in `SPEC.md` §10 and normalized in the test.
+- `devices/meizu-m5c/graphics/graphics.conf` sets
+  `memtrack_ion_clients_dir = /d/ion/clients/` (the M5c stock memtrack HAL
+  uses the same `/d` alias as the CT07 one).
+- The contract probe derives its over-half-of-RAM allocation check from the
+  board RAM the emulator uses (`ram_bytes` key / platform default), so the
+  1 GiB M5c board model is checked with M5c-sized lengths while the CT07 log
+  stays byte-identical.
+
+Known model limits of the emulator on the 4.9 kernel (no test exercises
+them) are listed in `platform/mt6735-k4.9/graphics_ion.h` and `AUDIT.md`.

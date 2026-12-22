@@ -4,6 +4,16 @@
 
 /*
  * ION ABI for a 32-bit process on the MediaTek 4.9 arm64 kernel.
+ *
+ * The struct layouts below are the ones the 32-bit stock blobs were built
+ * against (the 2016 MTK userspace header), not the kernel's compat_*
+ * structs: the two disagree on this kernel line (ION_MM_DBG_NAME_LEN 16 vs
+ * 48, record_param present vs absent, 4- vs 6-field config_buffer_param),
+ * and the emulator parses the blobs' ioctl buffers, so the userspace view
+ * is the one declared here. The kernel compat view is kept in the comments
+ * of each struct with its compat_ion.c citations. See
+ * components/graphics/M5C-ION-FINDINGS.md for the evidence.
+ *
  * Line references are to the kernel tree:
  *   drivers/staging/android/uapi/ion.h
  *   drivers/staging/android/ion/compat_ion.c
@@ -155,10 +165,17 @@ struct ion_custom_data {
 #define ION_DMA_TO_DEVICE 1
 #define ION_DMA_BIDIRECTIONAL 2
 
-/* VALUE CHANGED vs 3.18: ION_MM_DBG_NAME_LEN was 16 on 3.18; on 4.9 it is 48
- * (mtk/ion_drv.h:124). This widens ion_sys_client_name_t and
- * ion_mm_buf_debug_info_t below. ION_MM_SF_BUF_INFO_LEN is unchanged. */
-#define ION_MM_DBG_NAME_LEN 48     /* mtk/ion_drv.h:124; 3.18: 16 */
+/* VALUE CHANGED vs 3.18 in the KERNEL: ION_MM_DBG_NAME_LEN is 48 in the
+ * kernel's own header (mtk/ion_drv.h:124) and in its compat structs
+ * (compat_ion.c:74-76, :105-115). The 32-bit stock blobs were nevertheless
+ * built against the 2016 userspace header, which keeps 16
+ * (libion_mtk/include/ion_drv.h:114 in the stock device tree; corroborated by
+ * libion_mtk.so!mt_ion_open strncpy'ing 15 bytes at .text:0xc50-0xc58). This
+ * header declares the layout the blobs use, because the emulator parses their
+ * ioctl buffers and the replacement must talk the same ABI; the kernel compat
+ * view is kept in the comments of each struct. ION_MM_SF_BUF_INFO_LEN is
+ * unchanged. */
+#define ION_MM_DBG_NAME_LEN 16     /* userspace header; kernel compat: 48 (mtk/ion_drv.h:124) */
 #define ION_MM_SF_BUF_INFO_LEN 16  /* mtk/ion_drv.h:125 */
 
 /* 32-bit parameter layouts: drivers/staging/android/ion/compat_ion.c.
@@ -187,8 +204,33 @@ typedef struct ion_sys_get_phys_param {
 } ion_sys_get_phys_param_t;
 
 typedef struct ion_sys_client_name {
-    char name[ION_MM_DBG_NAME_LEN];  // compat_ion.c:74-76; 3.18: name[16]
+    char name[ION_MM_DBG_NAME_LEN];  /* userspace header; kernel compat name[48] (compat_ion.c:74-76) */
 } ion_sys_client_name_t;
+
+/* Userspace record param (stock userspace header ion_drv.h:125-139,
+ * BACKTRACE_SIZE 10 at :20). The kernel compat struct has NO record_param
+ * member (compat_ion.c:82-91) and ion_sys_ioctl has no case for sys_cmd 3
+ * (ion_drv.c:507-511, "Invalid command" -EFAULT), but the blobs were built
+ * with this member in the union, so it sets the union size: 88 bytes in
+ * 32-bit, the largest member, giving ion_sys_data 4 + 88 = 92 (blob stack
+ * canaries in eight functions, e.g. libion_mtk.so!mt_ion_open
+ * sub sp,#100 / canary [sp,#92] at .text:0xc2a/0xc36). */
+#define ION_BACKTRACE_SIZE 10
+typedef struct ion_sys_record_param {
+    int32_t group_id;
+    int32_t pid;
+    uint32_t action;
+    uint32_t address_type;
+    uint32_t address;
+    uint32_t length;
+    uint32_t backtrace[ION_BACKTRACE_SIZE];
+    uint32_t backtrace_num;
+    void* handle;   /* struct ion_handle* in the userspace header */
+    void* client;   /* struct ion_client* */
+    void* buffer;   /* struct ion_buffer* */
+    void* file;     /* struct file* */
+    int32_t fd;
+} ion_sys_record_t;
 
 typedef struct ion_sys_data {
     uint32_t sys_cmd;  // compat_ion.c:82-91
@@ -197,13 +239,14 @@ typedef struct ion_sys_data {
         ion_sys_get_phys_param_t get_phys_param;      // compat_ion.c:86
         uint32_t get_client_param;                    /* compat_ion.c:78-80, :87 (struct compat_ion_sys_get_client_param { compat_uint_t client; }) */
         ion_sys_client_name_t client_name_param;      // compat_ion.c:88
+        ion_sys_record_t record_param;                /* userspace header only; not in the kernel compat union */
         ion_sys_dma_param_t dma_param;                // compat_ion.c:89
     };
 } ion_sys_data_t;
 
 typedef struct ion_mm_buf_debug_info {
     ion_user_handle_t handle;            // compat_ion.c:105-115
-    char dbg_name[ION_MM_DBG_NAME_LEN];  // compat_ion.c:110; 3.18: dbg_name[16] (struct was 36 bytes, now 68)
+    char dbg_name[ION_MM_DBG_NAME_LEN];  /* userspace 16 -> struct 36 bytes; kernel compat dbg_name[48] -> 68 (compat_ion.c:110) */
     uint32_t value1;                     // compat_ion.c:111
     uint32_t value2;                     // compat_ion.c:112
     uint32_t value3;                     // compat_ion.c:113
@@ -218,45 +261,120 @@ typedef struct ion_mm_sf_buf_info {
 typedef struct ion_mm_data {
     uint32_t mm_cmd;  // compat_ion.c:172-181
     union {
-        /* LAYOUT CHANGED vs 3.18: the 3.18 config_buffer_param was
-         * { handle, eModuleID, security, coherent } (16 bytes); on 4.9 it
-         * gains reserve_iova_start/reserve_iova_end (24 bytes,
-         * compat_ion.c:93-103; native struct mtk/ion_drv.h:163-173). The
-         * field keeps its 3.18 name eModuleID (kernel name: module_id,
+        /* Userspace config_buffer_param is the 3.18-shaped 4-field, 16-byte
+         * struct (stock userspace header ion_drv.h:153-161; every blob
+         * CONFIG_BUFFER site stores only handle/module_id/security/coherent,
+         * e.g. libMtkOmxVenc.so!configIonBuffer .text:0x8dc6-0x8de6). The
+         * kernel compat struct adds reserve_iova_start/reserve_iova_end
+         * (24 bytes, compat_ion.c:93-103; native mtk/ion_drv.h:163-173);
+         * ION_MM_CONFIG_BUFFER reads only the first four fields
+         * (ion_mm_heap.c:1252-1267), so the wider kernel view is benign there.
+         * The field keeps its 3.18 name eModuleID (kernel name: module_id,
          * compat_ion.c:98). */
         struct {
             ion_user_handle_t handle;  // compat_ion.c:95
             int32_t eModuleID;         // compat_ion.c:98 (kernel: module_id)
             uint32_t security;         // compat_ion.c:99
             uint32_t coherent;         // compat_ion.c:100
-            uint32_t reserve_iova_start; /* compat_ion.c:101; new on k4.9 */
-            uint32_t reserve_iova_end;   /* compat_ion.c:102; new on k4.9 */
         } config_buffer_param;
         ion_mm_buf_debug_info_t buf_debug_info_param;  // compat_ion.c:176
-        ion_mm_sf_buf_info_t sf_buf_info_param;        // compat_ion.c:177
-        /* New union members on k4.9 (compat_ion.c:178-179): */
-        struct {
-            uint32_t len;           /* compat_ion.c:117-123 (compat_ion_mm_pool_info) */
-            uint32_t align;
-            uint32_t heap_id_mask;
-            uint32_t flags;
-            int32_t ret;
-        } pool_info_param;
-        struct {
-            ion_user_handle_t handle;     /* compat_ion.c:158-170 (compat_ion_mm_get_iova_param, __packed) */
-            uint32_t module_id;
-            uint32_t security;
-            uint32_t coherent;
-            uint32_t reserve_iova_start;
-            uint32_t reserve_iova_end;
-            uint64_t phy_addr;
-            uint32_t len;
-        } get_phys_param;
+        ion_mm_sf_buf_info_t sf_buf_info_param;        /* compat_ion.c:177; largest userspace member (68), so ion_mm_data is 4 + 68 = 72 with the union at offset 4 (blob canaries, e.g. gralloc.mt6737m.so!gralloc_mtk_private_get_ion_sf_info sub sp,#88 / canary [sp,#84] at .text:0x4884/0x4894) */
+        /* Kernel-compat-only union members, NOT in the userspace header and
+         * not used by any stock blob: pool_info_param (compat_ion.c:117-123,
+         * :178) and get_phys_param (compat_ion.c:158-170, :179, with a
+         * uint64_t phy_addr). They are listed here as comments because the
+         * kernel compat union carries them; declaring them would change the
+         * userspace layout (a uint64_t member forces 8-byte union alignment
+         * and 80 bytes total in 32-bit). */
     };
 } ion_mm_data_t;
 
 /* Error code returned by CONFIG_BUFFER after the MVA exists:
  * mtk/ion_drv.h:67-69. Unchanged from 3.18. */
 #define ION_ERROR_CONFIG_LOCKED 0x10000
+
+/* ---- Emulator citations and policies ------------------------------------
+ * The test emulator (components/graphics/tests/emu.c) prints these citation
+ * strings in its log lines so a log can be checked against the kernel it
+ * models; this header states the lines of the 4.9 kernel tree
+ * (drivers/staging/android/ion/). The policies describe how this kernel's
+ * ion_mm_heap.c answers, where 3.18 and 4.9 disagree. */
+
+/* Kernel line citations printed in the emulator's log lines. */
+#define ION_CITE_CACHE_SYNC_EINVAL  "ion_drv.c:144-147"   /* handle lookup fails in ion_sys_cache_sync */
+#define ION_CITE_GET_PHYS_EINVAL    "ion_drv.c:478-483"   /* handle lookup fails in ION_SYS_GET_PHYS */
+#define ION_CITE_GET_PHYS_EFAULT    "ion_mm_heap.c:513-517" /* module_id == -1: buffer not configured */
+#define ION_CITE_DMA_OP_DROP        "ion_drv.c:507"       /* ION_SYS_DMA_OP case drops the return */
+#define ION_CITE_SYS_CMD_EFAULT     "ion_drv.c:509-512"   /* unknown sys_cmd in ion_sys_ioctl */
+#define ION_CITE_CUSTOM_NOCASE      "ion_drv.c:531"       /* switch (cmd) in ion_custom_ioctl, no default */
+#define ION_CITE_CONFIG_EFAULT      "ion_mm_heap.c:1209-1216" /* CONFIG_BUFFER with handle 0 */
+#define ION_CITE_CONFIG_EINVAL      "ion_mm_heap.c:1224-1228" /* CONFIG_BUFFER, handle lookup fails */
+#define ION_CITE_CONFIG_NOTMM       "ion_mm_heap.c:1311-1315" /* CONFIG_BUFFER, not an mm/fb/sec heap: ret 0 */
+#define ION_CITE_CONFIG_LOCKED      "ion_mm_heap.c:1247-1250" /* 4.9 has no locked error: the MVA gate keeps the old config */
+#define ION_CITE_CONFIG_NEG_MODULE  "ion_mm_heap.c:1240-1246" /* negative module_id on the mm heap (4.9 only) */
+#define ION_CITE_SFINFO_EFAULT      "ion_mm_heap.c:1427-1431" /* SF_BUF_INFO with handle 0 (SET/GET share the case) */
+#define ION_CITE_SFINFO_EINVAL      "ion_mm_heap.c:1438-1442" /* SF_BUF_INFO, handle lookup fails */
+#define ION_CITE_MM_CMD_EFAULT      "ion_mm_heap.c:1510-1513" /* unknown mm_cmd in ion_mm_ioctl */
+#define ION_CITE_ALLOC_LEN0         "ion.c:481-484"       /* ion_alloc: len == 0 */
+#define ION_CITE_ALLOC_1G           "ion.c:487-491"       /* ion_alloc: len > 1 GiB */
+#define ION_CITE_ALLOC_ENODEV       "ion.c:508-511"       /* ion_alloc: no heap matched */
+#define ION_CITE_REQ_NOTTY          "compat_ion.c:1046-1048" /* unknown ioctl number: -ENOIOCTLCMD, ENOTTY via vfs_ioctl */
+
+/* ION_MM_CONFIG_BUFFER reconfigure policy (ion_mm_heap.c:1207-1318):
+ * 4.9 writes the config only while MVA == 0 (mm heap :1247-1250, fb heap
+ * :1273); a later call keeps the old values and answers 0, there is no
+ * -ION_ERROR_CONFIG_LOCKED anymore. */
+#define ION_MM_CONFIG_LOCKED_ON_RECONFIG 0
+/* 4.9 answers -EFAULT for a negative module_id on the multimedia heap
+ * (ion_mm_heap.c:1240-1246); 3.18 had no such check. */
+#define ION_MM_CONFIG_NEG_MODULE_EFAULT 1
+
+/* The stock libion.so of this platform has no legacy-ABI probe: it exports
+ * neither ion_is_legacy() nor ion_query_* (AOSP dropped them with the legacy
+ * ABI), and no ION_IOC_FREE(handle 0) appears in its traces. The replacement
+ * does not probe either; ion_is_legacy() answers "modern" because this
+ * header declares the modern ABI (compat_ion.c:986 forwards ION_IOC_FREE to
+ * the native handler, which answers -EINVAL for an unknown handle, not
+ * -ENOTTY). */
+#define ION_CLIENT_PROBES_LEGACY_ABI 0
+
+/* The dma_type this platform's stock libion_mtk sends for
+ * ion_cache_sync_flush_all: 4, the CACHE_FLUSH_ALL value of the 2016
+ * userspace header the blob was built against. On this 4.9 kernel 4 means
+ * ION_DMA_FLUSH_BY_RANGE (ion_drv.h:88-95), so the stock call flushes the
+ * range of whatever handle word happens to be on its stack; the replacement
+ * sends the kernel's own CACHE_FLUSH_ALL (6). Deliberate difference,
+ * SPEC.md "Deliberate differences". */
+#define ION_DMA_CACHE_FLUSH_ALL_STOCK 4
+
+/* Known model limits of the emulator on this kernel (no test exercises
+ * them; components/graphics/AUDIT.md lists what would settle each):
+ * - ION_MM_CONFIG_BUFFER_EXT (mm_cmd 5), ION_MM_ACQ_CACHE_POOL (6) and
+ *   ION_MM_QRY_CACHE_POOL (7) exist on 4.9 (ion_drv.h:30-42, ion_mm_heap.c
+ *   :1208, :1488-1510); the emulator answers -EFAULT for them.
+ * - ION_MM_GET_IOVA/EXT (8/9) are translated by compat_ion.c:537-541 but
+ *   not implemented in ion_mm_ioctl, so the answer -EFAULT matches; the
+ *   compat copy-back of get_phys_param on error is not modelled.
+ * - The multimedia-sec heap (id 13) takes CONFIG_BUFFER and debug info on
+ *   4.9; the emulator has no such heap.
+ * - ion_alloc skips PAGE_ALIGN for the MAP_MVA heap mask (ion.c:478-479);
+ *   the emulator always aligns.
+ * - ION_SYS_SET_HANDLE_BACKTRACE is compiled out only for non-eng builds
+ *   (mtk/Makefile:28-32, CONFIG_MTK_ENG_BUILD). */
+
+/* The layouts above are the 32-bit userspace ABI; a 64-bit compile sees
+ * different pointer sizes, so the sizes are pinned only for 32-bit. */
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4
+_Static_assert(sizeof(struct ion_allocation_data) == 20,
+               "k4.9 32-bit ion_allocation_data is 20 bytes");
+_Static_assert(sizeof(struct ion_sys_data) == 92,
+               "k4.9 32-bit ion_sys_data: sys_cmd + 88-byte record_param union member");
+_Static_assert(sizeof(struct ion_mm_data) == 72,
+               "k4.9 32-bit ion_mm_data: mm_cmd + 68-byte sf_buf_info, union at offset 4");
+_Static_assert(sizeof(struct ion_mm_sf_buf_info) == 68,
+               "k4.9 32-bit sf buf info is 68 bytes");
+_Static_assert(sizeof(struct ion_mm_buf_debug_info) == 36,
+               "k4.9 32-bit debug info is 36 bytes (dbg_name[16])");
+#endif
 
 #endif /* MTK_GRAPHICS_ION_H */

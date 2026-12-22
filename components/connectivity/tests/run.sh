@@ -34,16 +34,30 @@ LAUNCHER_DONE='^\[t\] ioctl /dev/stpwmt 0x4004a007 0x1 -> 0$'
 LAUNCHER_RETRIES_DONE='retry counter:19$'
 LAUNCHER_MAIN_DONE='create pwr on thread ok$'
 
+# ELF class of a binary: byte 4 of the header, 2 = ELFCLASS64. The runner and
+# the preloaded shim must match the process bitness (the M5c ships ELF64
+# wmt_loader/6620_launcher; the reference phone ships ELF32 ones).
+is64() { [ "$(head -c 5 "$1" | tail -c 1 | od -An -tu1 | tr -d ' ')" = 2 ]; }
+
 # one <case> <binary> <scenario> <tag> [args...]
 one() {
     _o_case=$1; _o_bin=$2; _o_scen=$3; _o_tag=$4; shift 4
     _o_log="$OUT/logs/$_o_case.$_o_tag.log"
     : > "$_o_log"
-    "$RUN32" \
+    if is64 "$_o_bin"; then
+        : "${RUN64:?source tools/emu/env.sh first}"
+        _o_run=$RUN64
+        _o_pre=$OUT/fakewcn64.so
+    else
+        _o_run=$RUN32
+        _o_pre=$OUT/fakewcn.so
+    fi
+    [ -f "$_o_pre" ] || { echo "run.sh: $_o_pre was not built (see tests/build.sh)" >&2; exit 1; }
+    "$_o_run" \
         -E FWCN_ROOT="$SYS" \
         -E FWCN_LOG="$_o_log" \
         -E FWCN_SCEN="$_o_scen" \
-        -E LD_PRELOAD="$OUT/fakewcn.so" \
+        -E LD_PRELOAD="$_o_pre" \
         ${THREADS:+-E FWCN_THREADS=1} \
         ${NOSLEEP:+-E FWCN_NOSLEEP=1} \
         "$_o_bin" "$@" > "$OUT/logs/$_o_case.$_o_tag.stdout" 2>&1 &
@@ -75,6 +89,18 @@ one() {
         -e 's/ptr=0x[0-9a-f]*/ptr=ADDR/' \
         -e 's/^\(ioctl .* 0x80047707\) .*$/\1 ARG -> 0/' \
         "$_o_log" > "$OUT/logs/$_o_case.$_o_tag.norm"
+    # A device whose stock binary leaves something in the trace no kernel
+    # answer explains (register garbage in an ioctl argument the kernel
+    # ignores, an uninitialized pointer) lists its own masks in normalize.sed
+    # next to its conf files; the reference device has none, so its traces
+    # keep their exact form. The second pass runs in the C locale: stock
+    # garbage is not valid UTF-8 and must be matched byte by byte.
+    _o_devnorm="$REPO/devices/${MTKOSS_DEVICE:-ctyon-ct07}/connectivity/normalize.sed"
+    if [ -f "$_o_devnorm" ]; then
+        LC_ALL=C sed -f "$_o_devnorm" "$OUT/logs/$_o_case.$_o_tag.norm" \
+            > "$OUT/logs/$_o_case.$_o_tag.norm.2" &&
+            mv "$OUT/logs/$_o_case.$_o_tag.norm.2" "$OUT/logs/$_o_case.$_o_tag.norm"
+    fi
     if [ -n "${THREADS:-}" ]; then
         _o_n="$OUT/logs/$_o_case.$_o_tag.norm"
         { grep -v '^\[t\] ' "$_o_n"; grep '^\[t\] ' "$_o_n"; } > "$_o_n.2"
@@ -330,6 +356,18 @@ fi
 # world would let both implementations agree on the wrong thing (AUDIT.md).
 kernel_fail() { echo "FAIL kernel-world: $*"; fail=1; }
 if [ -z "${CASE:-}" ]; then
+    # The SOC chip id the emulated kernel answers, from the same platform
+    # header the replacement and the shim are built against. The extraction
+    # must yield a hex number on every platform line (a bare + in a basic
+    # regex once silently emptied an extraction like this).
+    _kw_hdr=$MTKOSS_PLATFORM_DIR/connectivity_detect.h
+    _kw_hex=$(grep -E '^[[:space:]]*#define[[:space:]]+CONNECTIVITY_WMT_SOC_CHIP_ID[[:space:]]+0[xX][0-9a-fA-F]+' \
+        "$_kw_hdr" | head -1 | grep -oE '0[xX][0-9a-fA-F]+' | head -1)
+    if [ -z "$_kw_hex" ]; then
+        echo "run.sh: cannot read CONNECTIVITY_WMT_SOC_CHIP_ID from $_kw_hdr" >&2
+        exit 2
+    fi
+    _kw_dec=$((_kw_hex))
     for who in blob new; do
         trace=$OUT/logs/launcher_sdio.$who.norm
         grep -q '^ioctl /dev/stpwmt 0x8004a01c 0x0 -> -1$' "$trace" ||
@@ -340,10 +378,13 @@ if [ -z "${CASE:-}" ]; then
             kernel_fail "launcher_sdio/$who: SET_LAUNCHER_KILL(1) was not issued once"
 
         trace=$OUT/logs/wmt_loader_soc_pwr_fail.$who.norm
-        grep -q '^ioctl /dev/wmtdetect 0x80047706 0x0 -> -1$' "$trace" ||
+        # The argument of EXT_CHIP_PWR_ON is not pinned: the kernel ignores it
+        # (wmt_detect.c, case COMBO_IOCTL_EXT_CHIP_PWR_ON) and the stock
+        # loaders leave the register unset, so what appears there is garbage.
+        grep -q '^ioctl /dev/wmtdetect 0x80047706 .* -> -1$' "$trace" ||
             kernel_fail "wmt_loader_soc_pwr_fail/$who: EXT_CHIP_PWR_ON did not get -1"
-        grep -q '^ioctl /dev/wmtdetect 0x80047703 0x0 -> 801$' "$trace" ||
-            kernel_fail "wmt_loader_soc_pwr_fail/$who: GET_SOC_CHIP_ID did not return 0x0321"
+        grep -q "^ioctl /dev/wmtdetect 0x80047703 0x0 -> $_kw_dec\$" "$trace" ||
+            kernel_fail "wmt_loader_soc_pwr_fail/$who: GET_SOC_CHIP_ID did not return $_kw_hex"
 
         trace=$OUT/logs/wmt_loader_pwr_off_fail.$who.log
         grep -q '^ioctl /dev/wmtdetect 0x80047707 .* -> -1$' "$trace" ||

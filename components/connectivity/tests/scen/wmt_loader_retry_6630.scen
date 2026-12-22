@@ -2,7 +2,7 @@
 # fails, so the round ends after one power-off and no retry is logged (stock
 # 0xa7a: the retry needs an external chip that answered with id -1).
 prop persist.mtk.wcn.combo.chipid 0x6630
-ioctl /dev/wmtdetect 0x80047706 -1
-ioctl /dev/wmtdetect 0x80047707 0
-ioctl /dev/wmtdetect 0x80047704 0
-ioctl /dev/wmtdetect 0x80047705 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_EXT_CHIP_PWR_ON@ -1
+ioctl /dev/wmtdetect @COMBO_IOCTL_EXT_CHIP_PWR_OFF@ 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_DO_MODULE_INIT@ 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_MODULE_CLEANUP@ 0

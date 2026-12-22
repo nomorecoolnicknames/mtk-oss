@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Extract the stock libbwc.so profile tables from the phone's binary.
 
-The sixteen BWC profile entries (id, name, platform SMI/EMI scenario and
-default SMI/EMI scenario) exist only inside the closed libbwc.so.  They are
-generated from the user's own copy at build or test time and never stored in
-this repository.
+The BWC profile entries (per table: id, name, platform SMI/EMI scenario and
+default SMI/EMI scenario) exist only inside the closed libbwc.so. The profile
+count comes from the exported profileSetting/defaultProfileSetting data
+symbols (16 bytes per entry), and the initializer is identified by checking
+that its BWCProfile constructor calls write exactly those two tables in
+order. The tables are generated from the user's own copy at build or test
+time and never stored in this repository.
 
     tools/media-extract.py --stock-lib /path/to/libbwc.so --out-dir OUT
     tools/media-extract.py --sysroot "$MTKOSS_SYSROOT" --out-dir OUT
@@ -34,7 +37,6 @@ from mtkoss_thumb import (
     ThumbDecoder,
 )
 
-PROFILE_COUNT = 16
 # The MT6735 stock libbwc.so mangles the BWCProfile constructor with
 # char* parameters; the MT6757 stock library uses const char* (PKc/S1).
 CTOR_NAMES = (
@@ -74,6 +76,57 @@ class Image:
 
     def read32(self, vaddr):
         return struct.unpack("<I", self.read(vaddr, 4))[0]
+
+    # Dynamic relocations that decide what a word of memory holds at load
+    # time. R_ARM_RELATIVE keeps the file content (the addend); R_ARM_GLOB_DAT
+    # and R_ARM_ABS32 take the value from the named dynamic symbol, which the
+    # file leaves zero. Without this a GOT slot read through a register
+    # resolves to 0 and every table base pointer comes out wrong.
+    R_ARM_ABS32 = 2
+    R_ARM_GLOB_DAT = 21
+    R_ARM_RELATIVE = 23
+
+    def _reloc_map(self):
+        if hasattr(self, "_relocs"):
+            return self._relocs
+        self._relocs = {}
+        dynsym = self.dynamic_symbols()
+        for secname in (".rel.dyn", ".rel.plt"):
+            section = self.elf.get_section_by_name(secname)
+            if section is None:
+                continue
+            for rel in section.iter_relocations():
+                r_type = rel["r_info_type"]
+                if r_type not in (self.R_ARM_ABS32, self.R_ARM_GLOB_DAT, self.R_ARM_RELATIVE):
+                    continue
+                name = None
+                if r_type != self.R_ARM_RELATIVE:
+                    name = dynsym.get_symbol(rel["r_info_sym"]).name
+                self._relocs[rel["r_offset"]] = (r_type, name)
+        return self._relocs
+
+    def read32_reloc(self, vaddr):
+        """The 32-bit word at vaddr as the loaded library would see it."""
+        reloc = self._reloc_map().get(vaddr)
+        try:
+            raw = self.read32(vaddr)
+        except ValueError:
+            raw = None
+        if reloc is None:
+            if raw is None:
+                raise ValueError("%s: address 0x%x is not file-backed" % (self.path, vaddr))
+            return raw
+        r_type, name = reloc
+        if r_type == self.R_ARM_RELATIVE or raw is None:
+            if raw is None:
+                raise ValueError("%s: address 0x%x is not file-backed" % (self.path, vaddr))
+            return raw
+        for sym in self.dynamic_symbols().iter_symbols():
+            if sym.name == name:
+                if r_type == self.R_ARM_GLOB_DAT:
+                    return sym["st_value"]
+                return (sym["st_value"] + raw) & 0xFFFFFFFF
+        return raw
 
     def cstring(self, vaddr):
         for start, end, offset in self.segments:
@@ -151,6 +204,12 @@ def run_ctor_calls(image, instructions, ctor_plt):
     def setreg(reg, value):
         regs[reg] = value & 0xFFFFFFFF
 
+    def read32(vaddr):
+        try:
+            return image.read32_reloc(vaddr)
+        except ValueError:
+            return 0
+
     for insn in instructions:
         regs[ARM_REG_PC] = (insn.address + 4) & ~1
         mnemonic = insn.mnemonic
@@ -195,24 +254,18 @@ def run_ctor_calls(image, instructions, ctor_plt):
             mem = ops[1].mem
             if mem.base == ARM_REG_PC:
                 literal = ((insn.address + 4) & ~3) + mem.disp
-                try:
-                    value = image.read32(literal)
-                except ValueError:
-                    value = 0
-                setreg(dst, value)
+                setreg(dst, read32(literal))
             elif mem.base == ARM_REG_SP:
                 off = mem.disp // 4
                 value = stack[off] if 0 <= off < len(stack) else 0
                 setreg(dst, value)
             else:
                 base = getreg(mem.base)
-                index = getreg(mem.index) * mem.scale if mem.index else 0
+                # mem.index is a register number; r0 is a valid index register,
+                # so test for None, not truthiness.
+                index = getreg(mem.index) * mem.scale if mem.index is not None else 0
                 addr = (base + index + mem.disp) & 0xFFFFFFFF
-                try:
-                    value = image.read32(addr)
-                except ValueError:
-                    value = 0
-                setreg(dst, value)
+                setreg(dst, read32(addr))
             continue
         if mnemonic in ("str", "str.w") and len(ops) == 2 and ops[0].type == ARM_OP_REG:
             if ops[1].type != ARM_OP_MEM or ops[1].mem.base != ARM_REG_SP:
@@ -229,6 +282,7 @@ def run_ctor_calls(image, instructions, ctor_plt):
             if target in ctor_plt:
                 calls.append(
                     (
+                        getreg(ARM_REG_R0),
                         getreg(ARM_REG_R1) & 0xFFFFFFFF,
                         getreg(ARM_REG_R2),
                         getreg(ARM_REG_R3),
@@ -240,6 +294,32 @@ def run_ctor_calls(image, instructions, ctor_plt):
     return calls
 
 
+TABLE_SYMBOLS = ("profileSetting", "defaultProfileSetting")
+PROFILE_STRUCT_SIZE = 16  # int id, char* name, int smi, char* emi
+
+
+def find_table_symbols(image):
+    """The two profile tables are exported data symbols; their sizes give the
+    profile count (16 bytes per BWCProfile)."""
+    tables = {}
+    for sym in image.dynamic_symbols().iter_symbols():
+        if sym.name in TABLE_SYMBOLS:
+            tables[sym.name] = (sym["st_value"], sym["st_size"])
+    missing = [n for n in TABLE_SYMBOLS if n not in tables]
+    if missing:
+        raise ValueError("%s: no dynamic symbol %s" % (image.path, " or ".join(missing)))
+    (plat_addr, plat_size), (def_addr, def_size) = (
+        tables["profileSetting"],
+        tables["defaultProfileSetting"],
+    )
+    if plat_size != def_size or plat_size % PROFILE_STRUCT_SIZE or plat_size == 0:
+        raise ValueError(
+            "%s: profile table sizes %d and %d are not equal multiples of %d"
+            % (image.path, plat_size, def_size, PROFILE_STRUCT_SIZE)
+        )
+    return (plat_addr, def_addr), plat_size // PROFILE_STRUCT_SIZE
+
+
 def extract_profiles(image):
     ctor_sym = image.find_symbol(CTOR_NAMES)
     ctor_targets = {ctor_sym["st_value"] & ~1}
@@ -247,6 +327,8 @@ def extract_profiles(image):
     ctor_plt = {addr for addr, name in plt.items() if name in CTOR_NAMES}
     if not ctor_plt:
         raise ValueError("%s: BWCProfile constructor is not called through .plt" % image.path)
+
+    (plat_addr, def_addr), count = find_table_symbols(image)
 
     init_array = image.section_data(".init_array")
     data = init_array.data()
@@ -262,43 +344,61 @@ def extract_profiles(image):
         except ValueError:
             continue
         calls = run_ctor_calls(image, instructions, ctor_plt)
-        if len(calls) != 2 * PROFILE_COUNT:
+        if len(calls) != 2 * count:
             continue
-        platform = calls[:PROFILE_COUNT]
-        default = calls[PROFILE_COUNT:]
-        if [c[0] for c in platform] != list(range(PROFILE_COUNT)):
-            continue
-        if [c[0] for c in default] != list(range(PROFILE_COUNT)):
-            continue
-        tables.append((platform, default))
+        # The initializer must construct profileSetting[0..count) and then
+        # defaultProfileSetting[0..count), in order, 16 bytes per entry. This
+        # identifies the right init function by the exported symbols, not by
+        # a per-phone call count or offset.
+        ok = True
+        for i, call in enumerate(calls):
+            base = plat_addr if i < count else def_addr
+            if call[0] != base + PROFILE_STRUCT_SIZE * (i % count):
+                ok = False
+                break
+        if ok:
+            tables.append(calls)
 
     if len(tables) != 1:
         raise ValueError(
-            "%s: expected one BWC profile initializer, found %d" % (image.path, len(tables))
+            "%s: expected one BWC profile initializer for %d profiles, found %d"
+            % (image.path, count, len(tables))
         )
-    platform, default = tables[0]
+    calls = tables[0]
     profiles = []
-    for i in range(PROFILE_COUNT):
-        plat_id, plat_name_addr, plat_smi, plat_emi_addr = platform[i]
-        def_id, def_name_addr, def_smi, def_emi_addr = default[i]
-        if plat_id != i or def_id != i:
-            raise ValueError("%s: profile table id mismatch at %d" % (image.path, i))
-        name = image.cstring(plat_name_addr)
-        default_name = image.cstring(def_name_addr)
-        if not name or name != default_name:
-            raise ValueError("%s: profile %d name differs or is empty" % (image.path, i))
-        plat_emi = image.cstring(plat_emi_addr) if plat_emi_addr else None
-        def_emi = image.cstring(def_emi_addr) if def_emi_addr else None
-        profiles.append(
-            {
-                "id": i,
-                "name": name,
-                "platform_smi": struct.unpack("<i", struct.pack("<I", plat_smi))[0],
-                "platform_emi": plat_emi,
-                "default_smi": struct.unpack("<i", struct.pack("<I", def_smi))[0],
-                "default_emi": def_emi,
-            }
-        )
+    for i in range(count):
+        plat = calls[i]
+        default = calls[count + i]
+        entry = {"index": i}
+        for tag, call in (("platform", plat), ("default", default)):
+            _, rec_id, name_addr, smi, emi_addr = call
+            if not 0 <= rec_id < count:
+                raise ValueError(
+                    "%s: %s table entry %d has out-of-range profile id %d"
+                    % (image.path, tag, i, rec_id)
+                )
+            try:
+                name = image.cstring(name_addr) if name_addr else None
+            except ValueError:
+                name = None
+            if not name:
+                raise ValueError(
+                    "%s: %s table entry %d has no readable name" % (image.path, tag, i)
+                )
+            emi = None
+            if emi_addr:
+                try:
+                    emi = image.cstring(emi_addr)
+                except ValueError:
+                    raise ValueError(
+                        "%s: %s table entry %d has an unreadable EMI string at 0x%x"
+                        % (image.path, tag, i, emi_addr)
+                    )
+            entry[tag + "_id"] = rec_id
+            entry[tag + "_name"] = name
+            entry[tag + "_smi"] = struct.unpack("<i", struct.pack("<I", smi))[0]
+            entry[tag + "_emi"] = emi
+        profiles.append(entry)
     return profiles
 
 
@@ -327,10 +427,12 @@ def emit_header(profiles):
         "#define MTKOSS_MEDIA_STOCK_GENERATED_H",
         "",
         "struct media_bwc_profile {",
-        "    int id;",
-        "    const char *name;",
+        "    int platform_id;",
+        "    const char *platform_name;",
         "    int platform_smi;",
         "    const char *platform_emi;",
+        "    int default_id;",
+        "    const char *default_name;",
         "    int default_smi;",
         "    const char *default_emi;",
         "};",
@@ -339,12 +441,14 @@ def emit_header(profiles):
     ]
     for p in profiles:
         lines.append(
-            "    {%d, %s, %d, %s, %d, %s},"
+            "    {%d, %s, %d, %s, %d, %s, %d, %s},"
             % (
-                p["id"],
-                c_string(p["name"]),
+                p["platform_id"],
+                c_string(p["platform_name"]),
                 p["platform_smi"],
                 c_string(p["platform_emi"]),
+                p["default_id"],
+                c_string(p["default_name"]),
                 p["default_smi"],
                 c_string(p["default_emi"]),
             )

@@ -1,0 +1,8 @@
+#!/bin/bash
+# Run a 64-bit Android program against your phone's system tree under qemu-aarch64.
+#   run64 [qemu options, e.g. -strace or -E VAR=x] program args...
+# The contract is run32's, for ELF64 AArch64 binaries: the sysroot provides the
+# ELF interpreter and the libraries, and LD_LIBRARY_PATH points at the 64-bit
+# library directories.
+exec qemu-aarch64 -L "${MTKOSS_SYSROOT:?source tools/emu/env.sh first}" \
+    -E LD_LIBRARY_PATH=/system/lib64:/system/vendor/lib64 "$@"

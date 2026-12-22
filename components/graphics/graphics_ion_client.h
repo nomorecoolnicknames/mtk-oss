@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+/* Platform export set beyond the common core (graphics_ion_exports.h). */
+#include "graphics_ion_exports.h"
+
 typedef int32_t ion_user_handle_t;
 
 int ion_open(void);
@@ -31,6 +34,14 @@ int ion_munmap(int fd, void* addr, size_t length);
 int ion_share_close(int fd, int share_fd);
 int ion_custom_ioctl(int fd, unsigned int cmd, void* arg);
 int ion_cache_sync_flush_all(int fd);
+#if MTK_ION_HAS_FLUSH_RANGE
+int ion_cache_sync_flush_range(int fd);
+int ion_cache_sync_flush_range_va(int fd, void* start, size_t size);
+#endif
+#if MTK_ION_HAS_ALLOC_CAMERA
+int ion_alloc_camera(int fd, size_t len, size_t align, unsigned int flags,
+                     ion_user_handle_t* handle);
+#endif
 int ion_dma_map_area(int fd, ion_user_handle_t handle, int dir);
 int ion_dma_unmap_area(int fd, ion_user_handle_t handle, int dir);
 int ion_dma_map_area_va(int fd, void* start, size_t size, int dir);

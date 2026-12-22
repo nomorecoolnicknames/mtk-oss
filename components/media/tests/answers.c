@@ -37,22 +37,39 @@ MEDIA_STATIC_ASSERT(sizeof(M4U_DMA_STRUCT) == 24, "M4U_DMA_STRUCT");
 MEDIA_STATIC_ASSERT(sizeof(M4U_PORT_STRUCT) == 24, "M4U_PORT_STRUCT");
 MEDIA_STATIC_ASSERT(sizeof(M4U_MAU_STRUCT) == 20, "M4U_MAU_STRUCT");
 MEDIA_STATIC_ASSERT(sizeof(M4U_TF_STRUCT) == 8, "M4U_TF_STRUCT");
+#ifdef MEDIA_M4U_EXPORT_PORT_CONSTANTS
 MEDIA_STATIC_ASSERT(sizeof(struct m4u_port_array) == 51, "m4u_port_array");
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL0 == 0, "port ovl0");
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_UNKNOWN == 48, "port unknown");
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL1 == -1, "stock -1 port");
+#else
+MEDIA_STATIC_ASSERT(sizeof(struct m4u_port_array) == 71, "m4u_port_array");
+MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL0 == 0, "port ovl0");
+MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_UNKNOWN == 71, "port unknown");
+MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL1 == 46, "mt6757 ovl1 port");
+#endif
 
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_SMI_BWC_CONFIG == 0x40084f18, "SMI_BWC_CONFIG");
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_SMI_BWC_INFO_SET == 0xc00c4f1c, "SMI_BWC_INFO_SET");
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_SMI_BWC_INFO_GET == 0xc0384f1d, "SMI_BWC_INFO_GET");
+#ifdef MEDIA_MMDVFS_V2_MODEL
+MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_MMDVFS_CMD == 0x40284f58, "MMDVFS_CMD");
+#else
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_MMDVFS_CMD == 0x401c4f58, "MMDVFS_CMD");
+#endif
 MEDIA_STATIC_ASSERT(sizeof(MTK_SMI_BWC_CONFIG) == 8, "MTK_SMI_BWC_CONFIG");
 MEDIA_STATIC_ASSERT(sizeof(MTK_SMI_BWC_INFO_SET) == 12, "MTK_SMI_BWC_INFO_SET");
 MEDIA_STATIC_ASSERT(sizeof(MTK_SMI_BWC_MM_INFO) == 56, "MTK_SMI_BWC_MM_INFO");
 MEDIA_STATIC_ASSERT(sizeof(MTK_SMI_BWC_MM_INFO_USER) == 56, "MTK_SMI_BWC_MM_INFO_USER");
+#ifdef MEDIA_MMDVFS_V2_MODEL
+MEDIA_STATIC_ASSERT(sizeof(MTK_MMDVFS_CMD) == 40, "MTK_MMDVFS_CMD");
+MEDIA_STATIC_ASSERT(MEDIA_SMI_BWC_SCEN_CNT == 18, "scenario count");
+MEDIA_STATIC_ASSERT(MEDIA_MMDVFS_SCEN_COUNT == 24, "MMDVFS scenario count");
+#else
 MEDIA_STATIC_ASSERT(sizeof(MTK_MMDVFS_CMD) == 28, "MTK_MMDVFS_CMD");
 MEDIA_STATIC_ASSERT(MEDIA_SMI_BWC_SCEN_CNT == 14, "scenario count");
 MEDIA_STATIC_ASSERT(MEDIA_MMDVFS_SCEN_COUNT == 20, "MMDVFS scenario count");
+#endif
 MEDIA_STATIC_ASSERT(MEDIA_BWC_DEFAULT_HW_OVL_LIMIT == 0xdd7c00, "hw_ovl_limit");
 
 extern int property_get(const char* key, char* value, const char* default_value);
@@ -165,6 +182,16 @@ int main(void) {
     errno = 0;
     r = ioctl(mfd, MEDIA_M4U_T_DMA_OP, &dma);
     printf("m4u dma_mismatch ret=%d errno=%s\n", r, errname(errno));
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+    dma.eDMAType = M4U_DMA_FLUSH_BY_RANGE;
+    dma.mva = mva;
+    r = ioctl(mfd, MEDIA_M4U_T_DMA_OP, &dma);
+    printf("m4u dma_flush_match ret=%d\n", r);
+    dma.mva = mva + 0x1000u;
+    errno = 0;
+    r = ioctl(mfd, MEDIA_M4U_T_DMA_OP, &dma);
+    printf("m4u dma_flush_mismatch ret=%d errno=%s\n", r, errname(errno));
+#endif
 
     M4U_PORT_STRUCT port;
     memset(&port, 0, sizeof(port));
@@ -230,6 +257,95 @@ int main(void) {
     printf("smi info_get ret=%d sensor=%dx%d ovl=0x%x\n", r, info.sensor_size[0],
            info.sensor_size[1], info.hw_ovl_limit);
 
+#ifdef MEDIA_MMDVFS_V2_MODEL
+    /* v2 probe sequence, hand-computed against mmdvfs_mgr_v2.c. State when
+     * this runs: the earlier "smi config_ok" probe turned scenario NORMAL
+     * on (concurrency bit 0), the emulated ddr_type file answers
+     * LPDDR4_2667 (is_lpddr4=1, default step LOW_LOW), all
+     * scen_voltage[] = DEFAULT_STEP, current_step = LOW_LOW,
+     * mmsys clk = MEDIUM. */
+    MTK_MMDVFS_CMD cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;      /* concurrency bit 0 set */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_NORMAL;
+    cmd.sensor_size = 307200;
+    cmd.sensor_fps = 30;
+    cmd.camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_set ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;      /* VR not on: concurrency */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_VR;
+    cmd.camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_set_noconc ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    cfg.scenario = MEDIA_SMI_BWC_SCEN_VR;      /* turn VR on */
+    cfg.b_on_off = 1;
+    r = ioctl(sfd, MEDIA_BWC_IOC_SMI_BWC_CONFIG, &cfg);
+    printf("smi config_vr_on ret=%d\n", r);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;      /* query fills 307200@30 */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_VR;
+    cmd.camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_set_vr ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_GET;
+    cmd.ret = 0x77;                            /* must be overwritten */
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_get ret=%d cmd_ret=0x%x\n", r, cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_QUERY;    /* VR now LOW: LOW2LOW */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_VR;
+    cmd.camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_query_vr ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_QUERY;    /* ICFP HIGH vs LOW */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_ICFP;
+    cmd.camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_query_icfp ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_CONFIG;   /* ret untouched */
+    cmd.boost_disable = 1;
+    cmd.ddr_type = 0;                          /* LPDDR3: is_lpddr4 = 0 */
+    cmd.ret = 0x77;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_config ret=%d cmd_ret=0x%x\n", r, cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_QUERY;    /* default step now LOW */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_NORMAL;
+    cmd.camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_query_normal ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_STEP_SET; /* VR to HIGH/HIGH */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_VR;
+    cmd.step = 0x0101;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_step_set ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_GET;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_get_high ret=%d cmd_ret=0x%x\n", r, cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_STEP_SET; /* scen >= 24: -1 */
+    cmd.scen = (MTK_SMI_BWC_SCEN)MEDIA_MMDVFS_SCEN_COUNT;
+    cmd.step = 0x0101;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_step_set_bad ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;      /* scen 18 not concurrent */
+    cmd.scen = MEDIA_SMI_BWC_SCEN_CNT;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_set_bad ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = 9;                              /* unknown: ret untouched */
+    cmd.ret = 0x77;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_invalid ret=%d cmd_ret=0x%x\n", r, cmd.ret);
+#else
     MTK_MMDVFS_CMD cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;
@@ -263,6 +379,7 @@ int main(void) {
     cmd.ret = 0x77;
     r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
     printf("smi mmdvfs_mmsys ret=%d cmd_ret=0x%x\n", r, cmd.ret);
+#endif
     errno = 0;
     r = ioctl(sfd, 0x40084f99, &info);
     printf("smi unknown ret=%d errno=%s\n", r, errname(errno));

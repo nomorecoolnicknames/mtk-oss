@@ -6,11 +6,11 @@
 prop service.wcn.driver.ready yes
 prop persist.mtk.wcn.combo.chipid 0x0337
 prop ro.build.type user
-ioctl /dev/stpwmt 0x8004a016 0x6735      # WMT_QUERY_CHIPID, mtk_wcn_wmt_chipid_query()
-ioctl /dev/stpwmt 0x4004a004 0           # SET_PATCH_NAME, wmt_lib_set_patch_name()
-ioctl /dev/stpwmt 0x4004a005 0           # SET_STP_MODE, wmt_lib_set_hif()
-ioctl /dev/stpwmt 0x4004a018 0           # WMT_COREDUMP_CTRL
-ioctl /dev/stpwmt 0x4004a00d 0           # SET_LAUNCHER_KILL
-ioctl /dev/stpwmt 0x8004a01c -1          # GET_APO_FLAG: not in this kernel
-ioctl /dev/stpwmt 0x4004a007 0           # LPBK_POWER_CTRL(1), func_on(LPBK)
+ioctl /dev/stpwmt @WMT_IOCTL_WMT_QUERY_CHIPID@ 0x6735      # WMT_QUERY_CHIPID, mtk_wcn_wmt_chipid_query()
+ioctl /dev/stpwmt @WMT_IOCTL_SET_PATCH_NAME@ 0           # SET_PATCH_NAME, wmt_lib_set_patch_name()
+ioctl /dev/stpwmt @WMT_IOCTL_SET_STP_MODE@ 0           # SET_STP_MODE, wmt_lib_set_hif()
+ioctl /dev/stpwmt @WMT_IOCTL_WMT_COREDUMP_CTRL@ 0           # WMT_COREDUMP_CTRL
+ioctl /dev/stpwmt @WMT_IOCTL_SET_LAUNCHER_KILL@ 0           # SET_LAUNCHER_KILL
+ioctl /dev/stpwmt @WMT_IOCTL_GET_APO_FLAG@ -1          # GET_APO_FLAG: not in this kernel
+ioctl /dev/stpwmt @WMT_IOCTL_LPBK_POWER_CTRL@ 0           # LPBK_POWER_CTRL(1), func_on(LPBK)
 poll /dev/stpwmt timeout

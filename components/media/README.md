@@ -1,13 +1,20 @@
 # media
 
 Open replacements for the closed MediaTek media libraries `libm4u.so` and
-`libbwc.so` on MT6735/MT6737 phones with the 3.18 kernel:
+`libbwc.so` on MT6735/MT6737 phones with the 3.18 kernel and on MT6757
+phones with the 4.4 kernel (Meizu Pro 7s):
 
 - `src/m4u.cpp` + `src/m4u.h` — `libm4u.so`: the `MTKM4UDrv` C++ class, the
   exported `M4U_PORT_*` constants and the `/proc/m4u` ioctl wrapper;
 - `src/bwc.cpp` — `libbwc.so`: the bandwidth-control C++ API, the SMI/EMI
   sysfs writes, the stock profile tables and the `mmdvfs_query`/`mmdvfs_set`
   parser.
+
+One source builds for both platforms: the stock ABI differences are behind
+capability macros in the platform headers (`platform/mt6735-k3.18/media_*.h`,
+`platform/mt6757-k4.4/media_*.h`); SPEC.md part 7 lists them with the stock
+addresses and audits the MT6757 MMDVFS v2 kernel model of the test emulator.
+The differential test passes against the stock blobs of both phones.
 
 `SPEC.md` has the merged description of both blobs: interfaces, structures,
 kernel evidence, deliberate differences, emulated kernel answers and open

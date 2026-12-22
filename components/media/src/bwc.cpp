@@ -126,7 +126,11 @@ class BWCProfile {
     char* m_name;
 
     BWCProfile();
+#ifdef MEDIA_BWC_PROFILE_CTOR_CONST
+    BWCProfile(int profile, const char* name, int smi, const char* emi);
+#else
     BWCProfile(int profile, char* name, int smi, char* emi);
+#endif
     int getBwcProfile();
     int getSMIProfile();
     char* getEmiProfileStr();
@@ -135,8 +139,13 @@ class BWCProfile {
 
 BWCProfile::BWCProfile() : m_profile(0), m_smi(0), m_emi(nullptr), m_name(nullptr) {}
 
+#ifdef MEDIA_BWC_PROFILE_CTOR_CONST
+BWCProfile::BWCProfile(int profile, const char* name, int smi, const char* emi)
+    : m_profile(profile), m_smi(smi), m_emi((char*)emi), m_name((char*)name) {}
+#else
 BWCProfile::BWCProfile(int profile, char* name, int smi, char* emi)
     : m_profile(profile), m_smi(smi), m_emi(emi), m_name(name) {}
+#endif
 
 int BWCProfile::getBwcProfile() {
     return m_profile;
@@ -258,29 +267,29 @@ char* BWCProfileHelper::getName(int profile) {
     return m_default->getName(profile);
 }
 
-/* Global objects exported by the stock library. */
-BWCProfile profileSetting[16];
-BWCProfile defaultProfileSetting[16];
+/* Global objects exported by the stock library. The table sizes come from
+ * the generated header (the stock library's exported profileSetting /
+ * defaultProfileSetting symbol sizes). */
+BWCProfile profileSetting[MEDIA_BWC_PROFILE_COUNT];
+BWCProfile defaultProfileSetting[MEDIA_BWC_PROFILE_COUNT];
 BWCProfileAdapter profileAdaptor;
 BWCProfileAdapter defaultProfileAdaptor;
 BWCProfileHelper profileHelper;
-int total_bwc_profiles = 16;
-int total_default_bwc_profiles = 16;
-
-static_assert(MEDIA_BWC_PROFILE_COUNT == 16, "stock profile table has 16 entries");
+int total_bwc_profiles = MEDIA_BWC_PROFILE_COUNT;
+int total_default_bwc_profiles = MEDIA_BWC_PROFILE_COUNT;
 
 struct BWCProfileInit {
     BWCProfileInit() {
         for (int i = 0; i < MEDIA_BWC_PROFILE_COUNT; i++) {
             const struct media_bwc_profile* p = &media_bwc_profiles[i];
-            profileSetting[i].m_profile = p->id;
+            profileSetting[i].m_profile = p->platform_id;
             profileSetting[i].m_smi = p->platform_smi;
             profileSetting[i].m_emi = (char*)p->platform_emi;
-            profileSetting[i].m_name = (char*)p->name;
-            defaultProfileSetting[i].m_profile = p->id;
+            profileSetting[i].m_name = (char*)p->platform_name;
+            defaultProfileSetting[i].m_profile = p->default_id;
             defaultProfileSetting[i].m_smi = p->default_smi;
             defaultProfileSetting[i].m_emi = (char*)p->default_emi;
-            defaultProfileSetting[i].m_name = (char*)p->name;
+            defaultProfileSetting[i].m_name = (char*)p->default_name;
         }
         profileAdaptor.init(profileSetting, total_bwc_profiles);
         defaultProfileAdaptor.init(defaultProfileSetting, total_default_bwc_profiles);
@@ -482,7 +491,14 @@ class BWC {
     int _Profile_Get();
     int property_name_str_get(const char* name, char* out);
     int smi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool on);
+#ifdef MEDIA_BWC_EMI_CTRL_SET_WITH_BUFFER
+    int emi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool on, char* buf);
+#else
     int emi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool on);
+#endif
+#ifdef MEDIA_BWC_DDR_TYPE_STRING_GET
+    int emi_ddr_type_string_get(char* buf, int size);
+#endif
     int emi_ddr_type_get();
     int modem_speed_profile_set(MODEM_SPEED_PROFILE profile);
 };
@@ -493,6 +509,22 @@ int BWC::Profile_Change(BWC_PROFILE_TYPE profile, bool enable) {
     BWCHelper helper;
     helper.get_bwc_mm_property(&info);
 
+#ifdef MEDIA_BWC_DDR_TYPE_STRING_GET
+    /* MT6757 stock flow (stock libbwc.so Profile_Change at 0x68f0): the DDR
+     * type is read through emi_ddr_type_string_get into a zeroed buffer
+     * (the value is only logged), the codec comes straight from
+     * info.video_encode_codec, and emi_bw_ctrl_set builds its command in a
+     * caller-supplied zeroed buffer. There is no BWC_SETTING copy and no
+     * DumpInfo call. The smi/emi return values only gate log lines. */
+    char ddr_buf[128];
+    char emi_buf[128];
+    memset(ddr_buf, 0, sizeof(ddr_buf));
+    memset(emi_buf, 0, sizeof(emi_buf));
+    emi_ddr_type_string_get(ddr_buf, (int)sizeof(ddr_buf));
+    BWC_VCODEC_TYPE codec = (BWC_VCODEC_TYPE)info.video_encode_codec;
+    smi_bw_ctrl_set(profile, codec, enable);
+    emi_bw_ctrl_set(profile, codec, enable, emi_buf);
+#else
     BWC_SETTING setting;
     memcpy(&setting, &info.sensor_size[0], sizeof(setting));
     setting.DumpInfo();
@@ -503,6 +535,7 @@ int BWC::Profile_Change(BWC_PROFILE_TYPE profile, bool enable) {
 
     smi_bw_ctrl_set(profile, (BWC_VCODEC_TYPE)setting.venc_codec_type, enable);
     emi_bw_ctrl_set(profile, (BWC_VCODEC_TYPE)setting.venc_codec_type, enable);
+#endif
 
     if (enable)
         helper.profile_add(&info, profile);
@@ -517,9 +550,23 @@ int BWC::Profile_Change(BWC_PROFILE_TYPE profile, bool enable) {
     return 0;
 }
 
+/* Return value of the BWC::*_Set wrappers. The MT6735 stock library
+ * returns the BWCHelper::set_bwc_mm_property result; the MT6757 stock
+ * wrappers discard it — their stack-canary epilogue overwrites r0 with the
+ * canary difference, so they return 0 even when the property set fails
+ * (stock SensorSize_Set 0x6a36-0x6a46, Fps_Set 0x6c36-0x6c46). */
+static int setter_return(BWCHelper& helper, int property, int value1, int value2) {
+#ifdef MEDIA_BWC_SETTER_RETURNS_HELPER_RESULT
+    return helper.set_bwc_mm_property(property, value1, value2);
+#else
+    helper.set_bwc_mm_property(property, value1, value2);
+    return 0;
+#endif
+}
+
 int BWC::SensorSize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_SENSOR_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_SENSOR_SIZE, size.width, size.height);
 }
 
 BWC_SIZE BWC::SensorSize_Get() {
@@ -536,8 +583,7 @@ BWC_SIZE BWC::SensorSize_Get() {
 
 int BWC::VideoRecordSize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_VIDEO_RECORD_SIZE, size.width,
-                                      size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_VIDEO_RECORD_SIZE, size.width, size.height);
 }
 
 BWC_SIZE BWC::VideoRecordSize_Get() {
@@ -554,7 +600,7 @@ BWC_SIZE BWC::VideoRecordSize_Get() {
 
 int BWC::DisplaySize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_DISP_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_DISP_SIZE, size.width, size.height);
 }
 
 BWC_SIZE BWC::DisplaySize_Get() {
@@ -571,7 +617,7 @@ BWC_SIZE BWC::DisplaySize_Get() {
 
 int BWC::TvOutSize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_TV_OUT_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_TV_OUT_SIZE, size.width, size.height);
 }
 
 BWC_SIZE BWC::TvOutSize_Get() {
@@ -588,7 +634,7 @@ BWC_SIZE BWC::TvOutSize_Get() {
 
 int BWC::Fps_Set(int fps) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_FPS, fps, 0);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_FPS, fps, 0);
 }
 
 int BWC::Fps_Get() {
@@ -601,7 +647,7 @@ int BWC::Fps_Get() {
 
 int BWC::VideoEncodeCodec_Set(BWC_VCODEC_TYPE codec) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_VIDEO_ENCODE_CODEC, (int)codec, 0);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_VIDEO_ENCODE_CODEC, (int)codec, 0);
 }
 
 int BWC::VideoEncodeCodec_Get() {
@@ -614,7 +660,7 @@ int BWC::VideoEncodeCodec_Get() {
 
 int BWC::VideoDecodeCodec_Set(BWC_VCODEC_TYPE codec) {
     BWCHelper helper;
-    return helper.set_bwc_mm_property(MEDIA_SMI_BWC_INFO_VIDEO_DECODE_CODEC, (int)codec, 0);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_VIDEO_DECODE_CODEC, (int)codec, 0);
 }
 
 int BWC::VideoDecodeCodec_Get() {
@@ -639,10 +685,19 @@ int BWC::_Profile_Add(BWC_PROFILE_TYPE profile) {
     BWCHelper helper;
     helper.get_bwc_mm_property(&info);
     helper.profile_add(&info, profile);
+#ifdef MEDIA_BWC_PROFILE_ADD_RETURNS_LOG
     return __android_log_print(
             ANDROID_LOG_INFO, nullptr,
             "[BWC INFO](%lu): BWC::_Profile_Add should not be used outside BWC lib\n",
             (unsigned long)gettid());
+#else
+    /* MT6757 stock (0x6dec-0x6e00): the log result is overwritten by the
+     * stack-canary epilogue, which leaves the canary difference (0) in r0. */
+    __android_log_print(ANDROID_LOG_INFO, nullptr,
+                        "[BWC INFO](%lu): BWC::_Profile_Add should not be used outside BWC lib\n",
+                        (unsigned long)gettid());
+    return 0;
+#endif
 }
 
 int BWC::_Profile_Remove(BWC_PROFILE_TYPE profile) {
@@ -651,10 +706,18 @@ int BWC::_Profile_Remove(BWC_PROFILE_TYPE profile) {
     BWCHelper helper;
     helper.get_bwc_mm_property(&info);
     helper.profile_remove(&info, profile);
+#ifdef MEDIA_BWC_PROFILE_ADD_RETURNS_LOG
     return __android_log_print(
             ANDROID_LOG_INFO, nullptr,
             "[BWC INFO](%lu): BWC::_Profile_Remove should not be used outside BWC lib\n",
             (unsigned long)gettid());
+#else
+    /* MT6757 stock (0x6e64-0x6e78): same canary epilogue, returns 0. */
+    __android_log_print(ANDROID_LOG_INFO, nullptr,
+                        "[BWC INFO](%lu): BWC::_Profile_Remove should not be used outside BWC lib\n",
+                        (unsigned long)gettid());
+    return 0;
+#endif
 }
 
 int BWC::_Profile_Get() {
@@ -721,6 +784,36 @@ int BWC::smi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool o
     return 0;
 }
 
+#ifdef MEDIA_BWC_EMI_CTRL_SET_WITH_BUFFER
+/* MT6757 stock (libbwc.so 0x7070): the caller supplies the command buffer.
+ * A NULL buffer or an unmapped profile returns -1; the sysfs open failure
+ * path has no fsync and the success path has no info log, both unlike the
+ * MT6735 stock library. The log strings are the stock ones (tag "BWC");
+ * they are not observable in the differential test. */
+int BWC::emi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool on, char* buf) {
+    (void)codec;
+    if (!buf) {
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "String hanlder is unavailable\n");
+        return -1;
+    }
+    char* emi = profileHelper.getEmiProfileStr((int)profile);
+    if (!emi) {
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "Invalid profile_type = %d\n", (int)profile);
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "emi_ctrl_str_generate failed!\n");
+        return -1;
+    }
+    strcpy(buf, emi);
+    strcat(buf, on ? " ON" : " OFF");
+    int fd = open(MEDIA_BWC_EMI_SCENARIO_PATH, O_WRONLY);
+    if (fd == -1) {
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "fail to open mem_bw_ctrl driver file\n");
+        return -1;
+    }
+    (void)write(fd, buf, strlen(buf));
+    close(fd);
+    return 0;
+}
+#else
 int BWC::emi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool on) {
     (void)codec;
     char* emi = profileHelper.getEmiProfileStr((int)profile);
@@ -760,8 +853,42 @@ int BWC::emi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool o
     close(fd);
     return 0;
 }
+#endif /* MEDIA_BWC_EMI_CTRL_SET_WITH_BUFFER */
+
+#ifdef MEDIA_BWC_DDR_TYPE_STRING_GET
+/* MT6757 stock (libbwc.so 0x7144): reads at most size-1 bytes one at a
+ * time into the caller's buffer, stops at a newline, a carriage return or
+ * a short read, NUL-terminates at the stop position and returns close()'s
+ * result. The error paths return the log call's result, the only value the
+ * stock library has at hand there. */
+int BWC::emi_ddr_type_string_get(char* buf, int size) {
+    if (!buf)
+        return __android_log_print(ANDROID_LOG_ERROR, "BWC", "String hanlder is unavailable\n");
+    int fd = open(MEDIA_BWC_DDR_TYPE_PATH, O_RDONLY);
+    if (fd == -1)
+        return __android_log_print(ANDROID_LOG_ERROR, "BWC",
+                                   "fail to open ddr_type_file driver file\n");
+    int idx = 0;
+    while (idx < size - 1) {
+        if (read(fd, buf + idx, 1) < 1) break;
+        if (buf[idx] == '\n' || buf[idx] == '\r') break;
+        idx++;
+    }
+    buf[idx] = 0;
+    return close(fd);
+}
+#endif /* MEDIA_BWC_DDR_TYPE_STRING_GET */
 
 int BWC::emi_ddr_type_get() {
+    char buf[128];
+#ifdef MEDIA_BWC_DDR_TYPE_STRING_GET
+    /* MT6757 stock (0x71d0): the parse reads through
+     * emi_ddr_type_string_get and does not check its result; on open
+     * failure the buffer stays zeroed and the strncmp chain below returns
+     * -1. */
+    memset(buf, 0, sizeof(buf));
+    emi_ddr_type_string_get(buf, (int)sizeof(buf));
+#else
     int fd = open(MEDIA_BWC_DDR_TYPE_PATH, O_RDONLY);
     if (fd == -1) {
         __android_log_print(ANDROID_LOG_ERROR, nullptr,
@@ -773,7 +900,6 @@ int BWC::emi_ddr_type_get() {
         fsync(1);
         return -1;
     }
-    char buf[128];
     int n = 0;
     while (n < 127) {
         char c;
@@ -786,6 +912,7 @@ int BWC::emi_ddr_type_get() {
     __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): Read DDR type string:%s\n",
                         (unsigned long)gettid(), buf);
     close(fd);
+#endif /* MEDIA_BWC_DDR_TYPE_STRING_GET */
     if (!strncmp(buf, "LPDDR2", 128)) return 0;
     if (!strncmp(buf, "DDR3", 128)) return 1;
     if (!strncmp(buf, "LPDDR3", 128)) return 2;
@@ -851,34 +978,25 @@ static int g_camera_mode = MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT;
 static void parse_mmdvfs_args(va_list& ap, MTK_MMDVFS_CMD* cmd) {
     for (;;) {
         int type = va_arg(ap, int);
-        if (type == 8) break;
+        if (type == MEDIA_MMDVFS_ARG_END) break;
         int val = va_arg(ap, int);
         switch (type) {
-            case 0:
+            case MEDIA_MMDVFS_ARG_SENSOR_SIZE:
                 cmd->sensor_size = (unsigned int)val;
                 break;
-            case 1:
+            case MEDIA_MMDVFS_ARG_SENSOR_FPS:
                 cmd->sensor_fps = (unsigned int)val;
                 break;
-            case 2:
-                cmd->camera_mode &= ~MEDIA_MMDVFS_CAMERA_MODE_FLAG_PIP;
-                if (val) cmd->camera_mode |= MEDIA_MMDVFS_CAMERA_MODE_FLAG_PIP;
-                break;
-            case 3:
-                cmd->camera_mode &= ~MEDIA_MMDVFS_CAMERA_MODE_FLAG_VFB;
-                if (val) cmd->camera_mode |= MEDIA_MMDVFS_CAMERA_MODE_FLAG_VFB;
-                break;
-            case 4:
-                cmd->camera_mode &= ~MEDIA_MMDVFS_CAMERA_MODE_FLAG_EIS_2_0;
-                if (val) cmd->camera_mode |= MEDIA_MMDVFS_CAMERA_MODE_FLAG_EIS_2_0;
-                break;
-            case 5:
-                cmd->camera_mode &= ~MEDIA_MMDVFS_CAMERA_MODE_FLAG_IVHDR;
-                if (val) cmd->camera_mode |= MEDIA_MMDVFS_CAMERA_MODE_FLAG_IVHDR;
-                break;
-            case 7:
+            case MEDIA_MMDVFS_ARG_VENC_SIZE:
                 cmd->venc_size = (unsigned int)val;
                 break;
+#define MEDIA_MMDVFS_CAMERA_CASE(arg, bit) \
+    case arg: \
+        cmd->camera_mode &= ~(bit); \
+        if (val) cmd->camera_mode |= (bit); \
+        break;
+            MEDIA_MMDVFS_CAMERA_ARGS(MEDIA_MMDVFS_CAMERA_CASE)
+#undef MEDIA_MMDVFS_CAMERA_CASE
             default:
                 __android_log_print(ANDROID_LOG_ERROR, nullptr,
                                     "[BWC E](%lu): %s(): %s@%d: unknown parameter %d\n",
@@ -948,3 +1066,87 @@ extern "C" int mmdvfs_set(int profile, ...) {
     }
     return (int)cmd.ret;
 }
+
+#ifdef MEDIA_BWC_MMDVFS_V2_EXPORTS
+/* MMDVFS v2 helpers exported by the MT6757 stock library (SPEC.md part 2,
+ * stock libbwc.so 0x761c-0x7a00). All of them share the g_bwc_fd / ioctl
+ * pattern of mmdvfs_query/mmdvfs_set. */
+
+extern "C" int mmdvfs_get_current_mmclk_step(void) {
+    MTK_MMDVFS_CMD cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_GET;
+    if (g_bwc_fd == -1) g_bwc_fd = open(MEDIA_BWC_SMI_DEVICE, O_RDONLY);
+    if (ioctl(g_bwc_fd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd) < 0) {
+        int e = errno;
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "MTK_IOC_MMDVFS_CMD failed.:%s\n",
+                            strerror(e));
+        close(g_bwc_fd);
+        g_bwc_fd = -1;
+    }
+    /* The stock library returns cmd.ret on both paths (0x76b8 loads it
+     * after the failure branch rejoins). */
+    return (int)cmd.ret;
+}
+
+extern "C" int mmdvfs_get_current_step(void) {
+    /* stock 0x76f8: uxtb of mmdvfs_get_current_mmclk_step(). */
+    return (int)(unsigned char)mmdvfs_get_current_mmclk_step();
+}
+
+extern "C" int mmdvfs_get_current_mmclk(void) {
+    /* stock 0x7702: ubfx(r0, 8, 8) of mmdvfs_get_current_mmclk_step(). */
+    return (int)(((unsigned int)mmdvfs_get_current_mmclk_step() >> MEDIA_MMDVFS_STEP_FIELD_LEN) &
+                 MEDIA_MMDVFS_STEP_FIELD_MASK);
+}
+
+extern "C" int mmdvfs_resovle_step_from_cmd(int cmd) {
+    /* stock 0x761c: uxtb of the argument. */
+    return (int)(unsigned char)cmd;
+}
+
+extern "C" int mmdvfs_resovle_mmclk_from_cmd(int cmd) {
+    /* stock 0x7620: ubfx(r0, 8, 8) of the argument. */
+    return (int)(((unsigned int)cmd >> MEDIA_MMDVFS_STEP_FIELD_LEN) & MEDIA_MMDVFS_STEP_FIELD_MASK);
+}
+
+extern "C" int mmdvfs_platform_config(int boost_disable, int ddr_type) {
+    MTK_MMDVFS_CMD cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_CONFIG;
+    cmd.boost_disable = (unsigned int)boost_disable;
+    cmd.ddr_type = (unsigned int)ddr_type;
+    if (g_bwc_fd == -1) g_bwc_fd = open(MEDIA_BWC_SMI_DEVICE, O_RDONLY);
+    if (ioctl(g_bwc_fd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd) < 0) {
+        int e = errno;
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "MTK_IOC_MMDVFS_CMD failed.:%s\n",
+                            strerror(e));
+        close(g_bwc_fd);
+        g_bwc_fd = -1;
+    }
+    /* The stock library never loads cmd.ret on this path; the observed
+     * return value is 0 on both the success and the ioctl-failure path
+     * (stock 0x77a6-0x77b6 leaves the stack-canary difference in r0). */
+    return 0;
+}
+
+extern "C" int mmdvfs_direct_mmclk_step_set(int scen, int step, int mmclk) {
+    MTK_MMDVFS_CMD cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_STEP_SET;
+    cmd.scen = (MTK_SMI_BWC_SCEN)scen;
+    /* stock 0x7950-0x7956: step field = (arg1 & 0xff) | ((arg2 & 0xff) << 8). */
+    cmd.step = ((unsigned int)step & MEDIA_MMDVFS_STEP_FIELD_MASK) |
+               (((unsigned int)mmclk & MEDIA_MMDVFS_STEP_FIELD_MASK) << MEDIA_MMDVFS_STEP_FIELD_LEN);
+    if (g_bwc_fd == -1) g_bwc_fd = open(MEDIA_BWC_SMI_DEVICE, O_RDONLY);
+    if (ioctl(g_bwc_fd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd) < 0) {
+        int e = errno;
+        __android_log_print(ANDROID_LOG_ERROR, "BWC", "MTK_IOC_MMDVFS_CMD failed.:%s\n",
+                            strerror(e));
+        close(g_bwc_fd);
+        g_bwc_fd = -1;
+        return -1;
+    }
+    return (int)cmd.ret;
+}
+#endif /* MEDIA_BWC_MMDVFS_V2_EXPORTS */

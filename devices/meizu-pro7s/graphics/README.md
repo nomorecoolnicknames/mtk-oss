@@ -1,22 +1,21 @@
 # Meizu Pro 7s graphics configuration
 
 Platform headers: `platform/mt6757-k4.4/graphics_ion.h`, `graphics_ged.h`,
-`graphics_fb.h`, `graphics_defaults.h`, `graphics_memtrack.h` (kernel
-citations in each header).
+`graphics_fb.h`, `graphics_defaults.h`, `graphics_memtrack.h`,
+`graphics_ui_ext.h`, `graphics_gpu_aux.h`, plus the marker file
+`graphics-no-memtrack-hal` (kernel citations in each header).
 
-Status: **partly ported**. The platform headers are done. Missing before
-this component can be enabled on the Pro 7s:
-
-1. **gralloc half-plane registers.** The MT6757 display engine has
-   different register layouts than the MT6735; the gralloc source needs
-   the MT6757 values cited from the kernel.
-
-2. **Component source changes.** The gralloc, libged, libion_mtk,
-   memtrack, gralloc_extra, ui_ext and gpu_aux sources have not been
-   checked against the MT6757 kernel ABI.
-
-3. **Differential test.** `components/graphics/tests/run.sh` has not been
-   run against the Pro 7s stock blobs.
+Status: **partly ported**. `components/graphics/tests/run.sh` runs against
+the Pro 7s stock blobs. Passing differential tests: ION (emulator contract
+and libion_mtk api), libged, libui_ext, libgpu_aux. memtrack: the Pro 7s
+stock image has no memtrack HAL module at all; the test proves the absence
+instead of comparing. Not matching yet: **gralloc** — the Pro 7s stock
+`gralloc.mt6757.so` is a newer generation than the CT07 one (ashmem
+shared-attribute region per handle, secure HWC heap allocations, different
+handle layout and allocation size rules), so every gralloc scenario still
+differs. Evidence and what would settle it:
+`components/graphics/NOTES.md` ("gralloc on the Pro 7s"). The component is
+not enabled for the Pro 7s until gralloc matches.
 
 Key kernel ABI differences (all cited in the platform headers):
 

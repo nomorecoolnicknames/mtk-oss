@@ -1,5 +1,15 @@
 # M5c (kernel 4.9) — 32-bit userspace compat ion struct sizes: findings & evidence
 
+> **Resolution (round 2):** the design question this document left open —
+> userspace layout vs the kernel compat mis-reads — was decided in favour of
+> the **userspace layout**: `platform/mt6735-k4.9/graphics_ion.h` now declares
+> the blob view (sizes below), the kernel compat view lives in its comments,
+> and the emulator parses the blobs' buffers with it. The full differential
+> suite passes against the M5c stock with that choice; see `README.md`
+> ("M5c state"), `AUDIT.md` and `SPEC.md` §10. The flush-all enum mismatch
+> (`CACHE_FLUSH_ALL` 4 in the blob vs 6 in the 4.9 kernel) is handled as a
+> documented deliberate difference, not by matching the blob.
+
 Read-only diagnosis for mtk-oss (branch k49). Purpose: make the `_Static_assert`s in
 `components/graphics/tests/emu.c:26-30` platform-driven. No files were edited, nothing
 committed, no test suites run, no network used.

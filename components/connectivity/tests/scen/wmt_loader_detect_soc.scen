@@ -1,8 +1,10 @@
 # wmt_loader: no usable property.  On this kernel the power-on request is a
 # stub that fails (-1), so the loader takes its "power on failed" branch and
-# asks for the SOC id, which is 0x0321 on CONFIG_ARCH_MT6735.
-ioctl /dev/wmtdetect 0x80047706 -1
-ioctl /dev/wmtdetect 0x80047703 0x0321
-ioctl /dev/wmtdetect 0x80047707 0
-ioctl /dev/wmtdetect 0x80047704 0
-ioctl /dev/wmtdetect 0x80047705 0
+# asks for the SOC id.  The answer is the platform's CONNECTIVITY_WMT_SOC_CHIP_ID
+# (platform/*/connectivity_detect.h, cited to the kernel's PLATFORM_SOC_CHIP
+# selection), written @SOC_CHIP_ID@ so the same scenario serves every platform.
+ioctl /dev/wmtdetect @COMBO_IOCTL_EXT_CHIP_PWR_ON@ -1
+ioctl /dev/wmtdetect @COMBO_IOCTL_GET_SOC_CHIP_ID@ @SOC_CHIP_ID@
+ioctl /dev/wmtdetect @COMBO_IOCTL_EXT_CHIP_PWR_OFF@ 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_DO_MODULE_INIT@ 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_MODULE_CLEANUP@ 0

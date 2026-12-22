@@ -16,6 +16,17 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* Board data only, not ABI: the contract's over-half-of-RAM allocation check
+ * needs the board RAM the emulator's heap limit uses (see
+ * contract_ram_bytes()). The ABI structures below stay an independent copy. */
+#include "graphics_config.h"
+#include "graphics_defaults.h"
+#include "mtkoss_config.h"
+
+/* Capability macros only (which exports the platform's stock libion_mtk.so
+ * has); the ABI copies below stay independent of the platform header. */
+#include "graphics_ion_exports.h"
+
 /* ---- the kernel ABI a 32-bit process uses ------------------------------
  * uapi/ion.h for the four that are the same width in both ABIs, and
  * compat_ion.c:26-130 for the three the kernel translates. The ioctl number
@@ -131,6 +142,19 @@ static void check64(const char* what, unsigned long got, unsigned long want) {
 
     if (!ok) g_fail++;
     printf("CONTRACT %-46s got=0x%lx want=0x%lx %s\n", what, got, want, ok ? "PASS" : "FAIL");
+}
+
+/* The board RAM the emulator's multimedia-heap limit uses, from the same
+ * sources in the same order as tests/emu.c: the EMU_RAM override (bytes),
+ * then the ram_bytes configuration key, then the platform default. */
+static unsigned long long contract_ram_bytes(void) {
+    const char* e = getenv("EMU_RAM");
+    struct mtkoss_config* cfg;
+
+    if (e) return strtoull(e, 0, 0);
+    cfg = mtkoss_config_load(GRAPHICS_CONFIG_NAME);
+    return (unsigned long long)mtkoss_config_int(cfg, GRAPHICS_CFG_RAM_BYTES,
+                                                 (long)MTK_GRAPHICS_DEFAULT_RAM_BYTES);
 }
 
 /* ---- part A: the emulated device against the kernel -------------------- */
@@ -275,14 +299,31 @@ static void contract(void) {
     d.len = 1024u * 1024u * 1024u + 1;
     d.heap_id_mask = ION_HEAP_MULTIMEDIA_MASK;
     check("ALLOC len=1G+1", call_alloc(fd, &d), -EINVAL);
-    memset(&d, 0, sizeof(d));
-    d.len = 1024u * 1024u * 1024u;
-    d.heap_id_mask = ION_HEAP_MULTIMEDIA_MASK;
-    check("ALLOC len=1G exactly (over half of 512 MiB)", call_alloc(fd, &d), -ENOMEM);
-    memset(&d, 0, sizeof(d));
-    d.len = 300u * 1024u * 1024u;
-    d.heap_id_mask = ION_HEAP_MULTIMEDIA_MASK;
-    check("ALLOC len=300M (over half of 512 MiB)", call_alloc(fd, &d), -ENOMEM);
+    /* The multimedia heap refuses an allocation larger than half of the
+     * board RAM (ion_mm_heap.c: 3.18 :180-181, 4.9 :277-281, -ENOMEM). The
+     * board RAM comes from contract_ram_bytes(), so the check follows the
+     * board model instead of hardcoding one phone's RAM. The over-half
+     * length is ram * 300 / 512: over half on any board, and exactly
+     * 300 MiB on the 512 MiB reference board, which keeps that board's
+     * contract log byte-identical. */
+    {
+        unsigned long long ram = contract_ram_bytes();
+        unsigned long long over = ram * 300u / 512u;
+        char name[128];
+
+        snprintf(name, sizeof(name), "ALLOC len=1G exactly (over half of %llu MiB)", ram >> 20);
+        memset(&d, 0, sizeof(d));
+        d.len = 1024u * 1024u * 1024u;
+        d.heap_id_mask = ION_HEAP_MULTIMEDIA_MASK;
+        check(name, call_alloc(fd, &d),
+              (1024ull * 1024u * 1024u > ram / 2) ? -ENOMEM : 0);
+        snprintf(name, sizeof(name), "ALLOC len=%lluM (over half of %llu MiB)", over >> 20,
+                 ram >> 20);
+        memset(&d, 0, sizeof(d));
+        d.len = (uint32_t)over;
+        d.heap_id_mask = ION_HEAP_MULTIMEDIA_MASK;
+        check(name, call_alloc(fd, &d), -ENOMEM);
+    }
 
     /* ion.c:589-591: a mask that names no registered heap is -ENODEV, not
      * -EINVAL. The registerd ids are 1 (ion_drv.c:619), 10 (ion_drv.c:628)
@@ -450,11 +491,19 @@ typedef int (*dma_t)(int, int, int);
 /* four arguments, ion fd first: the blob stores r1 into the va field and r3
  * into the dma_dir field (.text:0xd50-0xd6e) and never writes the size word */
 typedef int (*dma_va_t)(int, void*, size_t, int);
+#if MTK_ION_HAS_FLUSH_RANGE
+/* three arguments: the blob stores r1 into va, r2 into size and 5 into
+ * dma_type (.text:0xdfc-0xe16) */
+typedef int (*flush_range_va_t)(int, void*, size_t);
+#endif
 
 struct api {
     void* h;
     open_t mt_ion_open;
     alloc_t ion_alloc_mm, ion_alloc_syscontig;
+#if MTK_ION_HAS_ALLOC_CAMERA
+    alloc_t ion_alloc_camera;
+#endif
     share_t ion_share;
     import_t ion_import;
     free_t ion_free;
@@ -463,6 +512,10 @@ struct api {
     munmap_t ion_munmap;
     share_close_t ion_share_close;
     sync_all_t ion_cache_sync_flush_all;
+#if MTK_ION_HAS_FLUSH_RANGE
+    sync_all_t ion_cache_sync_flush_range;
+    flush_range_va_t ion_cache_sync_flush_range_va;
+#endif
     dma_t ion_dma_map_area, ion_dma_unmap_area;
     dma_va_t ion_dma_map_area_va, ion_dma_unmap_area_va;
 };
@@ -482,6 +535,9 @@ static int load_api(const char* path, struct api* a) {
     GET(mt_ion_open, "mt_ion_open");
     GET(ion_alloc_mm, "ion_alloc_mm");
     GET(ion_alloc_syscontig, "ion_alloc_syscontig");
+#if MTK_ION_HAS_ALLOC_CAMERA
+    GET(ion_alloc_camera, "ion_alloc_camera");
+#endif
     GET(ion_share, "ion_share");
     GET(ion_import, "ion_import");
     GET(ion_free, "ion_free");
@@ -490,6 +546,10 @@ static int load_api(const char* path, struct api* a) {
     GET(ion_munmap, "ion_munmap");
     GET(ion_share_close, "ion_share_close");
     GET(ion_cache_sync_flush_all, "ion_cache_sync_flush_all");
+#if MTK_ION_HAS_FLUSH_RANGE
+    GET(ion_cache_sync_flush_range, "ion_cache_sync_flush_range");
+    GET(ion_cache_sync_flush_range_va, "ion_cache_sync_flush_range_va");
+#endif
     GET(ion_dma_map_area, "ion_dma_map_area");
     GET(ion_dma_unmap_area, "ion_dma_unmap_area");
     GET(ion_dma_map_area_va, "ion_dma_map_area_va");
@@ -540,6 +600,12 @@ static void api(const char* path) {
             printf("API ion_alloc_syscontig len=%zu -> ret=%d handle=%s\n", sizes[j], r,
                    r == 0 && h >= 0 ? "id" : "none");
             if (r == 0) a.ion_free(fd, h);
+#if MTK_ION_HAS_ALLOC_CAMERA
+            r = a.ion_alloc_camera(fd, sizes[j], 0, 0, &h);
+            printf("API ion_alloc_camera len=%zu -> ret=%d handle=%s\n", sizes[j], r,
+                   r == 0 && h >= 0 ? "id" : "none");
+            if (r == 0) a.ion_free(fd, h);
+#endif
         }
         for (j = 0; j < (int)(sizeof(aligns) / sizeof(aligns[0])); j++) {
             int r = a.ion_alloc_mm(fd, 8192, aligns[j], 0, &h);
@@ -625,6 +691,11 @@ static void api(const char* path) {
             printf("API CACHE_SYNC bad handle -> %d\n",
                    a.ion_custom_ioctl(fd, ION_CMD_SYSTEM, &sys));
             printf("API cache_sync_flush_all -> %d\n", a.ion_cache_sync_flush_all(fd));
+#if MTK_ION_HAS_FLUSH_RANGE
+            printf("API cache_sync_flush_range -> %d\n", a.ion_cache_sync_flush_range(fd));
+            printf("API cache_sync_flush_range_va -> %d\n",
+                   a.ion_cache_sync_flush_range_va(fd, (void*)0x1000, 4096));
+#endif
             printf("API dma_map_area dir0 -> %d\n", a.ion_dma_map_area(fd, h, 0));
             printf("API dma_unmap_area dir1 -> %d\n", a.ion_dma_unmap_area(fd, h, 1));
             /* 4 arguments, the ion fd first: a three-argument call would pass

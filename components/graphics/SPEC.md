@@ -75,6 +75,17 @@ client (`ion_open`, `ion_close`, `ion_is_legacy`, `ion_alloc`, `ion_free`,
 `ion_share`, `ion_map`, `ion_import`, `ion_sync_fd`), which Android 11 no
 longer ships.
 
+The mt6757 (Pro 7s) stock `libion_mtk.so` exports three more, declared in
+`platform/mt6757-k4.4/graphics_ion_exports.h` (found by ELF symbol) and
+implemented by the replacement behind the same macros: `ion_alloc_camera`
+(tail-calls `ion_alloc` with heap mask `1 << 12`, the camera heap id,
+stock .text:0xc24), `ion_cache_sync_flush_range` (the same code address as
+`ion_cache_sync_flush_all`, stock .text:0xdb1 — an alias that sends
+`ION_DMA_CACHE_FLUSH_ALL`) and `ion_cache_sync_flush_range_va` (sends
+`ION_SYS_DMA_OP` with the argument va and size and dma_type
+`ION_DMA_FLUSH_BY_RANGE_USE_VA`, stock .text:0xdfc). The CT07 stock has
+none of the three, so they compile out there.
+
 `libgralloc_extra.so` exports the C API (`gralloc_extra_query`,
 `gralloc_extra_perform`, `gralloc_extra_getIonFd`, `gralloc_extra_getBufInfo`,
 `gralloc_extra_getSecureBuffer`, `gralloc_extra_setBufParameter`,
@@ -299,10 +310,16 @@ return `-ENOTTY`; unknown system/multimedia sub-commands return `-EFAULT`.
 
 `libion_mtk` behavior:
 
-- one process-wide legacy probe: the first of `ion_alloc`, `ion_share`,
-  `ion_import`, `ion_map`, `ion_sync_fd` sends `ION_IOC_FREE(handle 0)`;
-  `-ENOTTY` marks legacy and makes `ion_alloc` return `-EINVAL`; otherwise the
-  cached value is 2 and `ion_is_legacy()` returns 1 (modern) or 0 (legacy).
+- one process-wide legacy probe, **only where the platform's stock libion.so
+  has one** (`ION_CLIENT_PROBES_LEGACY_ABI` in the platform `graphics_ion.h`):
+  the first of `ion_alloc`, `ion_share`, `ion_import`, `ion_map`, `ion_sync_fd`
+  sends `ION_IOC_FREE(handle 0)`; `-ENOTTY` marks legacy and makes `ion_alloc`
+  return `-EINVAL`; otherwise the cached value is 2 and `ion_is_legacy()`
+  returns 1 (modern) or 0 (legacy). The 3.18 platform's stock libion.so probes
+  and exports `ion_is_legacy`/`ion_query_*`; the 4.9 (M5c) platform's stock
+  libion.so exports neither and never sends the probe ioctl, so the
+  replacement compiles the machinery out there and `ion_is_legacy()` answers
+  1 (modern) from the kernel ABI the platform header declares.
 - `ion_open` opens `/dev/ion` (`ION_DEVICE_PATH`) read-only with `O_CLOEXEC`,
   returning `-errno`; `ion_close` returns `-EBADF` for a negative fd.
 - `ion_alloc` uses the passed heap mask/flags; `ion_alloc_mm` uses
@@ -426,11 +443,28 @@ returns 0, `GpuAuxPrepareBuffer` returns 0, `GpuAuxSetBufferCropSize` stores
 `(w,h)` when both > 0 else `(0,0)` and returns 0,
 `GpuAuxDoConversionIfNeed` returns 0, `GpuAuxGetCurrentIdx` returns idx (0 if
 NULL), `GpuAuxGetCurrentAuxBuffer`/`SourceBuffer` return the pointer or NULL.
-The tests compare 103 answers and kernel-call sections against the stock
-library; the format table used to check the stock binary is generated at test
-time by `tools/graphics-aux-table.py` from the stock `libgpu_aux.so` (or the
-file named by `MTKOSS_graphics_GPU_AUX_LIB` in `BoardConfig.mk`, which
-`Android.mk` also reads at build time; see `CONFIG.md`).
+The tests compare every probe answer and kernel-call section against the
+stock library (103 answers on mt6735, 109 on mt6757); the format table used
+to check the stock binary is generated at test time by
+`tools/graphics-aux-table.py` from the stock `libgpu_aux.so` (or the file
+named by `MTKOSS_graphics_GPU_AUX_LIB` in `BoardConfig.mk`, which `Android.mk`
+also reads at build time; see `CONFIG.md`).
+
+On mt6757 (Pro 7s) the stock library is a newer generation and its export
+set differs, declared in `platform/mt6757-k4.4/graphics_gpu_aux.h` (found by
+ELF symbol, not by offset): no `GpuAuxSetBufferCropSize`, but
+`GpuAuxIsUIPQFormat` and `GuiExtAuxIsUIPQFormat`. `GpuAuxIsUIPQFormat` is a
+thunk at .text:0x23e0 to `GuiExtAuxIsUIPQFormat` at .text:0x2602: 1 when the
+format word at buffer+0x2c is one of 1..4, 0 for NULL and everything else.
+Its `GpuAuxIsSupportFormat` (.text:0x25a0) answers 1 for `0x14`, `0x23`,
+`0x10f`, `0x32315669/79/89` and `0x7f000001/2/4/5/6/7` — the CT07 set plus
+`0x7f000006/7` — else 0 (NULL included); the replacement still answers 0 for
+every format (§10). Its `GpuAuxDoConversionIfNeed` (.text:0x24ec, tail call to
+0x2884) is a real conversion path that imports `MTKGralloc::getBufferInfo`;
+on the probe's synthetic context it answers -1 from userspace validation
+without any syscall, where the CT07-era stock dereferences NULL and faults.
+The replacement returns 0 on both platforms: no conversion is offered, so
+the entry point is unreachable behind `GpuAuxIsSupportFormat` = 0.
 
 ### libui_ext
 
@@ -472,11 +506,16 @@ Each difference is intentional; the differential tests assert or document it.
    replacement bounds/guards all three. Reason: safety; normal kernels have far
    fewer entries.
 6. **gpu_aux reports no supported format.** The stock answers 1 for `0x14`,
-   `0x23`, `0x10f`, `0x7f000001/2/4/5`, `0x32315669/89/79` and would convert
-   those frames with the closed DpBlitStream path. The replacement answers 0 so
-   Mali stays on its normal conversion path; answering 1 without a prepared aux
-   buffer makes Mali drop the frame. `GpuAuxSetBufferCropSize` returns 0 instead
-   of the stock's `__android_log_print` leftover, which no caller reads.
+   `0x23`, `0x10f`, `0x7f000001/2/4/5`, `0x32315669/89/79` (mt6757 adds
+   `0x7f000006/7`) and would convert those frames with the closed DpBlitStream
+   path. The replacement answers 0 so Mali stays on its normal conversion
+   path; answering 1 without a prepared aux buffer makes Mali drop the frame.
+   `GpuAuxSetBufferCropSize` returns 0 instead of the stock's
+   `__android_log_print` leftover, which no caller reads (mt6757 stock has no
+   such export at all). On mt6757 the stock `GpuAuxDoConversionIfNeed`
+   answers -1 on the probe's synthetic context (its real conversion path
+   rejects it) where the mt6735 stock faults; the replacement returns 0 on
+   both — the entry point is unreachable behind `GpuAuxIsSupportFormat` = 0.
 7. **libged runs no DVFS policy or fence worker.** The stock computes target
    GPU frequencies, writes `/d/ged/hal/vsync_offset_level`, and runs a fence
    thread that waits on pushed fences; the replacement keeps the bridge client,
@@ -492,6 +531,18 @@ Each difference is intentional; the differential tests assert or document it.
    stock libraries log failed ioctls on logcat; the replacement emits no such
    log lines. Reason: log text is not an answer to a caller; the tests filter
    those log lines only where they compare raw logs.
+10. **`ion_cache_sync_flush_all` sends the kernel's own `ION_DMA_CACHE_FLUSH_ALL`
+    value.** On the 4.9 (M5c) platform the stock blob sends `dma_type=4` — the
+    CACHE_FLUSH_ALL value of the 2016 userspace header it was built against —
+    while the 4.9 kernel enum places CACHE_FLUSH_ALL at 6 and reads
+    `dma_type=4` as FLUSH_BY_RANGE (mtk/ion_drv.h:88-95), flushing the range
+    of whatever handle word the blob left on its stack. The replacement sends
+    6, the value of the kernel it runs against, so the flush it promises
+    actually happens. Reason: the stock call is a vintage bug on this kernel,
+    not a behaviour to reproduce; on 3.18 both sides send 4 and agree.
+    `tests/run.sh` checks each side against its platform header value
+    (`ION_DMA_CACHE_FLUSH_ALL` / `ION_DMA_CACHE_FLUSH_ALL_STOCK`) and
+    normalizes only those lines.
 
 ## 11. Known differences and open questions
 

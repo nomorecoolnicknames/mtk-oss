@@ -23,11 +23,8 @@
 #include "graphics_ion.h"
 #include "mtkoss_config.h"
 
-_Static_assert(sizeof(struct ion_sys_data) == 24, "compat ion_sys_data is 24 bytes");
-_Static_assert(sizeof(struct ion_mm_data) == 72, "compat ion_mm_data is 72 bytes");
-_Static_assert(sizeof(struct ion_mm_sf_buf_info) == 68, "sf buf info is 68 bytes");
-_Static_assert(sizeof(struct ion_mm_buf_debug_info) == 36, "debug info is 36 bytes");
-_Static_assert(sizeof(struct ion_allocation_data) == 20, "allocation data is 20 bytes");
+/* The ion struct sizes are pinned in the platform header (graphics_ion.h)
+ * itself, next to the declarations they check. */
 
 /* ---- the heaps of this phone ------------------------------------------
  * ion_drv.c:617-649 registers a system-contiguous heap (id 1) and the
@@ -42,6 +39,17 @@ _Static_assert(sizeof(struct ion_allocation_data) == 20, "allocation data is 20 
 #define HEAP_MM ION_HEAP_ID_MULTIMEDIA
 #define HEAP_FB ION_HEAP_ID_FB
 #define HEAP_UNKNOWN (-1)
+
+#ifdef ION_HEAP_ID_MULTIMEDIA_FOR_CAMERA
+/* This kernel registers ion_mm_heap_for_camera (id 12, type MULTIMEDIA, so
+ * ion_mm_heap_create: ion_drv.c ion_mtk_heap_create and the platform heap
+ * list at ion_drv.c:739-792); a mask naming it reaches the mm heap's
+ * allocate instead of answering -ENODEV. */
+#define HEAP_CAMERA ION_HEAP_ID_MULTIMEDIA_FOR_CAMERA
+#define HEAP_IS_MM(id) ((id) == HEAP_MM || (id) == HEAP_CAMERA)
+#else
+#define HEAP_IS_MM(id) ((id) == HEAP_MM)
+#endif
 
 static long g_fb_pool = -1; /* bytes left in the framebuffer heap, -1 = as much as asked */
 static long g_ram_pages = MTK_GRAPHICS_DEFAULT_RAM_BYTES / 4096; /* EMU_RAM overrides */
@@ -170,9 +178,14 @@ static void ensure_cfg(void) {
             (uint32_t)mtkoss_config_int(g_cfg, GRAPHICS_CFG_FB_SMEM_LENGTH, (long)default_smem_len);
     g_fb_mmio_start = (uint32_t)mtkoss_config_int(g_cfg, GRAPHICS_CFG_FB_MMIO_START,
                                                   (long)MTK_GRAPHICS_DEFAULT_FB_MMIO_START);
-    g_ram_pages = (long)mtkoss_config_int(g_cfg, GRAPHICS_CFG_RAM_BYTES,
-                                          (long)MTK_GRAPHICS_DEFAULT_RAM_BYTES) /
-                  4096;
+    /* The platform default can exceed 32 bits (4 GiB on MT6757), so it is
+     * narrowed after the division, never before; a configured ram_bytes
+     * fits in a long on every board modelled here. */
+    g_ram_pages = mtkoss_config_int(g_cfg, GRAPHICS_CFG_RAM_BYTES, -1);
+    if (g_ram_pages >= 0)
+        g_ram_pages /= 4096;
+    else
+        g_ram_pages = (long)((unsigned long long)MTK_GRAPHICS_DEFAULT_RAM_BYTES / 4096u);
 }
 
 static void L(const char* fmt, ...) {
@@ -440,13 +453,17 @@ static void dump_hex(const char* tag, const void* p, size_t n) {
  * value this machine cannot produce (a physical address, an M4U MVA, the
  * kernel's client pointer) the model returns a token and says so here.
  */
-static const int k_heap_order[] = {HEAP_FB, HEAP_MM, HEAP_CONTIG}; /* descending id */
+static const int k_heap_order[] = {
+#ifdef HEAP_CAMERA
+    HEAP_CAMERA,
+#endif
+    HEAP_FB, HEAP_MM, HEAP_CONTIG}; /* descending id */
 
 /* One heap's allocate() method. */
 static long heap_alloc(int id, size_t len, size_t align, unsigned heap_mask, unsigned flags,
                        struct hnd** out) {
     *out = 0;
-    if (id == HEAP_MM) {
+    if (HEAP_IS_MM(id)) {
         if (align > 4096) return -EINVAL; /* ion_mm_heap.c:175-177 */
         /* ion_mm_heap.c:181-186: the multimedia heap refuses a request larger
          * than half of total memory. The board has 512 MiB, so anything above
@@ -472,7 +489,7 @@ static long heap_alloc(int id, size_t len, size_t align, unsigned heap_mask, uns
 
 /* Imported buffers are accepted by the mm-heap-only commands. */
 static int heap_takes_debug_info(const struct hnd* h) {
-    return h->heap == HEAP_UNKNOWN || h->heap == HEAP_MM || h->heap == HEAP_FB;
+    return h->heap == HEAP_UNKNOWN || HEAP_IS_MM(h->heap) || h->heap == HEAP_FB;
 }
 
 static long ion_sys(void* arg) {
@@ -489,7 +506,7 @@ static long ion_sys(void* arg) {
              * (ion_drv.c:129-134); 6..8 and anything above never look at it
              * (ion_drv.c:252-274) and answer 0 */
             if (p->cache_sync_param.sync_type < 6 && !h) {
-                L("  CACHE_SYNC -> -EINVAL (ion_drv.c:131-134)");
+                L("  CACHE_SYNC -> -EINVAL (" ION_CITE_CACHE_SYNC_EINVAL ")");
                 return -EINVAL;
             }
             return 0;
@@ -499,7 +516,7 @@ static long ion_sys(void* arg) {
 
             L("ioctl ion CUSTOM SYS cmd=1 handle=0x%x", p->get_phys_param.handle);
             if (!h) {
-                L("  GET_PHYS -> -EINVAL (ion_drv.c:438-441)");
+                L("  GET_PHYS -> -EINVAL (" ION_CITE_GET_PHYS_EINVAL ")");
                 return -EINVAL;
             }
             if (!heap_takes_debug_info(h)) {
@@ -515,7 +532,7 @@ static long ion_sys(void* arg) {
                 /* ion_mm_heap.c:347-351: no eModuleID yet, so no MVA */
                 p->get_phys_param.phy_addr = 0;
                 p->get_phys_param.len = 0;
-                L("  GET_PHYS -> -EFAULT, phy=0 len=0 (ion_mm_heap.c:348-351)");
+                L("  GET_PHYS -> -EFAULT, phy=0 len=0 (" ION_CITE_GET_PHYS_EFAULT ")");
                 return -EFAULT;
             }
             /*
@@ -565,23 +582,32 @@ static long ion_sys(void* arg) {
             switch (p->dma_param.dma_type) {
                 case ION_DMA_MAP_AREA:
                 case ION_DMA_UNMAP_AREA:
-                    L("ioctl ion CUSTOM SYS cmd=5 type=%u dir=%u handle=0x%x -> 0 (ion_drv.c:462)",
+                    L("ioctl ion CUSTOM SYS cmd=5 type=%u dir=%u handle=0x%x -> 0 (" ION_CITE_DMA_OP_DROP ")",
                       p->dma_param.dma_type, p->dma_param.dma_dir, p->dma_param.handle);
                     break;
                 case ION_DMA_MAP_AREA_VA:
                 case ION_DMA_UNMAP_AREA_VA:
                     /* The stock never writes the size word, so it is not printed. */
-                    L("ioctl ion CUSTOM SYS cmd=5 type=%u dir=%u va=%d -> 0 (ion_drv.c:462)",
+                    L("ioctl ion CUSTOM SYS cmd=5 type=%u dir=%u va=%d -> 0 (" ION_CITE_DMA_OP_DROP ")",
                       p->dma_param.dma_type, p->dma_param.dma_dir, p->dma_param.va ? 1 : 0);
                     break;
+#ifdef ION_DMA_FLUSH_BY_RANGE_USE_VA
+                case ION_DMA_FLUSH_BY_RANGE_USE_VA:
+                    /* ion_drv.c:439-441 reads va and size; the stock writes
+                     * both (.text:0xdfc-0xe16), so they are printed. */
+                    L("ioctl ion CUSTOM SYS cmd=5 type=%u va=0x%x size=%u -> 0 (ion_drv.c:462)",
+                      p->dma_param.dma_type, (unsigned)(uintptr_t)p->dma_param.va,
+                      p->dma_param.size);
+                    break;
+#endif
                 default:
-                    L("ioctl ion CUSTOM SYS cmd=5 type=%u -> 0 (ion_drv.c:462)",
+                    L("ioctl ion CUSTOM SYS cmd=5 type=%u -> 0 (" ION_CITE_DMA_OP_DROP ")",
                       p->dma_param.dma_type);
                     break;
             }
             return 0;
         default:
-            L("ioctl ion CUSTOM SYS cmd=%u -> -EFAULT (ion_drv.c:488-491)", p->sys_cmd);
+            L("ioctl ion CUSTOM SYS cmd=%u -> -EFAULT (" ION_CITE_SYS_CMD_EFAULT ")", p->sys_cmd);
             return -EFAULT;
     }
 }
@@ -596,23 +622,42 @@ static long ion_mm(void* arg) {
           p->config_buffer_param.handle, p->config_buffer_param.eModuleID,
           p->config_buffer_param.security, p->config_buffer_param.coherent);
         if (!p->config_buffer_param.handle) {
-            L("  CONFIG_BUFFER -> -EFAULT (ion_mm_heap.c:827-830)");
+            L("  CONFIG_BUFFER -> -EFAULT (" ION_CITE_CONFIG_EFAULT ")");
             return -EFAULT;
         }
         if (!h) {
-            L("  CONFIG_BUFFER -> -EINVAL (ion_mm_heap.c:763-767)");
+            L("  CONFIG_BUFFER -> -EINVAL (" ION_CITE_CONFIG_EINVAL ")");
             return -EINVAL;
         }
         if (!heap_takes_debug_info(h)) {
-            L("  CONFIG_BUFFER -> 0, buffer not from the mm/fb heap (ion_mm_heap.c:821-825)");
+            L("  CONFIG_BUFFER -> 0, buffer not from the mm/fb heap (" ION_CITE_CONFIG_NOTMM ")");
             return 0;
         }
+#if ION_MM_CONFIG_NEG_MODULE_EFAULT
+        /* 4.9 ion_mm_heap.c:1240-1246: a negative module_id on the
+         * multimedia heap answers -EFAULT before the MVA gate; the fb heap
+         * branch has no such check. An imported buffer's real heap type is
+         * not modelled, so the check applies to it as if it were mm. */
+        if (h->heap != HEAP_FB && p->config_buffer_param.eModuleID < 0) {
+            L("  CONFIG_BUFFER -> -EFAULT (negative module_id, " ION_CITE_CONFIG_NEG_MODULE ")");
+            return -EFAULT;
+        }
+#endif
+#if ION_MM_CONFIG_LOCKED_ON_RECONFIG
+        /* 3.18 ion_mm_heap.c: once the MVA exists, a security/coherent
+         * change is refused with -ION_ERROR_CONFIG_LOCKED. */
         if (h->configured && h->mva &&
             (h->security != p->config_buffer_param.security ||
              h->coherent != p->config_buffer_param.coherent)) {
-            L("  CONFIG_BUFFER -> -65536 (ION_ERROR_CONFIG_LOCKED, ion_mm_heap.c:780-793)");
+            L("  CONFIG_BUFFER -> -65536 (ION_ERROR_CONFIG_LOCKED, " ION_CITE_CONFIG_LOCKED ")");
             return -65536;
         }
+#else
+        /* 4.9 ion_mm_heap.c:1247-1250 (mm heap) / :1273 (fb heap): the
+         * config is written only while MVA == 0; a later call keeps the old
+         * values and answers 0, there is no locked error anymore. */
+        if (h->mva) return 0;
+#endif
         h->configured = 1;
         h->eModuleID = p->config_buffer_param.eModuleID;
         h->security = p->config_buffer_param.security;
@@ -678,11 +723,11 @@ static long ion_mm(void* arg) {
         else
             L("ioctl ion CUSTOM MM cmd=%u handle=0x%x", p->mm_cmd, p->sf_buf_info_param.handle);
         if (!p->sf_buf_info_param.handle) {
-            L("  SF_BUF_INFO -> -EFAULT (ion_mm_heap.c:947, 986)");
+            L("  SF_BUF_INFO -> -EFAULT (" ION_CITE_SFINFO_EFAULT ")");
             return -EFAULT;
         }
         if (!h) {
-            L("  SF_BUF_INFO -> -EINVAL (ion_mm_heap.c:922, 962)");
+            L("  SF_BUF_INFO -> -EINVAL (" ION_CITE_SFINFO_EINVAL ")");
             return -EINVAL;
         }
         if (!heap_takes_debug_info(h)) {
@@ -695,7 +740,7 @@ static long ion_mm(void* arg) {
             memcpy(p->sf_buf_info_param.info, h->sf_info, sizeof(h->sf_info));
         return 0;
     }
-    L("ioctl ion CUSTOM MM cmd=%u -> -EFAULT (ion_mm_heap.c:990-992)", p->mm_cmd);
+    L("ioctl ion CUSTOM MM cmd=%u -> -EFAULT (" ION_CITE_MM_CMD_EFAULT ")", p->mm_cmd);
     return -EFAULT;
 }
 
@@ -746,12 +791,12 @@ static long emulate(int fd, struct fakefd* f, unsigned long req, void* arg) {
               d->heap_id_mask, d->flags);
             if (!len) {
                 /* ion.c:565-567 */
-                L("  ALLOC len=0 -> -EINVAL (ion.c:565)");
+                L("  ALLOC len=0 -> -EINVAL (" ION_CITE_ALLOC_LEN0 ")");
                 return -EINVAL;
             }
             if (len > 1024u * 1024u * 1024u) {
                 /* ion.c:571-573 */
-                L("  ALLOC len=%zu > 1G -> -EINVAL (ion.c:571)", len);
+                L("  ALLOC len=%zu > 1G -> -EINVAL (" ION_CITE_ALLOC_1G ")", len);
                 return -EINVAL;
             }
             /* descending heap id, skipping the heaps the mask does not name
@@ -766,7 +811,7 @@ static long emulate(int fd, struct fakefd* f, unsigned long req, void* arg) {
                 if (last == 0) break;
             }
             if (!tried) {
-                L("  ALLOC no heap matches 0x%x -> -ENODEV (ion.c:589-591)", d->heap_id_mask);
+                L("  ALLOC no heap matches 0x%x -> -ENODEV (" ION_CITE_ALLOC_ENODEV ")", d->heap_id_mask);
                 return -ENODEV;
             }
             if (!h) return last ? (int)last : -ENOMEM;
@@ -857,13 +902,13 @@ static long emulate(int fd, struct fakefd* f, unsigned long req, void* arg) {
             if (c->cmd == ION_CMD_MULTIMEDIA) return ion_mm((void*)(uintptr_t)c->arg);
             if (c->cmd == ION_CMD_SYSTEM) return ion_sys((void*)(uintptr_t)c->arg);
             /* _ion_ioctl() has no default branch (ion_drv.c:506-516) */
-            L("ioctl ion CUSTOM cmd=%u -> 0 (no case at ion_drv.c:506)", c->cmd);
+            L("ioctl ion CUSTOM cmd=%u -> 0 (no case at " ION_CITE_CUSTOM_NOCASE ")", c->cmd);
             return 0;
         }
         /* unknown request: compat_ion_ioctl() returns -ENOIOCTLCMD
          * (compat_ion.c:820-823) and fs/compat_ioctl.c turns that into
          * -ENOTTY before the syscall returns */
-        L("ioctl ion req=0x%lx unmodelled -> -ENOTTY (compat_ion.c:820)", req);
+        L("ioctl ion req=0x%lx unmodelled -> -ENOTTY (" ION_CITE_REQ_NOTTY ")", req);
         return -ENOTTY;
     }
 

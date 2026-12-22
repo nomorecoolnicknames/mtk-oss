@@ -5,7 +5,7 @@
 The component reads `/vendor/etc/mtkoss/connectivity.conf` with
 `mtkoss_config_load("connectivity")` (see `common/config/mtkoss_config.h`).  A
 missing file or key gives the platform default in
-`platform/mt6735-k3.18/connectivity*.h`; a device only lists the keys that
+`platform/<family>-k<kernel>/connectivity*.h` (mt6735-k3.18, mt6735-k4.9); a device only lists the keys that
 differ.  Keys are `key = value`, one per line, `#` starts a comment.
 
 | key | type | default | meaning | how to find the value on a phone |

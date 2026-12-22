@@ -658,7 +658,7 @@ The replacement implements this as `set_light_notifications_mxled`
 stays the default. `devices/meizu-pro7s/lights/fixtures/extra-states` carries
 the colour cases that exercise every branch above.
 
-## 13. Third blob: the M5c `lights` is a different implementation is a different implementation (mt6735-k4.9 port)
+## 13. Third blob: the M5c `lights` is a different implementation (mt6735-k4.9 port)
 
 The Meizu M5c ships `lights.mt6737m.so` (18052 bytes, ELF32 ARM, same size as
 the CT07 blob by coincidence).  It is **not** the same program: the

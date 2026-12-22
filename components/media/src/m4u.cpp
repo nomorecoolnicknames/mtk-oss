@@ -124,6 +124,9 @@ class MTKM4UDrv {
     int m4u_register_buffer(int port, unsigned int a, unsigned int b, int c, int d,
                             unsigned int* e);
     int m4u_cache_flush_all(int m4u_id);
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+    int m4u_cache_flush_by_range(int port, unsigned long va, unsigned int size, unsigned int mva);
+#endif
     int m4u_dma_map_area(int port, M4U_DMA_DIR dir, unsigned long va, unsigned int size,
                          unsigned int mva);
     int m4u_dma_unmap_area(int port, M4U_DMA_DIR dir, unsigned long va, unsigned int size,
@@ -287,7 +290,10 @@ int MTKM4UDrv::m4u_port_array_init(struct m4u_port_array* array) {
 }
 
 int MTKM4UDrv::m4u_port_array_add(struct m4u_port_array* array, int port, int virt, int sec) {
-    if (port > 50) {
+    /* The bound is the port array length: MT6735 stock rejects port > 50
+     * (array of 51), MT6757 stock rejects port >= 71 (array of 71,
+     * stock libm4u.so 0x1640). */
+    if (port >= MEDIA_M4U_PORT_ARRAY_LEN) {
         __android_log_print(ANDROID_LOG_ERROR, LOG_TAG,
                             "error: port_array_add, port=%d, v(%d), s(%d)\n", port, virt, sec);
         return -1;
@@ -504,6 +510,35 @@ int MTKM4UDrv::m4u_dma_unmap_area(int port, M4U_DMA_DIR dir, unsigned long va, u
     }
     return 0;
 }
+
+#ifdef MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE
+/* MT6757 stock (libm4u.so 0x1bec): issues MTK_M4U_T_DMA_OP with
+ * eDMAType = M4U_DMA_FLUSH_BY_RANGE. The stock library leaves eDMADir
+ * uninitialized; the kernel ignores the direction for this operation
+ * (m4u.c:1239-1240, m4u_dma_cache_flush_range), so this replacement sets
+ * it to 0 deterministically. */
+int MTKM4UDrv::m4u_cache_flush_by_range(int port, unsigned long va, unsigned int size,
+                                        unsigned int mva) {
+    if (m_fd < 0) {
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "m4u_cache_flush_by_range failed \n");
+        return -1;
+    }
+    M4U_DMA_STRUCT dma;
+    memset(&dma, 0, sizeof(dma));
+    dma.port = port;
+    dma.eDMAType = M4U_DMA_FLUSH_BY_RANGE;
+    dma.va = va;
+    dma.size = size;
+    dma.mva = mva;
+    if (ioctl(m_fd, MEDIA_M4U_T_DMA_OP, &dma) < 0) {
+        int err = errno;
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG,
+                            " ioctl MTK_M4U_T_DMA_OP fail! %d, %s \n", err, strerror(err));
+        return -1;
+    }
+    return 0;
+}
+#endif /* MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE */
 
 /* The remaining methods have one no-op body in the stock library (SPEC.md part 1). */
 int MTKM4UDrv::m4u_insert_wrapped_range(int, int, unsigned int, unsigned int) {

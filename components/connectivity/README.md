@@ -17,7 +17,7 @@ Open replacements for the MediaTek connectivity userspace on MT6735/MT6737:
 `SPEC.md` has the full contract and the evidence; `bt/` contains the Bluetooth
 core and transport.  Kernel ABI and platform values (nodes, ioctls, property
 names, AIDs, chip aliases and patch prefixes) are in
-`platform/mt6735-k3.18/connectivity*.h`.  Per-phone configuration is read at
+`platform/<family>-k<kernel>/connectivity*.h` (mt6735-k3.18, mt6735-k4.9).  Per-phone configuration is read at
 run time from `/vendor/etc/mtkoss/connectivity.conf`; `CONFIG.md` documents
 every key, its platform default and the `BoardConfig.mk` variables that name
 the stock binaries whose tables are extracted at build time by

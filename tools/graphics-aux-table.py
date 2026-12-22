@@ -128,11 +128,81 @@ def cond_true(i, cond):
         return not i.c
     if cond == "hs" or cond == "cs":
         return i.c
+    if cond == "mi":
+        return i.n
+    if cond == "pl":
+        return not i.n
+    if cond == "vs":
+        return i.v
+    if cond == "vc":
+        return not i.v
     if cond == "ge":
         return i.n == i.v
     if cond == "lt":
         return i.n != i.v
+    if cond == "gt":
+        return (not i.z) and (i.n == i.v)
+    if cond == "le":
+        return i.z or (i.n != i.v)
+    if cond == "al":
+        return True
     raise ValueError("unsupported condition " + cond)
+
+
+# Condition suffixes the decoder appends to mnemonics inside IT blocks
+# (mtkoss_thumb._COND_NAMES plus "al").
+COND_SUFFIXES = ("eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
+                 "hi", "ls", "ge", "lt", "gt", "le", "al")
+
+# Base mnemonics this emulator dispatches on.  A condition suffix is only
+# stripped when what remains is one of these, so that plain mnemonics that
+# happen to end in condition letters (e.g. "movs" ending in "vs") are not
+# misread as conditional.
+KNOWN_BASES = frozenset((
+    "ldr", "str", "mov", "movs", "movw", "movt", "cmp", "add", "adds",
+    "sub", "subs", "rsb", "rsbs", "adc", "adcs", "orr", "orrs", "mvn",
+    "mvns", "bic", "bics", "and", "ands", "orn", "orns", "eor", "eors",
+    "sbc", "sbcs", "tst", "teq", "b", "bx", "cbz", "cbnz", "nop", "push",
+    "pop",
+))
+
+
+def split_mnemonic(mn):
+    """Split a decoder mnemonic into (base, condition or None).
+
+    Inside an IT block the decoder inserts the condition into the mnemonic
+    (before a ".w" width suffix), e.g. "orrne.w", "movtne", "bxlo", "bls".
+    The width suffix carries no meaning for this emulator and is dropped.
+    """
+    core = mn
+    if core.endswith(".w") or core.endswith(".n"):
+        core = core[:-2]
+    for cond in COND_SUFFIXES:
+        if core.endswith(cond) and core[:-len(cond)] in KNOWN_BASES:
+            return core[:-len(cond)], cond
+    return core, None
+
+
+def decode_span(sections, start, span=0x1000):
+    """Decode one continuous stream from start into {address: Instruction}.
+
+    The decoder only tracks IT-block state within a single disasm stream, so
+    the whole span must be decoded in one call; decoding one instruction at
+    a time would lose the conditions of the instructions inside IT blocks.
+    """
+    for lo, hi, data in sections:
+        if lo <= start < hi:
+            off = start - lo
+            end = min(hi, start + span)
+            code = data[off:off + (end - start)]
+            break
+    else:
+        raise SystemExit("start 0x%x not in image" % start)
+    md = ThumbDecoder(skipdata=True, detail=True)
+    insns = {}
+    for ins in md.disasm(code, start):
+        insns[ins.address] = ins
+    return insns
 
 
 class Machine:
@@ -140,7 +210,7 @@ class Machine:
 
 
 def run(sections, start, fmt):
-    md = ThumbDecoder(detail=True)
+    insns = decode_span(sections, start)
     m = Machine()
     m.regs = {ARM_REG_R0: 0 if fmt is None else 0x1000, ARM_REG_R1: 0, ARM_REG_R2: 0,
               ARM_REG_R3: 0, ARM_REG_R4: 0, ARM_REG_IP: 0, ARM_REG_LR: 0xFFFFFFFF,
@@ -150,41 +220,41 @@ def run(sections, start, fmt):
     if fmt is not None:
         m.mem[0x1000 + 0x2C] = fmt & 0xFFFFFFFF
 
-        pc = start
+    pc = start
     for _ in range(200):
-        code = b""
-        for lo, hi, data in sections:
-            if lo <= pc < hi:
-                code = data[pc - lo : pc - lo + 4]
-                break
-        if len(code) < 2:
-            raise SystemExit("pc 0x%x not in image" % pc)
-        insns = list(md.disasm(code, pc, 1))
-        if not insns:
-            raise SystemExit("cannot decode at 0x%x" % pc)
-        ins = insns[0]
+        ins = insns.get(pc)
+        if ins is None:
+            raise SystemExit("pc 0x%x outside the decoded span" % pc)
         mn = ins.mnemonic
         ops = ins.operands
         nxt = pc + ins.size
-        if mn.startswith("cb"):
+        if mn == ".byte":
+            raise ValueError("data byte executed at 0x%x" % pc)
+        if mn.startswith("it"):
+            # The IT instruction itself; the conditions of the block's
+            # instructions are already in their mnemonics.
+            pc = nxt
+            continue
+        base, cond = split_mnemonic(mn)
+        if cond is not None and not cond_true(m, cond):
+            # Skipped instruction: no register, memory or flag update.
+            pc = nxt
+            continue
+        if base in ("cbz", "cbnz"):
             reg = ops[0].reg
             imm = ops[1].imm if ops[1].type == ARM_OP_IMM else ops[1].mem.disp
-            if get_reg(m, reg) == 0:
+            zero = get_reg(m, reg) == 0
+            if zero == (base == "cbz"):
                 nxt = imm
-        elif mn.startswith("b") and mn != "bic":
-            if mn == "b" or mn == "bx":
-                if mn == "bx":
-                    reg = ops[0].reg
-                    if reg == ARM_REG_LR:
-                        return get_reg(m, ARM_REG_R0)
-                    raise ValueError("unsupported bx reg")
-                if ops:
-                    nxt = ops[0].imm
-            else:
-                cond = mn.lstrip("b")
-                if cond_true(m, cond) and ops:
-                    nxt = ops[0].imm
-        elif mn == "ldr":
+        elif base == "b":
+            if ops:
+                nxt = ops[0].imm
+        elif base == "bx":
+            reg = ops[0].reg
+            if reg == ARM_REG_LR:
+                return get_reg(m, ARM_REG_R0)
+            raise ValueError("unsupported bx reg")
+        elif base == "ldr":
             dst = ops[0].reg
             addr = operand_value(m, ops[1], pc)
             if ops[1].type == ARM_OP_MEM and ops[1].mem.base != ARM_REG_PC:
@@ -192,12 +262,12 @@ def run(sections, start, fmt):
             else:
                 val = read_u32(sections, addr)
             set_reg(m, dst, val)
-        elif mn == "bic":
+        elif base == "bic" or base == "bics":
             dst = ops[0].reg
             a = get_reg(m, ops[1].reg)
             b = operand_value(m, ops[2], pc)
             set_reg(m, dst, a & (~b & 0xFFFFFFFF))
-        elif mn == "movw" or mn == "movs" or mn == "mov":
+        elif base in ("movw", "movs", "mov"):
             dst = ops[0].reg
             if len(ops) == 2:
                 val = operand_value(m, ops[1], pc)
@@ -206,11 +276,15 @@ def run(sections, start, fmt):
                 if len(ops) > 2 and ops[1].type == ARM_OP_REG and ops[2].type == ARM_OP_IMM:
                     val = get_reg(m, ops[2].reg) if ops[2].type == ARM_OP_REG else ops[2].imm
             set_reg(m, dst, val)
-        elif mn == "cmp":
+        elif base == "movt":
+            dst = ops[0].reg
+            imm = operand_value(m, ops[1], pc)
+            set_reg(m, dst, (get_reg(m, dst) & 0xFFFF) | ((imm & 0xFFFF) << 16))
+        elif base == "cmp":
             a = operand_value(m, ops[0], pc)
             b = operand_value(m, ops[1], pc)
             set_flags_sub(m, a, b)
-        elif mn in ("add", "adds", "add.w", "adds.w"):
+        elif base in ("add", "adds"):
             dst = ops[0].reg
             if len(ops) == 2:
                 a = get_reg(m, dst)
@@ -220,9 +294,9 @@ def run(sections, start, fmt):
                 b = operand_value(m, ops[2], pc)
             r = (a + b) & 0xFFFFFFFF
             set_reg(m, dst, r)
-            if mn.endswith("s") or mn.endswith("s.w"):
+            if base == "adds":
                 set_flags_add(m, a, b)
-        elif mn in ("sub", "subs", "sub.w", "subs.w"):
+        elif base in ("sub", "subs"):
             dst = ops[0].reg
             if len(ops) == 2:
                 a = get_reg(m, dst)
@@ -232,9 +306,9 @@ def run(sections, start, fmt):
                 b = operand_value(m, ops[2], pc)
             r = (a - b) & 0xFFFFFFFF
             set_reg(m, dst, r)
-            if mn.endswith("s") or mn.endswith("s.w"):
+            if base == "subs":
                 set_flags_sub(m, a, b)
-        elif mn in ("rsb", "rsbs", "rsb.w", "rsbs.w"):
+        elif base in ("rsb", "rsbs"):
             dst = ops[0].reg
             if len(ops) == 2:
                 a = 0
@@ -244,9 +318,9 @@ def run(sections, start, fmt):
                 b = operand_value(m, ops[2], pc)
             r = (b - a) & 0xFFFFFFFF
             set_reg(m, dst, r)
-            if mn.endswith("s") or mn.endswith("s.w"):
+            if base == "rsbs":
                 set_flags_sub(m, b, a)
-        elif mn in ("adc", "adc.w"):
+        elif base in ("adc", "adcs"):
             dst = ops[0].reg
             if len(ops) == 2:
                 a = get_reg(m, dst)
@@ -256,9 +330,22 @@ def run(sections, start, fmt):
                 b = operand_value(m, ops[2], pc)
             r = (a + b + (1 if m.c else 0)) & 0xFFFFFFFF
             set_reg(m, dst, r)
-            if mn.endswith("s") or mn.endswith("s.w"):
+            if base == "adcs":
                 set_flags_add(m, a, b, 1 if m.c else 0)
-        elif mn in ("nop", "movs"):
+        elif base in ("orr", "orrs"):
+            dst = ops[0].reg
+            if len(ops) == 2:
+                a = get_reg(m, dst)
+                b = operand_value(m, ops[1], pc)
+            else:
+                a = operand_value(m, ops[1], pc)
+                b = operand_value(m, ops[2], pc)
+            set_reg(m, dst, (a | b) & 0xFFFFFFFF)
+        elif base in ("mvn", "mvns"):
+            dst = ops[0].reg
+            b = operand_value(m, ops[1], pc)
+            set_reg(m, dst, (~b) & 0xFFFFFFFF)
+        elif base == "nop":
             pass
         else:
             raise ValueError("unsupported instruction %s %s at 0x%x" % (mn, ins.op_str, pc))

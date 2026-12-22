@@ -68,7 +68,7 @@
 #define MEDIA_M4U_T_DMA_OP _IOW(MEDIA_M4U_IOCTL_MAGIC, 29, int)                /* m4u_priv.h:379 */
 #define MEDIA_M4U_T_SEC_INIT _IOW(MEDIA_M4U_IOCTL_MAGIC, 50, int)              /* m4u_priv.h:381 */
 
-/* Protection and flag bits, 2.0/m4u_v2.h:24-36. Same as MT6735. */
+/* Protection and flag bits, 2.0/m4u_v2.h:23-36. Same as MT6735. */
 #define M4U_PROT_READ (1 << 0)
 #define M4U_PROT_WRITE (1 << 1)
 #define M4U_PROT_CACHE (1 << 2)
@@ -84,7 +84,7 @@
 typedef enum {
     RT_RANGE_HIGH_PRIORITY = 0,
     SEQ_RANGE_LOW_PRIORITY = 1
-} M4U_RANGE_PRIORITY_ENUM; /* m4u_v2.h:40-43 */
+} M4U_RANGE_PRIORITY_ENUM; /* m4u_v2.h:41-44 */
 
 typedef enum {
     M4U_CACHE_CLEAN_BY_RANGE,
@@ -93,19 +93,27 @@ typedef enum {
     M4U_CACHE_CLEAN_ALL,
     M4U_CACHE_INVALID_ALL,
     M4U_CACHE_FLUSH_ALL
-} M4U_CACHE_SYNC_ENUM; /* m4u_v2.h:56-64 */
+} M4U_CACHE_SYNC_ENUM; /* m4u_v2.h:65-73 */
 
-typedef enum { M4U_DMA_MAP_AREA, M4U_DMA_UNMAP_AREA, M4U_DMA_FLUSH_BY_RANGE } M4U_DMA_TYPE; /* m4u_v2.h:66-70 */
+typedef enum { M4U_DMA_MAP_AREA, M4U_DMA_UNMAP_AREA, M4U_DMA_FLUSH_BY_RANGE } M4U_DMA_TYPE; /* m4u_v2.h:75-79 */
+
+/* M4U_DMA_FLUSH_BY_RANGE as a preprocessor-visible value: enum constants
+ * are not visible to #ifdef, and the MT6735 header enum
+ * (platform/mt6735-k3.18/media_m4u.h) stops at M4U_DMA_UNMAP_AREA. Guards
+ * the m4u_cache_flush_by_range ABI (MT6757 stock libm4u.so export
+ * _ZN9MTKM4UDrv24m4u_cache_flush_by_rangeEimjj) in the component and the
+ * test harness. */
+#define MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE 2
 
 typedef enum {
     M4U_DMA_FROM_DEVICE,
     M4U_DMA_TO_DEVICE,
     M4U_DMA_BIDIRECTIONAL
-} M4U_DMA_DIR; /* m4u_v2.h:72-76 */
+} M4U_DMA_DIR; /* m4u_v2.h:81-85 */
 
 /* Port ids. The macro names match platform/mt6735-k3.18/media_m4u.h so the
  * component compiles unchanged; the values are the MT6757 kernel enum
- * (mt6757/m4u_port.h:20-101, 71 ports, M4U_PORT_NR=71 at m4u_port.h:102).
+ * (mt6757/m4u_port.h:21-101, 71 ports, M4U_PORT_NR=71 at m4u_port.h:102).
  * Ports that exist on only one platform are -1 on the other, matching how
  * the MT6735 stock library exports the MT6753/MT6795-only names as -1.
  * The MT6757-only ports (DISP_2L_OVL0_LARB0, CAM_AFO, CAM_LSC3I, CAM_RSSO,
@@ -114,55 +122,55 @@ typedef enum {
  * DISP_FAKE_LARB4, ICEI, DPE_RDMA/WDMA, RSC_RDMA/WDMA, GEPFI, GEPFO) have no
  * MT6735 name and are not needed by the component. */
 enum {
-    MEDIA_M4U_PORT_DISP_OVL0 = 0,            /* m4u_port.h:21 M4U_PORT_DISP_OVL0 */
-    MEDIA_M4U_PORT_DISP_RDMA0 = 2,           /* m4u_port.h:23 M4U_PORT_DISP_RDMA0 */
-    MEDIA_M4U_PORT_DISP_WDMA0 = 3,           /* m4u_port.h:24 M4U_PORT_DISP_WDMA0 */
-    MEDIA_M4U_PORT_DISP_RDMA1 = 48,          /* m4u_port.h:73 M4U_PORT_DISP_RDMA1 */
-    MEDIA_M4U_PORT_MDP_RDMA = 4,             /* m4u_port.h:25 M4U_PORT_MDP_RDMA0 */
-    MEDIA_M4U_PORT_MDP_WDMA = 5,             /* m4u_port.h:26 M4U_PORT_MDP_WDMA0 */
-    MEDIA_M4U_PORT_MDP_WROT = 6,             /* m4u_port.h:27 M4U_PORT_MDP_WROT0 */
-    MEDIA_M4U_PORT_HW_VDEC_MC_EXT = 8,       /* m4u_port.h:30 */
-    MEDIA_M4U_PORT_HW_VDEC_PP_EXT = 9,       /* m4u_port.h:31 */
-    MEDIA_M4U_PORT_HW_VDEC_AVC_MV_EXT = 11,  /* m4u_port.h:33 */
-    MEDIA_M4U_PORT_HW_VDEC_PRED_RD_EXT = 12, /* m4u_port.h:34 */
-    MEDIA_M4U_PORT_HW_VDEC_PRED_WR_EXT = 13, /* m4u_port.h:35 */
-    MEDIA_M4U_PORT_HW_VDEC_VLD_EXT = 10,     /* m4u_port.h:32 */
-    MEDIA_M4U_PORT_HW_VDEC_PPWRAP_EXT = 14,  /* m4u_port.h:36 */
-    MEDIA_M4U_PORT_IMGO = 15,                /* m4u_port.h:38 M4U_PORT_CAM_IMGO */
-    MEDIA_M4U_PORT_RRZO = 16,                /* m4u_port.h:39 M4U_PORT_CAM_RRZO */
-    MEDIA_M4U_PORT_AAO = 17,                 /* m4u_port.h:40 M4U_PORT_CAM_AAO */
-    MEDIA_M4U_PORT_LCSO = 25,                /* m4u_port.h:48 M4U_PORT_CAM_LCSO */
+    MEDIA_M4U_PORT_DISP_OVL0 = 0,            /* m4u_port.h:22 M4U_PORT_DISP_OVL0 */
+    MEDIA_M4U_PORT_DISP_RDMA0 = 2,           /* m4u_port.h:24 M4U_PORT_DISP_RDMA0 */
+    MEDIA_M4U_PORT_DISP_WDMA0 = 3,           /* m4u_port.h:25 M4U_PORT_DISP_WDMA0 */
+    MEDIA_M4U_PORT_DISP_RDMA1 = 48,          /* m4u_port.h:74 M4U_PORT_DISP_RDMA1 */
+    MEDIA_M4U_PORT_MDP_RDMA = 4,             /* m4u_port.h:26 M4U_PORT_MDP_RDMA0 */
+    MEDIA_M4U_PORT_MDP_WDMA = 5,             /* m4u_port.h:27 M4U_PORT_MDP_WDMA0 */
+    MEDIA_M4U_PORT_MDP_WROT = 6,             /* m4u_port.h:28 M4U_PORT_MDP_WROT0 */
+    MEDIA_M4U_PORT_HW_VDEC_MC_EXT = 8,       /* m4u_port.h:31 */
+    MEDIA_M4U_PORT_HW_VDEC_PP_EXT = 9,       /* m4u_port.h:32 */
+    MEDIA_M4U_PORT_HW_VDEC_AVC_MV_EXT = 11,  /* m4u_port.h:34 */
+    MEDIA_M4U_PORT_HW_VDEC_PRED_RD_EXT = 12, /* m4u_port.h:35 */
+    MEDIA_M4U_PORT_HW_VDEC_PRED_WR_EXT = 13, /* m4u_port.h:36 */
+    MEDIA_M4U_PORT_HW_VDEC_VLD_EXT = 10,     /* m4u_port.h:33 */
+    MEDIA_M4U_PORT_HW_VDEC_PPWRAP_EXT = 14,  /* m4u_port.h:37 */
+    MEDIA_M4U_PORT_IMGO = 15,                /* m4u_port.h:39 M4U_PORT_CAM_IMGO */
+    MEDIA_M4U_PORT_RRZO = 16,                /* m4u_port.h:40 M4U_PORT_CAM_RRZO */
+    MEDIA_M4U_PORT_AAO = 17,                 /* m4u_port.h:41 M4U_PORT_CAM_AAO */
+    MEDIA_M4U_PORT_LCSO = 25,                /* m4u_port.h:49 M4U_PORT_CAM_LCSO */
     MEDIA_M4U_PORT_ESFKO = -1,               /* not in the MT6757 enum */
     MEDIA_M4U_PORT_IMGO_S = -1,              /* not in the MT6757 enum */
-    MEDIA_M4U_PORT_LSCI = 19,                /* m4u_port.h:42 M4U_PORT_CAM_LSCI_0 */
+    MEDIA_M4U_PORT_LSCI = 19,                /* m4u_port.h:43 M4U_PORT_CAM_LSCI_0 */
     MEDIA_M4U_PORT_LSCI_D = -1,              /* not in the MT6757 enum */
-    MEDIA_M4U_PORT_BPCI = 27,                /* m4u_port.h:50 M4U_PORT_CAM_BPCI */
+    MEDIA_M4U_PORT_BPCI = 27,                /* m4u_port.h:51 M4U_PORT_CAM_BPCI */
     MEDIA_M4U_PORT_BPCI_D = -1,              /* not in the MT6757 enum */
     MEDIA_M4U_PORT_UFDI = -1,                /* not in the MT6757 enum */
-    MEDIA_M4U_PORT_IMGI = 57,                /* m4u_port.h:83 M4U_PORT_IMGI */
-    MEDIA_M4U_PORT_IMG2O = 58,               /* m4u_port.h:84 */
-    MEDIA_M4U_PORT_IMG3O = 59,               /* m4u_port.h:85 */
-    MEDIA_M4U_PORT_VIPI = 60,                /* m4u_port.h:86 */
+    MEDIA_M4U_PORT_IMGI = 57,                /* m4u_port.h:84 M4U_PORT_IMGI */
+    MEDIA_M4U_PORT_IMG2O = 58,               /* m4u_port.h:85 */
+    MEDIA_M4U_PORT_IMG3O = 59,               /* m4u_port.h:86 */
+    MEDIA_M4U_PORT_VIPI = 60,                /* m4u_port.h:87 */
     MEDIA_M4U_PORT_VIP2I = -1,               /* not in the MT6757 enum */
     MEDIA_M4U_PORT_VIP3I = -1,               /* not in the MT6757 enum */
     MEDIA_M4U_PORT_LCEI = -1,                /* not in the MT6757 enum (ICEI=61 is different) */
-    MEDIA_M4U_PORT_RB = 64,                  /* m4u_port.h:90 */
-    MEDIA_M4U_PORT_RP = 62,                  /* m4u_port.h:88 */
-    MEDIA_M4U_PORT_WR = 63,                  /* m4u_port.h:89 */
-    MEDIA_M4U_PORT_VENC_RCPU = 33,           /* m4u_port.h:57 */
-    MEDIA_M4U_PORT_VENC_REC = 34,            /* m4u_port.h:58 */
-    MEDIA_M4U_PORT_VENC_BSDMA = 35,          /* m4u_port.h:59 */
-    MEDIA_M4U_PORT_VENC_SV_COMV = 36,        /* m4u_port.h:60 */
-    MEDIA_M4U_PORT_VENC_RD_COMV = 37,        /* m4u_port.h:61 */
-    MEDIA_M4U_PORT_JPGENC_RDMA = 38,         /* m4u_port.h:62 */
-    MEDIA_M4U_PORT_JPGENC_BSDMA = 39,        /* m4u_port.h:63 */
-    MEDIA_M4U_PORT_JPGDEC_WDMA = 40,         /* m4u_port.h:64 */
-    MEDIA_M4U_PORT_JPGDEC_BSDMA = 41,        /* m4u_port.h:65 */
-    MEDIA_M4U_PORT_VENC_CUR_LUMA = 42,       /* m4u_port.h:66 */
-    MEDIA_M4U_PORT_VENC_CUR_CHROMA = 43,     /* m4u_port.h:67 */
-    MEDIA_M4U_PORT_VENC_REF_LUMA = 44,       /* m4u_port.h:68 */
-    MEDIA_M4U_PORT_VENC_REF_CHROMA = 45,     /* m4u_port.h:69 */
-    MEDIA_M4U_PORT_UNKNOWN = 71,             /* m4u_port.h:98 M4U_PORT_UNKNOWN */
+    MEDIA_M4U_PORT_RB = 64,                  /* m4u_port.h:91 */
+    MEDIA_M4U_PORT_RP = 62,                  /* m4u_port.h:89 */
+    MEDIA_M4U_PORT_WR = 63,                  /* m4u_port.h:90 */
+    MEDIA_M4U_PORT_VENC_RCPU = 33,           /* m4u_port.h:58 */
+    MEDIA_M4U_PORT_VENC_REC = 34,            /* m4u_port.h:59 */
+    MEDIA_M4U_PORT_VENC_BSDMA = 35,          /* m4u_port.h:60 */
+    MEDIA_M4U_PORT_VENC_SV_COMV = 36,        /* m4u_port.h:61 */
+    MEDIA_M4U_PORT_VENC_RD_COMV = 37,        /* m4u_port.h:62 */
+    MEDIA_M4U_PORT_JPGENC_RDMA = 38,         /* m4u_port.h:63 */
+    MEDIA_M4U_PORT_JPGENC_BSDMA = 39,        /* m4u_port.h:64 */
+    MEDIA_M4U_PORT_JPGDEC_WDMA = 40,         /* m4u_port.h:65 */
+    MEDIA_M4U_PORT_JPGDEC_BSDMA = 41,        /* m4u_port.h:66 */
+    MEDIA_M4U_PORT_VENC_CUR_LUMA = 42,       /* m4u_port.h:67 */
+    MEDIA_M4U_PORT_VENC_CUR_CHROMA = 43,     /* m4u_port.h:68 */
+    MEDIA_M4U_PORT_VENC_REF_LUMA = 44,       /* m4u_port.h:69 */
+    MEDIA_M4U_PORT_VENC_REF_CHROMA = 45,     /* m4u_port.h:70 */
+    MEDIA_M4U_PORT_UNKNOWN = 71,             /* m4u_port.h:100 M4U_PORT_UNKNOWN */
     MEDIA_M4U_PORT_NR = 71,                  /* m4u_port.h:102 */
 
     /* Names the MT6735 stock library exports as -1 (not in the MT6735
@@ -190,13 +198,13 @@ typedef struct _M4U_PORT {
     unsigned int domain;
     unsigned int Distance;
     unsigned int Direction;
-} M4U_PORT_STRUCT; /* m4u_v2.h:46-53 */
+} M4U_PORT_STRUCT; /* m4u_v2.h:48-55 */
 
 typedef struct _M4U_PORT_ROTATOR {
     int ePortID;
 } M4U_PORT_ROTATOR;
 
-/* The kernel struct is M4U_PORT_NR = 71 bytes (m4u_v2.h:55-60, m4u_port.h:102).
+/* The kernel struct is M4U_PORT_NR = 71 bytes (m4u_v2.h:57-63, m4u_port.h:102).
  * The MT6735 header uses 51 (the MT6735 stock userspace ABI zeroes and
  * accepts 51 attribute bytes while its kernel copies 48); the MT6757 kernel
  * struct is exactly M4U_PORT_NR bytes. */

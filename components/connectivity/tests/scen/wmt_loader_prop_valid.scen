@@ -1,5 +1,5 @@
 # wmt_loader: persist.mtk.wcn.combo.chipid already holds a valid id (0x0337).
 # The stock loader trusts the property, aliases it to 0x6735 and asks the kernel to init.
 prop persist.mtk.wcn.combo.chipid 0x0337
-ioctl /dev/wmtdetect 0x80047704 0
-ioctl /dev/wmtdetect 0x80047705 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_DO_MODULE_INIT@ 0
+ioctl /dev/wmtdetect @COMBO_IOCTL_MODULE_CLEANUP@ 0

@@ -486,26 +486,56 @@ def _decode32(hw1, hw2, raw, address):
         imm12 = (i << 11) | (imm3 << 8) | imm8
         value = _thumb_expand_imm(imm12)
 
+        if op == 0:  # AND; ANDS.W with Rd=PC prints as TST.W.
+            val = _signed32(value)
+            if s and rd == ARM_REG_PC:
+                return Instruction(address, raw, "tst.w",
+                                   "%s, #%s" % (_REG_NAMES[rn], _fmt_num(val)),
+                                   [_reg(rn), _imm(val)])
+            mnemonic = "ands.w" if s else "and.w"
+            return Instruction(address, raw, mnemonic,
+                               "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
+                                                _fmt_num(val)),
+                               [_reg(rd), _reg(rn), _imm(val)])
         if op == 1:  # BIC
             mnemonic = "bics" if s else "bic"
             return Instruction(address, raw, mnemonic,
                                "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
                                                 _fmt_num(value)),
                                [_reg(rd), _reg(rn), _imm(_signed32(value))])
-        if op == 2:  # MOV
-            if rn != 0xF:
-                raise UnsupportedInstruction("invalid MOV.W at 0x%x" % address)
-            mnemonic = "movs.w" if s else "mov.w"
+        if op == 2:  # ORR; the Rn=PC form is the MOV.W alias.
             val = _signed32(value)
-            return Instruction(address, raw, mnemonic, _op_str_imm(rd, val),
-                               [_reg(rd), _imm(val)])
-        if op == 3:  # MVN
-            if rn != 0xF:
-                raise UnsupportedInstruction("invalid MVN immediate at 0x%x" % address)
-            mnemonic = "mvns" if s else "mvn"
+            if rn == 0xF:
+                mnemonic = "movs.w" if s else "mov.w"
+                return Instruction(address, raw, mnemonic, _op_str_imm(rd, val),
+                                   [_reg(rd), _imm(val)])
+            mnemonic = "orrs.w" if s else "orr.w"
+            return Instruction(address, raw, mnemonic,
+                               "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
+                                                _fmt_num(val)),
+                               [_reg(rd), _reg(rn), _imm(val)])
+        if op == 3:  # ORN; the Rn=PC form is the MVN alias.
             val = _signed32(value)
-            return Instruction(address, raw, mnemonic, _op_str_imm(rd, val),
-                               [_reg(rd), _imm(val)])
+            if rn == 0xF:
+                mnemonic = "mvns" if s else "mvn"
+                return Instruction(address, raw, mnemonic, _op_str_imm(rd, val),
+                                   [_reg(rd), _imm(val)])
+            mnemonic = "orns.w" if s else "orn.w"
+            return Instruction(address, raw, mnemonic,
+                               "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
+                                                _fmt_num(val)),
+                               [_reg(rd), _reg(rn), _imm(val)])
+        if op == 4:  # EOR; EORS.W with Rd=PC prints as TEQ.W.
+            val = _signed32(value)
+            if s and rd == ARM_REG_PC:
+                return Instruction(address, raw, "teq.w",
+                                   "%s, #%s" % (_REG_NAMES[rn], _fmt_num(val)),
+                                   [_reg(rn), _imm(val)])
+            mnemonic = "eors.w" if s else "eor.w"
+            return Instruction(address, raw, mnemonic,
+                               "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
+                                                _fmt_num(val)),
+                               [_reg(rd), _reg(rn), _imm(val)])
         if op == 8:  # ADD; ADDS.W with Rd=PC prints as CMN.W.
             val = _signed32(value)
             if s and rd == ARM_REG_PC:
@@ -513,6 +543,20 @@ def _decode32(hw1, hw2, raw, address):
                                    "%s, #%s" % (_REG_NAMES[rn], _fmt_num(val)),
                                    [_reg(rn), _imm(val)])
             mnemonic = "adds.w" if s else "add.w"
+            return Instruction(address, raw, mnemonic,
+                               "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
+                                                _fmt_num(val)),
+                               [_reg(rd), _reg(rn), _imm(val)])
+        if op == 9:  # ADC
+            val = _signed32(value)
+            mnemonic = "adcs.w" if s else "adc.w"
+            return Instruction(address, raw, mnemonic,
+                               "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
+                                                _fmt_num(val)),
+                               [_reg(rd), _reg(rn), _imm(val)])
+        if op == 0xA:  # SBC
+            val = _signed32(value)
+            mnemonic = "sbcs.w" if s else "sbc.w"
             return Instruction(address, raw, mnemonic,
                                "%s, %s, #%s" % (_REG_NAMES[rd], _REG_NAMES[rn],
                                                 _fmt_num(val)),

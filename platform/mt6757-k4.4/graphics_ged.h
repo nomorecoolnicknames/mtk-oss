@@ -64,7 +64,54 @@ struct ged_bridge_package {
 #define GED_ERROR_CMD_NOT_PROCESSED 6
 #define GED_ERROR_INVALID_PARAMS 7
 
-#define GED_LOG_BUF_NAME_LENGTH 64
-#define GED_BRIDGE_IN_LOGBUF_SIZE 320
+#define GED_LOG_BUF_NAME_LENGTH 64     // ged_log.h:25
+#define GED_BRIDGE_IN_LOGBUF_SIZE 320  // ged_bridge.h:94
+
+/* Largest info value the stock libged accepts in ged_query_info: 19
+ * (0x13). Evidence: Pro 7s stock libged.so ged_query_info .text:0x2870
+ * compares r1 against #19 (movle/movgt) and rejects above it with
+ * GED_ERROR_INVALID_PARAMS; the live probe confirms 0x13 is answered with
+ * the ioctl result. For context, the 4.4 kernel enum ends at GED_FPS
+ * (0x12) with GED_UNDEFINED = 0x13 (ged_type.h:29-52), and the kernel
+ * answers any info value (default 0, ged_dvfs.c ged_query_info). */
+#define MTK_GED_QUERY_INFO_MAX 0x13
+
+/* Bridge input/output shapes: ged_bridge.h:77-244. Field names match the
+ * MT6735 header so the shared sources compile unchanged; the kernel member
+ * names are noted where they differ. GED_LOG_BUF_HANDLE is unsigned int
+ * (ged_type.h:21), GED_ERROR an enum (ged_error.h:17-28). */
+struct ged_bridge_in_logbufget {
+    char name[GED_LOG_BUF_NAME_LENGTH];  // acName, ged_bridge.h:79
+};
+struct ged_bridge_out_logbufget {
+    int32_t error;    // eError, ged_bridge.h:86
+    uint32_t handle;  // hLogBuf, ged_bridge.h:87
+};
+struct ged_bridge_in_logbufwrite {
+    uint32_t handle;                    // hLogBuf, ged_bridge.h:99
+    int32_t attrs;                      // attrs, ged_bridge.h:100
+    char text[GED_BRIDGE_IN_LOGBUF_SIZE];  // acLogBuf, ged_bridge.h:101
+};
+struct ged_bridge_out_error {
+    int32_t error;    // eError, ged_bridge.h:107
+};
+struct ged_bridge_in_logbufreset {
+    uint32_t handle;  // hLogBuf, ged_bridge.h:117
+};
+struct ged_bridge_in_query_info {
+    int32_t type;     // eType, ged_bridge.h:170
+};
+struct ged_bridge_out_query_info {
+    uint32_t retrieve;  // unsigned long in the kernel, ged_bridge.h:177; a 32-bit caller passes 4 bytes
+};
+struct ged_bridge_in_dvfs_probe {
+    int32_t pid;      // pid, ged_bridge.h:203
+};
+
+/* MT6757 only: EVENT_NOTIFY shapes (ged_bridge.h:234-244). */
+struct ged_bridge_in_event_notify {
+    int32_t event;  // GED_DVFS_VSYNC_OFFSET_SWITCH_CMD eEvent, ged_bridge.h:236
+    uint8_t sw;     // bool bSwitch, ged_bridge.h:237
+};
 
 #endif /* MTK_GRAPHICS_GED_H */
