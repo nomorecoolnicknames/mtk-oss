@@ -19,10 +19,17 @@ rm -rf "$EMPTY"
 mkdir -p "$EMPTY"
 fail=0
 
-for suite in ccci_fsd ccci_mdinit gsm0710muxd; do
+SUITES="ccci_fsd ccci_mdinit gsm0710muxd"
+for suite in $SUITES; do
+    mkdir -p "$OUT/$suite"
+    ( CCCI_CONFIG_DIR_OVERRIDE="$EMPTY" MUXD_LONG_BYTES="${MUXD_LONG_BYTES:-65536}" \
+        "$HERE/../$suite/run.sh" "$OUT/$suite" > "$OUT/$suite.log" 2>&1; echo $? > "$OUT/$suite.rc" ) &
+done
+wait
+for suite in $SUITES; do
     echo "================ no-config $suite ================"
-    if CCCI_CONFIG_DIR_OVERRIDE="$EMPTY" MUXD_LONG_BYTES="${MUXD_LONG_BYTES:-65536}" \
-        "$HERE/../$suite/run.sh" "$OUT/$suite"; then
+    cat "$OUT/$suite.log"
+    if [ "$(cat "$OUT/$suite.rc")" = 0 ]; then
         echo "NOCONFIG PASS $suite"
     else
         echo "NOCONFIG FAIL $suite"

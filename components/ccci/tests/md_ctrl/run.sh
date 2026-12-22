@@ -15,6 +15,11 @@ OUT=${1:?usage: run.sh <outdir>}
 mkdir -p "$OUT"
 STOCK=$MTKOSS_SYSROOT/system/bin/md_ctrl
 [ -f "$STOCK" ] || { echo "no stock md_ctrl at $STOCK"; exit 2; }
+# The stock binary decides the word size; the replacement is built the same way.
+if [ "$(od -An -tu1 -j4 -N1 "$STOCK" | tr -d ' ')" = 2 ]; then
+    ARMCC=$REPO/tools/emu/armcc64 RUN32=$REPO/tools/emu/run64
+    echo "stock md_ctrl is 64-bit"
+fi
 OURS=$OUT/md_ctrl
 SHIM=$OUT/harness.so
 MTKOSS_DEVICE=${MTKOSS_DEVICE:-ctyon-ct07}
@@ -23,7 +28,7 @@ mkdir -p "$CONF_DIR"
 if [ -z "${CCCI_CONFIG_DIR_OVERRIDE:-}" ]; then
     cp "$REPO/devices/$MTKOSS_DEVICE/ccci/"*.conf "$CONF_DIR"/ 2>/dev/null || true
 fi
-INC="-I$REPO/platform/mt6735-k3.18 -I$REPO/common/config"
+INC="-I${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18} -I$REPO/common/config"
 rm -f "$OUT"/journal-*.txt "$OUT"/stdout-*.txt "$OUT"/stderr-*.txt "$OUT"/exit-*.txt
 
 echo "=== building"

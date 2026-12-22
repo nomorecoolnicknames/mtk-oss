@@ -24,10 +24,19 @@ python3 "$REPO/tools/ccci-port-table.py" \
     --header "$OUT/ccci_port_table_generated.h" \
     "$MUXREPORT" || exit 2
 
+# The suites are independent; "config" runs three of them again without a configuration, in its
+# own directory.  Each writes its log, and the logs are printed in order.
+SUITES="muxreport md_ctrl libccci_util ccci_mdinit ccci_fsd gsm0710muxd config"
+for suite in $SUITES; do
+    mkdir -p "$OUT/$suite"
+    ( "$HERE/$suite/run.sh" "$OUT/$suite" > "$OUT/$suite.log" 2>&1; echo $? > "$OUT/$suite.rc" ) &
+done
+wait
 fail=0
-for suite in muxreport md_ctrl libccci_util ccci_mdinit ccci_fsd gsm0710muxd config; do
+for suite in $SUITES; do
     echo "================ $suite ================"
-    if "$HERE/$suite/run.sh" "$OUT/$suite"; then
+    cat "$OUT/$suite.log"
+    if [ "$(cat "$OUT/$suite.rc")" = 0 ]; then
         echo "SUITE PASS $suite"
     else
         echo "SUITE FAIL $suite"

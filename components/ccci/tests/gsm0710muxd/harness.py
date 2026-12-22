@@ -62,7 +62,8 @@ if not os.environ.get("CCCI_CONFIG_DIR_OVERRIDE"):
         for name in os.listdir(dev_conf):
             if name.endswith(".conf"):
                 shutil.copyfile(os.path.join(dev_conf, name), os.path.join(CONF_DIR, name))
-INC = ["-I" + os.path.join(REPO, "platform", "mt6735-k3.18"),
+INC = ["-I" + (os.environ.get("MTKOSS_PLATFORM_DIR") or
+               os.path.join(REPO, "platform", "mt6735-k3.18")),
        "-I" + os.path.join(REPO, "common", "config"),
        "-DMTKOSS_CONFIG_DIR=\"%s\"" % CONF_DIR]
 

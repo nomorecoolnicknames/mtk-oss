@@ -32,7 +32,7 @@ mkdir -p "$CONF_DIR"
 if [ -z "${CCCI_CONFIG_DIR_OVERRIDE:-}" ]; then
     cp "$repo/devices/$MTKOSS_DEVICE/ccci/"*.conf "$CONF_DIR"/ 2>/dev/null || true
 fi
-INC="-I$repo/platform/mt6735-k3.18 -I$repo/common/config"
+INC="-I${MTKOSS_PLATFORM_DIR:-$repo/platform/mt6735-k3.18} -I$repo/common/config"
 fail=0
 pass=0
 kfail=0
@@ -94,18 +94,31 @@ case_diff() {
 	stock_rc=$(run_one "$STOCK" "$scn" "$stock_j")
 	mine_rc=$(run_one "$MINE" "$scn" "$mine_j")
 	log "   stock exit $stock_rc, ours exit $mine_rc"
+	# exit(15) right after "Get nvram restore ready fail": the Android 7 daemon.
+	if [ "$name" = 04-nvram-never-ready ] && [ "$stock_rc" = 15 ] && [ "$mine_rc" = 0 ]; then
+		if out=$(python3 "$here/compare.py" "$stock_j" "$mine_j" --stock-exits-at-aee \
+			--stock-binary="$STOCK" 2>&1); then
+			log "   whole journal: $out"
+			log "PASS $name (documented difference: ours boots the modem, SPEC.md section 7)"
+			pass=$((pass + 1))
+		else
+			log "FAIL $name: $out"
+			fail=$((fail + 1))
+		fi
+		return
+	fi
 	if [ "$want_mode" = "full" ] && [ "$stock_rc" != "$mine_rc" ]; then
 		log "FAIL $name: exit status stock=$stock_rc ours=$mine_rc"
 		fail=$((fail + 1))
 		return
 	fi
-	if out=$(python3 "$here/compare.py" "$stock_j" "$mine_j" 2>&1); then
+	if out=$(python3 "$here/compare.py" "$stock_j" "$mine_j" --stock-binary="$STOCK" 2>&1); then
 		log "   whole journal: $out"
 	else
 		log "   whole journal: $out"
 		ok=0
 	fi
-	if out=$(python3 "$here/compare.py" "$stock_j" "$mine_j" --dispatcher 2>&1); then
+	if out=$(python3 "$here/compare.py" "$stock_j" "$mine_j" --dispatcher --stock-binary="$STOCK" 2>&1); then
 		log "   dispatcher:    $out"
 	else
 		log "   dispatcher:    $out"

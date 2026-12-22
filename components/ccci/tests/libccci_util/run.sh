@@ -24,7 +24,7 @@ mkdir -p "$CONF_DIR"
 if [ -z "${CCCI_CONFIG_DIR_OVERRIDE:-}" ]; then
     cp "$REPO/devices/$MTKOSS_DEVICE/ccci/"*.conf "$CONF_DIR"/ 2>/dev/null || true
 fi
-INC="-I$REPO/platform/mt6735-k3.18 -I$REPO/common/config -I$CCCI/src/libccci_util"
+INC="-I${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18} -I$REPO/common/config -I$CCCI/src/libccci_util"
 rm -f "$OUT"/out-*.txt "$OUT"/journal-*.txt "$OUT"/err-*.txt "$OUT"/exit-*.txt
 
 echo "=== building"

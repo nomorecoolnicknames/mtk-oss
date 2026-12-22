@@ -22,7 +22,14 @@ Modes:
                  of the daemon the replacement is responsible for.
 
 Options:
-  (none beyond the modes above)
+  --stock-binary=FILE
+      image types the kernel of this platform knows and the stock binary has no
+      name for are left out of our journal, if the probe found nothing: the
+      replacement takes the list from the kernel's table, which grew after 3.18.
+      How many probes were left out is printed.
+  --stock-exits-at-aee
+      the stock journal ends at its aee_system_exception call (the Android 7
+      daemon exits there); ours must be identical up to and including it.
 
 The boot-time sim-slot set-up (GET_CFG_SETTING, SIM_SWITCH_TYPE,
 STORE_SIM_MODE, UPDATE_SIM_SLOT_CFG) and the recovery GET_MD_TYPE are compared
@@ -132,15 +139,41 @@ def opens_devinfo(path):
     return False
 
 
-def compare(stock, ours, die_at_secdrv, dispatcher=False):
+IMG_PROBE = re.compile(r'^access /(?:custom/)?etc/firmware/(modem_\d_\w+_n\.img) mode=0 -> errno:2$')
+
+
+def drop_newer_images(lines, binary):
+    """Our journal without failed probes of images the stock binary cannot name."""
+    names = open(binary, 'rb').read()
+    kept = [l for l in lines
+            if not (IMG_PROBE.match(l) and
+                    IMG_PROBE.match(l).group(1).encode() not in names)]
+    return kept, len(lines) - len(kept)
+
+
+def compare(stock, ours, die_at_secdrv, dispatcher=False, binary=None, exits_at_aee=False):
     a = contract_lines(stock, dispatcher)
     b = contract_lines(ours, dispatcher)
+    note = ''
+    if binary:
+        b, dropped = drop_newer_images(b, binary)
+        if dropped:
+            note = ' (and %d probes of image types only the kernel table has)' % dropped
+    if exits_at_aee:
+        if not a or not a[-1].startswith('aee '):
+            return False, 'the stock journal does not end at its aee call'
+        # the Android 6 daemon names the module "external.ccci_mdinit"
+        b = [re.sub(r'^(aee \S+) external\.', r'\1 ', l) for l in b]
+        if a != b[:len(a)]:
+            return False, 'the journals differ before the aee call'
+        return True, 'identical: %d contract events up to the aee call, where the stock exits%s' % (
+            len(a), note)
     n = 0
     while n < len(a) and n < len(b) and a[n] == b[n]:
         n += 1
     if n == len(a) == len(b):
-        return True, 'identical: %d contract events%s' % (
-            n, ' after the boot node' if dispatcher else '')
+        return True, 'identical: %d contract events%s%s' % (
+            n, ' after the boot node' if dispatcher else '', note)
     if die_at_secdrv and n < len(b) and \
             re.match(r'^open /sys/kernel/ccci/boot', b[n]):
         stock_devinfo = n == len(a) and opens_devinfo(stock)
@@ -163,7 +196,12 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     die = '--die-at-secdrv' in sys.argv
     dispatcher = '--dispatcher' in sys.argv
-    ok, why = compare(args[0], args[1], die, dispatcher)
+    binary = None
+    for a in sys.argv[1:]:
+        if a.startswith('--stock-binary='):
+            binary = a.split('=', 1)[1]
+    ok, why = compare(args[0], args[1], die, dispatcher, binary,
+                      '--stock-exits-at-aee' in sys.argv)
     print(why)
     return 0 if ok else 1
 

@@ -525,7 +525,8 @@ static const char* status_file_value(const char* name) {
     if (strlen(name) < 7 || strcmp(name + strlen(name) - 7, ".status") != 0) return NULL;
     f = fopen(path, "r");
     if (!f) return NULL;
-    if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
+    /* Not fgets: the compiler makes it fgets_unlocked, which Android 7's libc lacks. */
+    if (fscanf(f, "%95[^\n]", buf) != 1) buf[0] = '\0';
     fclose(f);
     n = strlen(buf);
     while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';

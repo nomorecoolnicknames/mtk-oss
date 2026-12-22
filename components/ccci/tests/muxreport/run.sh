@@ -16,6 +16,11 @@ OUT=${1:?usage: run.sh <outdir>}
 mkdir -p "$OUT"
 STOCK=$MTKOSS_SYSROOT/system/bin/muxreport
 [ -f "$STOCK" ] || { echo "no stock muxreport at $STOCK"; exit 2; }
+# The stock binary decides the word size; the replacement is built the same way.
+if [ "$(od -An -tu1 -j4 -N1 "$STOCK" | tr -d ' ')" = 2 ]; then
+    ARMCC=$REPO/tools/emu/armcc64 RUN32=$REPO/tools/emu/run64
+    echo "stock muxreport is 64-bit"
+fi
 OURS=$OUT/muxreport
 SHIM=$OUT/harness.so
 MTKOSS_DEVICE=${MTKOSS_DEVICE:-ctyon-ct07}
@@ -24,7 +29,7 @@ mkdir -p "$CONF_DIR"
 if [ -z "${CCCI_CONFIG_DIR_OVERRIDE:-}" ]; then
     cp "$REPO/devices/$MTKOSS_DEVICE/ccci/"*.conf "$CONF_DIR"/ 2>/dev/null || true
 fi
-INC="-I$REPO/platform/mt6735-k3.18 -I$REPO/common/config -I$OUT"
+INC="-I${MTKOSS_PLATFORM_DIR:-$REPO/platform/mt6735-k3.18} -I$REPO/common/config -I$OUT"
 rm -f "$OUT"/journal-*.txt "$OUT"/stdout-*.txt "$OUT"/stderr-*.txt "$OUT"/exit-*.txt
 
 echo "=== building"
@@ -211,7 +216,7 @@ rm -f "$OUT/kcheck.trace"
 $RUN32 -E LD_PRELOAD="$SHIM" -E SHIM_JOURNAL="$OUT/kcheck.trace" \
 	-E SHIM_PROPS="$MD1_ONLY" -E 'SHIM_FILES=/sys/kernel/ccci/version=3\n' \
 	"$OURS" 7 >"$OUT/kcheck.out" 2>"$OUT/kcheck.err"
-if [ $? -eq 0 ] && ! grep -q "^OPEN /dev/" "$OUT/kcheck.trace"; then
+if [ $? -eq 0 ] && ! grep "^OPEN /dev/" "$OUT/kcheck.trace" | grep -qv " /dev/__properties__ "; then
 	echo "PASS kernel answer case=7 disabled MD2 opens no node"
 else
 	echo "FAIL kernel answer case=7 touched a device node"

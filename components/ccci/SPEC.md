@@ -1544,6 +1544,16 @@ stopping `emdlogger1` in the four-service stop path.
 * **`aee_system_exception`**: the one call in the nvram timeout path is now
   implemented and compared (scenario 04). Other mrdump paths in the blob were
   not exercised.
+* **NVRAM never ready, two generations.** After that call the Android 6 daemon
+  (CT07) goes on and boots the modem; the Android 7 one (M5c files) calls
+  `exit(15)` (`0x4942`-`0x494a` in that binary) and init starts it again. The
+  replacement does what the Android 6 one does. Scenario 04 accepts the exit
+  only when the journals are identical up to and including the call.
+* **Modem image types.** The daemon probes `modem_<n>_<type>_n.img` for the
+  types of the kernel's own table (`CCCI_FW_IMAGE_TYPE_TABLE`). On 4.9 the table
+  has 21 types and the M5c stock daemon, written for 3.18, knows the first
+  seven; the replacement probes them all. The comparison leaves out only failed
+  probes of names that are not in the stock binary, and prints how many.
 * **`release_wake_lock("ccci_fsd")`**: now called in the stop paths as in the
   blob (`0x6414`, `0x7d52`); the test world's `libhardware_legacy` backend
   does not make the sysfs write observable in the journal, so this is matched
