@@ -24,7 +24,8 @@ Classes:
 | gnss | `chip.download_*`, `chip.config_table_*`, `chip.sv_order_*`, `chip.tables_file` | S | done: `libmnl.so` has no symbols for these regions, so `platform/*/gnss_releases.h` lists the libmnl builds by file SHA-256 (a list of MediaTek releases, not of phones); an unknown build is logged with its hash |
 | gnss | `chip.dev`, `chip.pwrctl`, `chip.state`, `chip.nvram`, `chip.calib`, `nmea.dev`, `data.dir`, `hal.socket_dir`, `agps.socket_dir`, `chip.id`, `chip.tick_ms`, `chip.rx_buffer` | P | done: the daemon's defaults were already these values |
 | gnss | `log.verbose`, `log.file`, `log.file_max` | M | the phone's choice of logging, not hardware |
-| fm | all ten keys | P | done: every value equals `platform/*/fm_defaults.h` |
+| fm | nine customer keys | S | done: read from the stock `CUST_get_cfg` by `tools/fm-extract.py` |
+| fm | `chipid_property` | P | done: `platform/*/fm_defaults.h` |
 | graphics | `memtrack_ion_clients_dir` | M | the stock memtrack HAL of this phone uses the `/d` alias of debugfs; the differential test compares paths |
 | hwc | `chip_hw_code` | T | read into the configuration but not used by the composer; the tests' tap reads it. On a phone it would be K (`/proc/chip/hw_code`) |
 | fgauge | `kmsg_writable` | T | builds the emulated `/dev/kmsg`; `fuelgauged` ignores it |

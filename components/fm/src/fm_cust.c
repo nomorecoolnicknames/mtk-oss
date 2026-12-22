@@ -50,15 +50,15 @@ void CUST_get_cfg(struct CUST_cfg_ds* cfg) {
         cfg->chip = FM_DEFAULT_CHIP_ID;
     }
 
-    cfg->band = (int32_t)mtkoss_config_int(conf, "band", FM_DEFAULT_BAND);
-    cfg->low_band = (int32_t)mtkoss_config_int(conf, "low_band", FM_DEFAULT_LOW_BAND);
-    cfg->high_band = (int32_t)mtkoss_config_int(conf, "high_band", FM_DEFAULT_HIGH_BAND);
-    cfg->seek_space = (int32_t)mtkoss_config_int(conf, "seek_space", FM_DEFAULT_SEEK_SPACE);
-    cfg->max_scan_num = (int32_t)mtkoss_config_int(conf, "max_scan_num", FM_DEFAULT_MAX_SCAN_NUM);
-    cfg->seek_lev = (int32_t)mtkoss_config_int(conf, "seek_lev", FM_DEFAULT_SEEK_LEV);
-    cfg->scan_sort = (int32_t)mtkoss_config_int(conf, "scan_sort", FM_DEFAULT_SCAN_SORT);
-    cfg->short_ana_sup = mtkoss_config_bool(conf, "short_ana_sup", FM_DEFAULT_SHORT_ANA_SUP);
-    cfg->rssi_th_l2 = (int32_t)mtkoss_config_int(conf, "rssi_th_l2", FM_DEFAULT_RSSI_TH_L2);
+    cfg->band = (int32_t)mtkoss_config_int(conf, "band", FM_STOCK_BAND);
+    cfg->low_band = (int32_t)mtkoss_config_int(conf, "low_band", FM_STOCK_LOW_BAND);
+    cfg->high_band = (int32_t)mtkoss_config_int(conf, "high_band", FM_STOCK_HIGH_BAND);
+    cfg->seek_space = (int32_t)mtkoss_config_int(conf, "seek_space", FM_STOCK_SEEK_SPACE);
+    cfg->max_scan_num = (int32_t)mtkoss_config_int(conf, "max_scan_num", FM_STOCK_MAX_SCAN_NUM);
+    cfg->seek_lev = (int32_t)mtkoss_config_int(conf, "seek_lev", FM_STOCK_SEEK_LEV);
+    cfg->scan_sort = (int32_t)mtkoss_config_int(conf, "scan_sort", FM_STOCK_SCAN_SORT);
+    cfg->short_ana_sup = mtkoss_config_bool(conf, "short_ana_sup", FM_STOCK_SHORT_ANA_SUP);
+    cfg->rssi_th_l2 = (int32_t)mtkoss_config_int(conf, "rssi_th_l2", FM_STOCK_RSSI_TH_L2);
     cfg->fake_chan = &g_fake_desc;
 
     mtkoss_config_free(conf);

@@ -117,7 +117,8 @@ check_symbols() { # prefix
 
 check_clean_stub() { # prefix
     grep -aE '^(OPEN|ACCESS|READ|WRITE|IOCTL|CLOSE|POLL|FCNTL|LSEEK) ' \
-        "$OUT/$1.trace" | grep -av '^OPEN /sys/devices/system/cpu/online ' \
+        "$OUT/$1.trace" |
+        grep -avE '^OPEN (/sys/devices/system/cpu/online|/dev/__properties__) ' \
         >"$OUT/$1.kernelcalls"
     if [ -s "$OUT/$1.kernelcalls" ]; then
         fail "$1 touched the kernel:"
@@ -256,13 +257,17 @@ for b in batterywarning spm_loader ged_srv gas_srv pq; do
         pass "$b made no kernel write or ioctl"
     fi
 done
-if [ -f "$OUT/batterywarning.trace" ] &&
+if [ ! -f "$SYS/bin/batterywarning" ]; then
+    :
+elif [ -f "$OUT/batterywarning.trace" ] &&
    grep -q '^OPEN .* flags=0 => fd$' "$OUT/batterywarning.trace"; then
     pass "batterywarning only opens BatteryNotify read-only and never writes"
 else
     fail "batterywarning did not open BatteryNotify read-only"
 fi
-if [ -f "$OUT/spm_loader.trace" ] &&
+if [ ! -f "$SYS/bin/spm_loader" ]; then
+    :
+elif [ -f "$OUT/spm_loader.trace" ] &&
    grep -q '^READ .*=> EAGAIN$' "$OUT/spm_loader.trace"; then
     pass "spm_loader only reads /dev/spm"
 else

@@ -70,7 +70,7 @@ build_cust "$OUT/libfmcust.override.so" "$OVERRIDE_CONF"
     -Wno-unused-function
 
 "$ARMCC" --so "${INC[@]}" "$HERE/fmrec.c" -o "$OUT/fmrec.so" \
-    -Wall -Wno-unused-parameter
+    -ldl -Wall -Wno-unused-parameter
 "$ARMCC" "${INC[@]}" "$HERE/fm_cust_driver.c" -o "$OUT/fm_cust_driver" \
     -ldl -Wall -Wno-unused-parameter
 "$ARMCC" "${INC[@]}" "$HERE/fm_jni_driver.cpp" -o "$OUT/fm_jni_driver" \

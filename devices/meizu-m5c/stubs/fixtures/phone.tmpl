@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Meizu M5c kernel surfaces for the stub-library differential test. The M5c
+# defconfig sets CONFIG_MTK_AEE_FEATURE, CONFIG_MTK_AEE_AED and CONFIG_MTK_BOOT
+# and leaves CONFIG_MTK_AEE_MRDUMP unset, so /sys/module/mrdump is absent.
+chr	@STUBS_AED_DEV_EE@	-
+chr	@STUBS_AED_DEV_KE@	-
+ro	@STUBS_AED_PROC_EE_COREDUMP@	
+ro	@STUBS_AED_PROC_REBOOT_REASON@	mtk_ram_console not enabled.
+rw	@STUBS_BOOT_MODE_ATTR@	@STUBS_DEFAULT_BOOT_MODE_TEXT@

@@ -16,19 +16,24 @@ equal the platform defaults.
 | Key | Type | Default | Meaning | How to find it on a phone |
 |---|---|---|---|---|
 | `chipid_property` | string | `persist.mtk.wcn.combo.chipid` | Android property whose value selects the FM chip through the stock property table (e.g. `0x0321` -> `0x6627`). | `getprop \| grep -i 'wcn\|chipid'` on the booted phone; the stock `libfmcust.so` string table contains the property name too. |
-| `band` | int | `1` (`FM_BAND_UE`) | Customer band code used in every power-up/tune/seek ioctl: `1` UE 87.5–108 MHz, `2` Japan 76–90 MHz, `3` Japan wide 76–108 MHz, `4` special. | Read the stock `libfmcust.so` constant (`CUST_get_cfg`) or the phone's region; the kernel accepts the codes in `inc/fm_config.h:11-16`. |
-| `low_band` | int | `8750` | Low band edge in 10 kHz units; `FMR_pwr_up` rejects frequencies outside this range without any ioctl. | Stock `libfmcust.so` `CUST_cfg_ds.low_band`; legal values are 8750 for UE/JapanW, 7600 for Japan. |
-| `high_band` | int | `10800` | High band edge in 10 kHz units. | Stock `libfmcust.so` `CUST_cfg_ds.high_band`; 10800 for UE/JapanW, 9000 for Japan. |
-| `seek_space` | int | `1` | Stock customer field `seek_space`; the JNI policy maps `5` to 50 kHz, `2` to 200 kHz, anything else (including stock `1`) to 100 kHz. | Stock `libfmcust.so` `CUST_cfg_ds.seek_space`. |
-| `max_scan_num` | int | `80` | Customer scan channel limit exposed in `CUST_cfg_ds` (the stock JNI scans the whole band). | Stock `libfmcust.so` `CUST_cfg_ds.max_scan_num`. |
-| `seek_lev` | int | `4` | Seek threshold field reported in `CUST_cfg_ds.seek_lev`. | Stock `libfmcust.so` `CUST_cfg_ds.seek_lev`. |
-| `scan_sort` | int | `0` (`FM_SCAN_SORT_NON`) | Customer scan sort mode: `0` none, `1` ascending RSSI, `2` descending RSSI. | Stock `libfmcust.so` `CUST_cfg_ds.scan_sort`; the reference phone uses none. |
-| `short_ana_sup` | bool | `true` (`1`) | Whether `switchAntenna` is allowed to issue `FM_IOCTL_ANA_SWITCH`; when false the JNI returns `-ERR_UNSUPT_SHORTANA` without an ioctl. | Stock `libfmcust.so` `CUST_cfg_ds.short_ana_sup`; the reference chip supports the short-antenna switch. |
-| `rssi_th_l2` | int | `-102` | Short-antenna RSSI threshold field reported in `CUST_cfg_ds.rssi_th_l2`. | Stock `libfmcust.so` `CUST_cfg_ds.rssi_th_l2`. |
+| `band` | int | stock library | Customer band code used in every power-up/tune/seek ioctl: `1` UE 87.5–108 MHz, `2` Japan 76–90 MHz, `3` Japan wide 76–108 MHz, `4` special. | Read the stock `libfmcust.so` constant (`CUST_get_cfg`) or the phone's region; the kernel accepts the codes in `inc/fm_config.h:11-16`. |
+| `low_band` | int | stock library | Low band edge in 10 kHz units; `FMR_pwr_up` rejects frequencies outside this range without any ioctl. | Stock `libfmcust.so` `CUST_cfg_ds.low_band`; legal values are 8750 for UE/JapanW, 7600 for Japan. |
+| `high_band` | int | stock library | High band edge in 10 kHz units. | Stock `libfmcust.so` `CUST_cfg_ds.high_band`; 10800 for UE/JapanW, 9000 for Japan. |
+| `seek_space` | int | stock library | Stock customer field `seek_space`; the JNI policy maps `5` to 50 kHz, `2` to 200 kHz, anything else (including stock `1`) to 100 kHz. | Stock `libfmcust.so` `CUST_cfg_ds.seek_space`. |
+| `max_scan_num` | int | stock library | Customer scan channel limit exposed in `CUST_cfg_ds` (the stock JNI scans the whole band). | Stock `libfmcust.so` `CUST_cfg_ds.max_scan_num`. |
+| `seek_lev` | int | stock library | Seek threshold field reported in `CUST_cfg_ds.seek_lev`. | Stock `libfmcust.so` `CUST_cfg_ds.seek_lev`. |
+| `scan_sort` | int | stock library | Customer scan sort mode: `0` none, `1` ascending RSSI, `2` descending RSSI. | Stock `libfmcust.so` `CUST_cfg_ds.scan_sort`; the reference phone uses none. |
+| `short_ana_sup` | bool | stock library | Whether `switchAntenna` is allowed to issue `FM_IOCTL_ANA_SWITCH`; when false the JNI returns `-ERR_UNSUPT_SHORTANA` without an ioctl. | Stock `libfmcust.so` `CUST_cfg_ds.short_ana_sup`; the reference chip supports the short-antenna switch. |
+| `rssi_th_l2` | int | stock library | Short-antenna RSSI threshold field reported in `CUST_cfg_ds.rssi_th_l2`. | Stock `libfmcust.so` `CUST_cfg_ds.rssi_th_l2`. |
 
 ## Build-time stock tables
 
-Two tables exist only inside the phone's stock `system/lib/libfmcust.so`:
+A default of "stock library" is the constant the phone's own `CUST_get_cfg`
+stores; the build reads it, so the key is needed only to change it. The CT07
+and the Meizu M5c differ in one: `short_ana_sup` is 1 on the CT07 and 0 on the
+M5c.
+
+Two more tables exist only inside the phone's stock `system/lib/libfmcust.so`:
 the 16-row `persist.mtk.wcn.combo.chipid` value -> FM chip-id mapping, and
 the severe de-sense channel records (`9600/-107`, `10400/-107`,
 `10750/-224` on the reference phone).  `tools/fm-extract.py` disassembles the

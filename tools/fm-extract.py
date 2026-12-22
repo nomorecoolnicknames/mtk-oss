@@ -241,6 +241,53 @@ def extract_chip_table(image):
     return table
 
 
+# struct CUST_cfg_ds (components/fm/src/fm_cust.h): offset of each constant the
+# stock CUST_get_cfg stores, and the name it gets in the generated header.
+CUSTOMER_FIELDS = (
+    (4, "BAND"),
+    (8, "LOW_BAND"),
+    (12, "HIGH_BAND"),
+    (16, "SEEK_SPACE"),
+    (20, "MAX_SCAN_NUM"),
+    (24, "SEEK_LEV"),
+    (28, "SCAN_SORT"),
+    (32, "SHORT_ANA_SUP"),
+    (36, "RSSI_TH_L2"),
+)
+
+
+def extract_customer_values(image):
+    """The function ends with one straight block that stores the constants
+    through the structure pointer (r5, as in find_chip)."""
+    regs = {}
+    stored = {}
+    for insn in extract_function(image, image.dynamic_symbol(CUST_SYMBOL)):
+        mnemonic = insn.mnemonic
+        op_str = insn.op_str
+        reg = op_str.split(",")[0].strip()
+        if mnemonic.startswith("str"):
+            m = re.search(r"\[r5(?:, #(0x[0-9a-fA-F]+|\d+))?\]", op_str)
+            if m and mnemonic in ("str", "str.w"):
+                stored[int(m.group(1) or "0", 0)] = regs.get(reg)
+        elif mnemonic in ("movw", "mov", "movs", "mov.w") and "#" in op_str:
+            regs[reg] = parse_imm(op_str)
+        elif mnemonic in ("mvn", "mvn.w") and "#" in op_str:
+            regs[reg] = ~parse_imm(op_str)
+        elif mnemonic in ("bl", "blx"):
+            for name in ("r0", "r1", "r2", "r3", "ip", "r12", "lr"):
+                regs.pop(name, None)
+        elif not mnemonic.startswith(("b", "cb", "cmp", "push")):
+            regs.pop(reg, None)
+    values = []
+    for offset, name in CUSTOMER_FIELDS:
+        value = stored.get(offset)
+        if value is None:
+            raise ValueError("%s: %s does not store a constant at offset %d (%s)"
+                             % (image.path, CUST_SYMBOL, offset, name))
+        values.append((name, value))
+    return values
+
+
 def extract_fake_channels(image):
     best = []
     for section in image.elf.iter_sections():
@@ -288,7 +335,7 @@ def c_string(text):
     return "".join(out)
 
 
-def emit_header(chip_table, fake_channels):
+def emit_header(chip_table, fake_channels, customer):
     lines = [
         "// SPDX-License-Identifier: Apache-2.0",
         "/* Generated from the phone's stock libfmcust.so by tools/fm-extract.py. */",
@@ -316,6 +363,12 @@ def emit_header(chip_table, fake_channels):
     lines += [
         "};",
         "#define FM_STOCK_FAKE_CHANNEL_COUNT %d" % len(fake_channels),
+        "",
+        "/* Customer constants of the stock CUST_get_cfg. */",
+    ]
+    for name, value in customer:
+        lines.append("#define FM_STOCK_%s (%d)" % (name, value))
+    lines += [
         "",
         "#endif /* MTKOSS_FM_STOCK_GENERATED_H */",
         "",
@@ -356,12 +409,13 @@ def main():
         try:
             chip_table = extract_chip_table(image)
             fake_channels = extract_fake_channels(image)
+            customer = extract_customer_values(image)
         finally:
             image.close()
         os.makedirs(args.out_dir, exist_ok=True)
         write_if_changed(
             os.path.join(args.out_dir, "fm_stock_generated.h"),
-            emit_header(chip_table, fake_channels),
+            emit_header(chip_table, fake_channels, customer),
         )
     except (OSError, ValueError) as exc:
         sys.stderr.write("fm-extract: %s\n" % exc)

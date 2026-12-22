@@ -722,13 +722,16 @@ int property_get(const char* key, char* value, const char* default_value) {
     return len;
 }
 
+/* The Android 7 linker keeps its own libdl entry at the head of the library
+ * list, where RTLD_NEXT never finds it; android_dlopen_ext is the same call
+ * under a name this shim does not take. */
+void* android_dlopen_ext(const char* path, int flags, const void* extinfo);
+
 static void* real_dlopen(const char* path, int flags) {
     typedef void* (*dlopen_fn)(const char*, int);
     static dlopen_fn fn;
-    if (!fn) {
-        fn = (dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
-    }
-    return fn ? fn(path, flags) : NULL;
+    if (!fn) fn = (dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
+    return fn ? fn(path, flags) : android_dlopen_ext(path, flags, NULL);
 }
 
 void* dlopen(const char* filename, int flags) {

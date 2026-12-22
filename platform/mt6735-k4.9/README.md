@@ -40,7 +40,11 @@ Headers present (each cites the 4.9 kernel source per value):
 | `hwc*.h` | hwc | not ported, proven: the M5c userspace is 64-bit and its stock composer (ELF64) speaks the 3.18 display ABI, which this kernel serves only partially — SET_OUTPUT_BUFFER (207/72) and INSERT_SESSION_BUFFERS (219/16) match no case label and return -1, and the shim-served present fence comes back with swapped fd/index members; the 32-bit blob's pixel path is unserved entirely (-ENOTTY, no vfs fallback to the native handler). No differential test can pass for any ABI view the kernel serves; the target builds the device tree's open `forge_hwc.c` (native 4.9 ABI) instead. Component still compiles against these headers; `tests/run.sh` on the M5c runs the ABI-gap proof (`components/hwc/SPEC.md` §14) |
 | `audio_*.h` | audio | not ported: the headers are here, the device test world (mixer paths, kernel configuration) is missing |
 | - | lights | not replaced: the M5c stock HAL is another implementation (`components/lights/SPEC.md` §13) |
-| - | fgauge, fm, thermal, stubs, gnss | not ported: no 4.9 headers yet. The M5c `libmnl.so` is another build than the listed ones, so gnss also needs its row in `gnss_releases.h` |
+| `fgauge_kernel.h` | fgauge | replaced: suite passes against the M5c stock pair; the kernel has gauge version 10 and computes the charge itself, so the daemon has nothing to do |
+| `fm_*.h` | fm | replaced: suite passes against the M5c stock libraries; the FM driver interface is the same as on 3.18 |
+| `stubs_kernel.h` | stubs | replaced: `libaed` returns the same values as the M5c stock one; `libmrdump` and `libperfservicenative` are compared by symbol set only, as on the CT07 |
+| - | thermal | not ported: the M5c has only `thermal_manager`, and unlike on the CT07 it has a policy file to load (`/system/etc/.tp/thermal.conf`) |
+| - | gnss | not ported: the M5c `libmnl.so` is another build than the listed ones and needs its row in a `gnss_releases.h` |
 
 An empty file under `devices/meizu-m5c/` means that nothing is set for the phone, not that the
 component was tested on it; this table says what was.
