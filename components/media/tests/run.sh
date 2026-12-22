@@ -59,18 +59,41 @@ while IFS= read -r pat; do
     grep -q -- "$pat" "$OUT/answers.trace" || fail "emulator trace missing '$pat'"
 done <"$PLAT/media-answers.trace.pats"
 
+# ---- stock scenario numbers -------------------------------------------------
+# Where the platform kernel numbers the SMI scenarios differently from the
+# kernel of the stock library, check the conversion list by name against the
+# header of that older kernel line.
+STOCK_ABI=
+if grep -q 'define MEDIA_BWC_STOCK_SCENARIOS' "$PLAT/media_bwc.h"; then
+    STOCK_ABI=1
+    OLD=$REPO/platform/mt6735-k3.18/media_bwc.h
+    sed -n '/define MEDIA_BWC_STOCK_SCENARIOS/,/^$/s/^ *X(\([0-9]*\), \([A-Z0-9_]*\)).*/\2 \1/p' \
+        "$PLAT/media_bwc.h" |
+        sort >"$OUT/scenarios.list"
+    sed -n 's/^ *MEDIA_SMI_BWC_SCEN_\([A-Z0-9_]*\) = \([0-9]*\).*/\1 \2/p' "$OLD" |
+        grep -v '^CNT ' | sort >"$OUT/scenarios.old"
+    if [ -s "$OUT/scenarios.old" ] && diff "$OUT/scenarios.old" "$OUT/scenarios.list" \
+        >"$OUT/scenarios.diff"; then
+        pass "stock scenario numbers match the 3.18 kernel header"
+    else
+        fail "stock scenario numbers, see $OUT/scenarios.diff"
+    fi
+fi
+
 # ---- differential runs -----------------------------------------------------
 run_one() { # prefix moddir driver scenario [qemu options...]
     local prefix=$1 moddir=$2 driver=$3 scen=$4
     shift 4
-    local lp
+    local lp abi=
     if [ "$moddir" = stock ]; then
+        # The stock library may speak the ABI of an older kernel (emu.c).
+        [ -n "$STOCK_ABI" ] && abi="-E EMU_STOCK_ABI=1"
         lp="/system/lib:/system/vendor/lib"
     else
         lp="$moddir:/system/lib:/system/vendor/lib"
     fi
     ( cd "$OUT" && timeout 30 "$RUN32" -E LD_PRELOAD="$OUT/libemu.so" \
-        -E LD_LIBRARY_PATH="$lp" "$@" "$OUT/$driver" "$scen" ) \
+        -E LD_LIBRARY_PATH="$lp" $abi "$@" "$OUT/$driver" "$scen" ) \
         >"$OUT/$prefix.out" 2>"$OUT/$prefix.trace"
 }
 
@@ -120,6 +143,19 @@ compare bwc_setget_fail_smi_open bwc_t setget -E EMU_FAIL_SMI_OPEN=1
 compare bwc_mmdvfs bwc_t mmdvfs
 compare bwc_mmdvfs_fail bwc_t mmdvfs -E EMU_SMI_FAIL_MMDVFS=1
 compare bwc_helpers bwc_t helpers
+
+if [ -n "$STOCK_ABI" ]; then
+    # Why the conversion exists: this kernel refuses the stock command.
+    STOCK_ABI=
+    run_one bwc_mmdvfs.stock-raw stock bwc_t mmdvfs
+    STOCK_ABI=1
+    if grep -q 'SMI ioctl cmd=0x401c4f58 -> -ENOTTY' "$OUT/bwc_mmdvfs.stock-raw.trace" &&
+        ! grep -q 'cmd=0x401c4f58' "$OUT/bwc_mmdvfs.new.trace"; then
+        pass "the platform kernel refuses the stock MMDVFS command, not ours"
+    else
+        fail "MMDVFS command size, see $OUT/bwc_mmdvfs.stock-raw.trace"
+    fi
+fi
 
 # ---- no configuration file at all -----------------------------------------
 [ -f "$OUT/config/media.conf" ] || fail "device media.conf not installed"

@@ -13,17 +13,10 @@
 #ifndef MTKOSS_MEDIA_DEFAULTS_H
 #define MTKOSS_MEDIA_DEFAULTS_H
 
-/* BWC_MONITOR::get_smi_bw_state constant.
- * unknown on k4.9: the 3.18 value 0x7e9000 (1920*1080*4) came from the stock
- * libbwc.so (SPEC.md part 2), not from kernel source, and no 4.9 kernel
- * counterpart exists -- the MTK_IOC_SMI_BWC_STATE ioctl it would read
- * (mtk_smi.h:175) has no handler in the built driver's dispatch
- * (smi_legacy.c:884-960), and no SMI constant equals 1920*1080*4 (the
- * closest, SF_HWC_PIXEL_MAX_VR, is 1920*1080*4 + 1036800,
- * smi_configuration.h:27). Would be settled by the 4.9 stock libbwc.so or an
- * on-device readback. The 3.18 value is retained only so components compile
- * unchanged; do not treat it as verified. */
-#define MEDIA_DEFAULT_MONITOR_SMI_BW_STATE 0x7e9000 /* 3.18: 0x7e9000; unknown on k4.9 (see above) */
+/* BWC_MONITOR::get_smi_bw_state constant, 1920 * 1080 * 4: a value of the
+ * stock userspace, not of the kernel. The M5c stock libbwc.so returns the same
+ * number as the CT07 one (components/media/tests, bwc_normal). */
+#define MEDIA_DEFAULT_MONITOR_SMI_BW_STATE 0x7e9000
 
 /* BWC_MONITOR::query_hwc_max_pixel fallback when get_smi_bw_state() is 0.
  * Verified on 4.9: equals SF_HWC_PIXEL_MAX_NORMAL (1920 * 1080 * 7 =

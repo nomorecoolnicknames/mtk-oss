@@ -80,6 +80,13 @@ static unsigned int g_v2_concurrency;
 static unsigned int g_smi_concurrency_cnt[MEDIA_SMI_BWC_SCEN_CNT];
 #endif
 
+#ifdef MEDIA_MMDVFS_D2_MODEL
+/* g_mmdvfs_cmd of mmdvfs_mgr.c: the values of the last SET. */
+static unsigned int g_d2_last_sensor_size;
+static unsigned int g_d2_last_sensor_fps;
+static unsigned int g_d2_last_camera_mode;
+#endif
+
 static void logline(const char* fmt, ...) {
     va_list ap;
     if (!g_log) g_log = stderr;
@@ -358,10 +365,31 @@ int property_get(const char* key, char* value, const char* default_value) {
 
 static long emulate_m4u(unsigned long cmd, void* arg) {
     uint8_t* p = arg;
+#ifdef MEDIA_M4U_KERNEL_CHECKS_PORT
+    /* The port id is the first member of every one of these structures. */
+    if (cmd == MEDIA_M4U_T_POWER_ON || cmd == MEDIA_M4U_T_POWER_OFF ||
+        cmd == MEDIA_M4U_T_DUMP_INFO || cmd == MEDIA_M4U_T_ALLOC_MVA ||
+        cmd == MEDIA_M4U_T_DEALLOC_MVA || cmd == MEDIA_M4U_T_CACHE_SYNC ||
+        cmd == MEDIA_M4U_T_DMA_OP || cmd == MEDIA_M4U_T_CONFIG_PORT) {
+        int port = *(int*)arg;
+        if (port < 0 || port >= MEDIA_M4U_PORT_UNKNOWN) {
+            logline("M4U ioctl cmd=0x%lx port=%d -> -EFAULT", cmd, port);
+            errno = EFAULT;
+            return -1;
+        }
+    }
+#endif
     if (cmd == MEDIA_M4U_T_POWER_ON || cmd == MEDIA_M4U_T_POWER_OFF ||
         cmd == MEDIA_M4U_T_DUMP_INFO || cmd == MEDIA_M4U_T_MONITOR_START ||
         cmd == MEDIA_M4U_T_MONITOR_STOP) {
         int v = p ? *(int*)p : 0;
+#ifdef MEDIA_M4U_KERNEL_NO_MONITOR
+        if (cmd == MEDIA_M4U_T_MONITOR_START || cmd == MEDIA_M4U_T_MONITOR_STOP) {
+            logline("M4U ioctl cmd=0x%lx -> -EINVAL", cmd);
+            errno = EINVAL;
+            return -1;
+        }
+#endif
         logline("M4U ioctl cmd=0x%lx arg_int=%d -> 0", cmd, v);
         return 0;
     }
@@ -522,6 +550,11 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
         char hex[MEDIA_M4U_PORT_ARRAY_LEN * 2 + 2];
         for (int i = 0; i < MEDIA_M4U_PORT_ARRAY_LEN; i++) snprintf(hex + i * 2, 3, "%02x", p[i]);
         hex[MEDIA_M4U_PORT_ARRAY_LEN * 2] = 0;
+#ifdef MEDIA_M4U_KERNEL_NO_PORT_ARRAY
+        logline("M4U ioctl CONFIG_PORT_ARRAY ports=%s -> -EINVAL", hex);
+        errno = EINVAL;
+        return -1;
+#endif
         logline("M4U ioctl CONFIG_PORT_ARRAY ports=%s -> 0", hex);
         return 0;
     }
@@ -649,12 +682,130 @@ static int v2_set_step_with_mmsys_clk(uint32_t scen, int step, int mmsys_clk_req
 }
 #endif /* MEDIA_MMDVFS_V2_MODEL */
 
+#ifdef MEDIA_MMDVFS_D2_MODEL
+/* --- MMDVFS of the 4.9 kernel, SMI_D2 build (mmdvfs_mgr.c) ----------------
+ * The panel is HD, so the default step is LOW (:118-137). The camera monitor
+ * drops its slot back after 4 s (:206-233); a test run is shorter, so the
+ * slot stays high here once a camera scenario was left. */
+static int d2_query(int scen, unsigned int sensor_size) { /* :144-187 */
+    if (sensor_size == 0) sensor_size = g_d2_last_sensor_size;
+    if ((scen == MEDIA_SMI_BWC_SCEN_VR || scen == MEDIA_SMI_BWC_SCEN_VR_SLOW) &&
+        sensor_size >= MEDIA_MMDVFS_PIXEL_NUM_SENSOR_6M)
+        return 1;
+    return scen == MEDIA_SMI_BWC_SCEN_ICFP || scen == MEDIA_SMI_BWC_SCEN_FORCE_MMDVFS;
+}
+
+static int d2_set_step(int scen, int step) { /* :235-290 */
+    if (scen < 0 || scen >= MEDIA_MMDVFS_SCEN_COUNT) return -1;
+    g_mmdvfs_scen_voltage[scen] = step;
+    g_mmdvfs_current_step = 0;
+    for (int i = 0; i < MEDIA_MMDVFS_SCEN_COUNT; i++)
+        if (g_mmdvfs_scen_voltage[i]) g_mmdvfs_current_step = 1;
+    return 0;
+}
+
+static void d2_notify(int scen, int on) { /* :344-399 */
+    if (on) {
+        if (scen == MEDIA_SMI_BWC_SCEN_VR)
+            d2_set_step(scen, d2_query(scen, 0));
+        else if (scen == MEDIA_SMI_BWC_SCEN_WFD || scen == MEDIA_SMI_BWC_SCEN_VR_SLOW ||
+                 scen == MEDIA_SMI_BWC_SCEN_VSS || scen == MEDIA_SMI_BWC_SCEN_ICFP ||
+                 scen == MEDIA_SMI_BWC_SCEN_FORCE_MMDVFS)
+            d2_set_step(scen, 1);
+        return;
+    }
+    if (scen == MEDIA_SMI_BWC_SCEN_VR || scen == MEDIA_SMI_BWC_SCEN_VR_SLOW ||
+        scen == MEDIA_SMI_BWC_SCEN_ICFP)
+        d2_set_step(MEDIA_MMDVFS_SCEN_CAM_MON, 1);
+    d2_set_step(scen, 0);
+}
+
+static void d2_handle_cmd(MTK_MMDVFS_CMD* c) { /* :292-342 */
+    int scen = (int)c->scen;
+    if (c->type == MEDIA_MMDVFS_CMD_TYPE_SET) {
+        if (c->sensor_size) g_d2_last_sensor_size = c->sensor_size;
+        if (c->sensor_fps) g_d2_last_sensor_fps = c->sensor_fps;
+        g_d2_last_camera_mode = c->camera_mode;
+    } else if (c->type != MEDIA_MMDVFS_CMD_TYPE_QUERY) {
+        logline("SMI ioctl MMDVFS invalid type=%u -> BUG()", c->type);
+        abort();
+    }
+    int step = d2_query(scen, c->sensor_size);
+    /* mmdvfs_query fills the missing values in place (:157-165). */
+    if (c->sensor_size == 0) c->sensor_size = g_d2_last_sensor_size;
+    if (c->sensor_fps == 0) c->sensor_fps = g_d2_last_sensor_fps;
+    if (c->camera_mode == MEDIA_MMDVFS_CAMERA_MODE_FLAG_DEFAULT)
+        c->camera_mode = g_d2_last_camera_mode;
+    if (c->type == MEDIA_MMDVFS_CMD_TYPE_SET)
+        c->ret = (unsigned int)d2_set_step(scen, step);
+    else if (g_mmdvfs_current_step < step)
+        c->ret = MEDIA_MMDVFS_STEP_LOW2HIGH;
+    else if (g_mmdvfs_current_step > step)
+        c->ret = MEDIA_MMDVFS_STEP_HIGH2LOW;
+    else
+        c->ret = step ? MEDIA_MMDVFS_STEP_HIGH2HIGH : MEDIA_MMDVFS_STEP_LOW2LOW;
+}
+#endif /* MEDIA_MMDVFS_D2_MODEL */
+
+#ifdef MEDIA_BWC_STOCK_SCENARIOS
+/* With EMU_STOCK_ABI=1 the SMI node also takes the requests of the stock
+ * library, which was built for the 3.18 kernel: its scenario numbers and its
+ * 28-byte MMDVFS command are converted to the platform ones and then handled
+ * (and logged) like any other request. A replacement that converts correctly
+ * thus leaves the same trace. Without the variable the node behaves like the
+ * platform kernel and refuses the 28-byte command. */
+struct stock_mmdvfs_cmd { /* 3.18 mt_smi.h MTK_MMDVFS_CMD */
+    unsigned int type, scen, sensor_size, sensor_fps, camera_mode, venc_size, ret;
+};
+#define STOCK_IOC_MMDVFS_CMD _IOW('O', 88, struct stock_mmdvfs_cmd)
+
+static int stock_scenario(int number) {
+#define STOCK_SCENARIO_ENTRY(n, name) [n] = MEDIA_SMI_BWC_SCEN_##name,
+    static const int table[] = {MEDIA_BWC_STOCK_SCENARIOS(STOCK_SCENARIO_ENTRY)};
+    if (number < 0 || number >= (int)(sizeof(table) / sizeof(table[0]))) return number;
+    return table[number];
+}
+
+static long emulate_smi_platform(unsigned long cmd, void* arg);
+
+static long emulate_smi(unsigned long cmd, void* arg) {
+    if (!getenv("EMU_STOCK_ABI")) return emulate_smi_platform(cmd, arg);
+    if (cmd == MEDIA_BWC_IOC_SMI_BWC_CONFIG) {
+        MTK_SMI_BWC_CONFIG c = *(MTK_SMI_BWC_CONFIG*)arg;
+        c.scenario = stock_scenario(c.scenario);
+        return emulate_smi_platform(cmd, &c);
+    }
+    if (cmd == STOCK_IOC_MMDVFS_CMD) {
+        struct stock_mmdvfs_cmd* s = arg;
+        MTK_MMDVFS_CMD c;
+        memset(&c, 0, sizeof(c));
+        c.type = s->type;
+        c.scen = (MTK_SMI_BWC_SCEN)stock_scenario((int)s->scen);
+        c.sensor_size = s->sensor_size;
+        c.sensor_fps = s->sensor_fps;
+        c.camera_mode = s->camera_mode;
+        c.venc_size = s->venc_size;
+        c.ret = s->ret;
+        long r = emulate_smi_platform(MEDIA_BWC_IOC_MMDVFS_CMD, &c);
+        s->ret = c.ret;
+        return r;
+    }
+    return emulate_smi_platform(cmd, arg);
+}
+#define emulate_smi emulate_smi_platform
+#endif /* MEDIA_BWC_STOCK_SCENARIOS */
+
 static long emulate_smi(unsigned long cmd, void* arg) {
     if (cmd == MEDIA_BWC_IOC_SMI_BWC_CONFIG) {
         MTK_SMI_BWC_CONFIG* c = (MTK_SMI_BWC_CONFIG*)arg;
         int scen = c->scenario;
         int on = c->b_on_off;
         if (scen < 0 || scen >= MEDIA_SMI_BWC_SCEN_CNT || getenv("EMU_SMI_FAIL_CONFIG")) {
+#ifdef MEDIA_SMI_CONFIG_BAD_ERRNO
+            logline("SMI ioctl CONFIG scen=%d on=%d -> -%d", scen, on, MEDIA_SMI_CONFIG_BAD_ERRNO);
+            errno = MEDIA_SMI_CONFIG_BAD_ERRNO;
+            return -1;
+#endif
             /* smi_bwc_config() returns raw -1 (smi_common.c:1007-1010). */
             logline("SMI ioctl CONFIG scen=%d on=%d -> -1 (EPERM)", scen, on);
             errno = EPERM;
@@ -677,6 +828,9 @@ static long emulate_smi(unsigned long cmd, void* arg) {
                 if (g_smi_concurrency_cnt[i]) mask |= 1u << i;
             g_v2_concurrency = mask;
         }
+#endif
+#ifdef MEDIA_MMDVFS_D2_MODEL
+        d2_notify(scen, on);
 #endif
         logline("SMI ioctl CONFIG scen=%d on=%d -> 0", scen, on);
         return 0;
@@ -740,6 +894,15 @@ static long emulate_smi(unsigned long cmd, void* arg) {
             errno = EIO;
             return -1;
         }
+#ifdef MEDIA_MMDVFS_D2_MODEL
+        MTK_MMDVFS_CMD in = *w;
+        d2_handle_cmd(w);
+        logline("SMI ioctl MMDVFS type=%u scen=%u sensor=%u@%u mode=0x%x boost=%u ddr=%u step=%u "
+                "venc=%u preview=%u -> ret=%d",
+                in.type, (unsigned)in.scen, in.sensor_size, in.sensor_fps, in.camera_mode,
+                in.boost_disable, in.ddr_type, in.step, in.venc_size, in.preview_size, (int)w->ret);
+        return 0;
+#else
         uint32_t type = w->type;
         uint32_t scen = (uint32_t)w->scen;
 #ifdef MEDIA_MMDVFS_V2_MODEL
@@ -864,6 +1027,7 @@ static long emulate_smi(unsigned long cmd, void* arg) {
                 scen, sensor_size, sensor_fps, camera_mode, venc_size, ret);
         return 0;
 #endif /* MEDIA_MMDVFS_V2_MODEL */
+#endif /* MEDIA_MMDVFS_D2_MODEL */
     }
     /* A 32-bit process enters MTK_SMI_COMPAT_ioctl (smi_common.c:1861-1965):
      * unknown commands return -ENOIOCTLCMD -> -ENOTTY. */
@@ -872,6 +1036,7 @@ static long emulate_smi(unsigned long cmd, void* arg) {
     return -1;
 }
 
+#undef emulate_smi
 int media_ioctl(int fd, int req_i, ...) __asm__("ioctl");
 int media_ioctl(int fd, int req_i, ...) {
     unsigned long req = (unsigned long)(unsigned)req_i;

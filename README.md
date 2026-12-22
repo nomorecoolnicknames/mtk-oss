@@ -13,7 +13,7 @@ organised by SoC family and kernel line, not by phone:
 | Platform | Test phone | State |
 |---|---|---|
 | MT6735/MT6737, kernel 3.18 | Ctyon CT07 | all components in the table below |
-| MT6735/MT6737, kernel 4.9 | Meizu M5c | sensors, nvram, connectivity, gps and graphics match the phone's stock files in emulation; the rest is not ported (`platform/mt6735-k4.9/README.md`) |
+| MT6735/MT6737, kernel 4.9 | Meizu M5c | sensors, nvram, connectivity, gps, graphics and media match the phone's 32-bit stock files in emulation; the rest is not ported (`platform/mt6735-k4.9/README.md`) |
 | MT6757, kernel 4.4 | Meizu Pro 7s | lights and media match the phone's stock files in emulation, graphics except gralloc; the rest is not ported (`platform/mt6757-k4.4/README.md`) |
 
 ## How a replacement is made

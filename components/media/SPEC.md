@@ -656,3 +656,32 @@ the stock libraries and the replacement. The CT07 run still passes with
 all outputs byte-identical to the pre-port baseline. Not claimed: behaviour
 on the phone; the Binder service classes remain unimplemented on both
 platforms.
+
+## Part 8 — MT6735/MT6737 on the 4.9 kernel (Meizu M5c)
+
+The M5c stock `libm4u.so` has the same `.text` as the CT07 one; only the port
+constants differ (D2 list, `platform/mt6735-k4.9/media_m4u.h`). The kernel
+spells port 16 `IMGO2O`, the library exports it as `M4U_PORT_IMG2O`.
+
+The stock `libbwc.so` was built for the 3.18 kernel of the phone:
+
+| | stock library | 4.9 kernel |
+|---|---|---|
+| scenario numbers | 3.18 `mt_smi.h:34-47` (VR 1, VP 3, ICFP 8, VSS 10) | `mtk_smi.h:44-65` (VR 12, VP 9, ICFP 17, VSS 14) |
+| MMDVFS command | 28 bytes, 0x401c4f58 | 44 bytes, 0x402c4f58 |
+
+On 4.9 the stock library therefore reports the wrong scenario (its ICFP is read
+as SWDEC_VP) and its MMDVFS requests end in -ENOTTY. The replacement keeps the
+stock numbers in the profile tables and the C++ API and converts them at the
+ioctl (`kernel_scenario()` in `bwc.cpp`, list `MEDIA_BWC_STOCK_SCENARIOS` in the
+platform header).
+
+Tests: the stock library runs with `EMU_STOCK_ABI=1`, where the emulated node
+converts its requests to the 4.9 form before handling and logging them, so equal
+traces mean an equal request in 4.9 terms. The conversion list is checked by
+name against the 3.18 platform header, and one case runs the stock library
+without the variable to show the refused command.
+
+The emulated MMDVFS follows the SMI_D2 build of `smi/mmdvfs_mgr.c`. Limits: the
+panel is HD, and the 4 s timeout of the camera monitor is not modelled. Not
+claimed: behaviour on the phone.

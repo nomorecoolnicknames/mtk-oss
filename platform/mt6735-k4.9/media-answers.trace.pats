@@ -1,0 +1,17 @@
+^open /proc/m4u flags=0 -> fd=
+^M4U ioctl ALLOC port=16 va=0x1000 size=4096 .* -> mva=
+^M4U ioctl ALLOC port=16 va=0x0 size=0 -> -EINVAL$
+^M4U ioctl cmd=0x4004671b -> -ENOTTY$
+^M4U ioctl cmd=0x40046732 -> -EINVAL$
+^M4U ioctl DEALLOC port=16 mva=0x10000000 -> 0$
+^M4U ioctl DEALLOC port=16 mva=0x10000000 -> -EINVAL$
+^open /dev/MTK_SMI flags=0 -> fd=
+^SMI ioctl CONFIG scen=0 on=1 -> 0$
+^SMI ioctl CONFIG scen=19 on=1 -> -22$
+^SMI ioctl INFO_GET .* ovl=14515200 -> 0$
+^SMI ioctl MMDVFS type=1 scen=17 .* -> ret=5$
+^SMI ioctl MMDVFS type=1 scen=0 .* -> ret=3$
+^SMI ioctl cmd=0x40084f99 -> -ENOTTY$
+^open /sys/bus/platform/drivers/ddr_type/ddr_type flags=0 -> fd=
+^write fd=[0-9]* len=17 data="CON_SCE_NORMAL ON" -> 17$
+^property_get "mtk.m4u.mau.enable" -> "0"$

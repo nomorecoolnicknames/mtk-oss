@@ -40,8 +40,13 @@ MEDIA_STATIC_ASSERT(sizeof(M4U_TF_STRUCT) == 8, "M4U_TF_STRUCT");
 #ifdef MEDIA_M4U_EXPORT_PORT_CONSTANTS
 MEDIA_STATIC_ASSERT(sizeof(struct m4u_port_array) == 51, "m4u_port_array");
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL0 == 0, "port ovl0");
+#ifdef MEDIA_MMDVFS_D2_MODEL
+MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_UNKNOWN == 28, "port unknown");
+MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL1 == 1, "D2 ovl1 port");
+#else
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_UNKNOWN == 48, "port unknown");
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL1 == -1, "stock -1 port");
+#endif
 #else
 MEDIA_STATIC_ASSERT(sizeof(struct m4u_port_array) == 71, "m4u_port_array");
 MEDIA_STATIC_ASSERT(MEDIA_M4U_PORT_DISP_OVL0 == 0, "port ovl0");
@@ -54,6 +59,8 @@ MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_SMI_BWC_INFO_SET == 0xc00c4f1c, "SMI_BWC_INFO_
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_SMI_BWC_INFO_GET == 0xc0384f1d, "SMI_BWC_INFO_GET");
 #ifdef MEDIA_MMDVFS_V2_MODEL
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_MMDVFS_CMD == 0x40284f58, "MMDVFS_CMD");
+#elif defined(MEDIA_MMDVFS_D2_MODEL)
+MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_MMDVFS_CMD == 0x402c4f58, "MMDVFS_CMD");
 #else
 MEDIA_STATIC_ASSERT(MEDIA_BWC_IOC_MMDVFS_CMD == 0x401c4f58, "MMDVFS_CMD");
 #endif
@@ -65,6 +72,10 @@ MEDIA_STATIC_ASSERT(sizeof(MTK_SMI_BWC_MM_INFO_USER) == 56, "MTK_SMI_BWC_MM_INFO
 MEDIA_STATIC_ASSERT(sizeof(MTK_MMDVFS_CMD) == 40, "MTK_MMDVFS_CMD");
 MEDIA_STATIC_ASSERT(MEDIA_SMI_BWC_SCEN_CNT == 18, "scenario count");
 MEDIA_STATIC_ASSERT(MEDIA_MMDVFS_SCEN_COUNT == 24, "MMDVFS scenario count");
+#elif defined(MEDIA_MMDVFS_D2_MODEL)
+MEDIA_STATIC_ASSERT(sizeof(MTK_MMDVFS_CMD) == 44, "MTK_MMDVFS_CMD");
+MEDIA_STATIC_ASSERT(MEDIA_SMI_BWC_SCEN_CNT == 19, "scenario count");
+MEDIA_STATIC_ASSERT(MEDIA_MMDVFS_SCEN_COUNT == 30, "MMDVFS scenario count");
 #else
 MEDIA_STATIC_ASSERT(sizeof(MTK_MMDVFS_CMD) == 28, "MTK_MMDVFS_CMD");
 MEDIA_STATIC_ASSERT(MEDIA_SMI_BWC_SCEN_CNT == 14, "scenario count");
@@ -80,6 +91,8 @@ static const char* errname(int err) {
             return "EINVAL";
         case ENOTTY:
             return "ENOTTY";
+        case EFAULT:
+            return "EFAULT";
         case EPERM:
             return "EPERM";
         case ENOENT:
@@ -88,6 +101,10 @@ static const char* errname(int err) {
             return "other";
     }
 }
+
+/* Two ports every platform has; the camera ones are absent from the D2 list. */
+#define PORT_A (MEDIA_M4U_PORT_IMG2O >= 0 ? MEDIA_M4U_PORT_IMG2O : MEDIA_M4U_PORT_MDP_RDMA)
+#define PORT_B (MEDIA_M4U_PORT_IMGI >= 0 ? MEDIA_M4U_PORT_IMGI : MEDIA_M4U_PORT_MDP_WDMA)
 
 int main(void) {
     printf("abi m4u=0x%08lx,0x%08lx,0x%08lx,0x%08lx,0x%08lx,0x%08lx,0x%08lx,0x%08lx\n",
@@ -118,7 +135,7 @@ int main(void) {
 
     M4U_MOUDLE_STRUCT mod;
     memset(&mod, 0, sizeof(mod));
-    mod.port = MEDIA_M4U_PORT_IMG2O;
+    mod.port = PORT_A;
     mod.BufAddr = 0x1000;
     mod.BufSize = 0x1000;
     mod.prot = M4U_PROT_READ | M4U_PROT_WRITE;
@@ -128,14 +145,14 @@ int main(void) {
 
     M4U_MOUDLE_STRUCT zero;
     memset(&zero, 0, sizeof(zero));
-    zero.port = MEDIA_M4U_PORT_IMG2O;
+    zero.port = PORT_A;
     errno = 0;
     r = ioctl(mfd, MEDIA_M4U_T_ALLOC_MVA, &zero);
     printf("m4u alloc_zero ret=%d errno=%s\n", r, errname(errno));
 
     M4U_MOUDLE_STRUCT fixed;
     memset(&fixed, 0, sizeof(fixed));
-    fixed.port = MEDIA_M4U_PORT_IMGI;
+    fixed.port = PORT_B;
     fixed.BufAddr = 0x2000;
     fixed.BufSize = 0x1000;
     fixed.flags = M4U_FLAGS_FIX_MVA;
@@ -195,10 +212,23 @@ int main(void) {
 
     M4U_PORT_STRUCT port;
     memset(&port, 0, sizeof(port));
-    port.ePortID = MEDIA_M4U_PORT_IMG2O;
+    port.ePortID = PORT_A;
     port.Virtuality = 1;
     r = ioctl(mfd, MEDIA_M4U_T_CONFIG_PORT, &port);
     printf("m4u config_port ret=%d\n", r);
+#ifdef MEDIA_M4U_KERNEL_CHECKS_PORT
+    port.ePortID = MEDIA_M4U_PORT_UNKNOWN;
+    errno = 0;
+    r = ioctl(mfd, MEDIA_M4U_T_CONFIG_PORT, &port);
+    printf("m4u config_port_bad ret=%d errno=%s\n", r, errname(errno));
+#endif
+#ifdef MEDIA_M4U_KERNEL_NO_PORT_ARRAY
+    struct m4u_port_array ports;
+    memset(&ports, 0, sizeof(ports));
+    errno = 0;
+    r = ioctl(mfd, MEDIA_M4U_T_CONFIG_PORT_ARRAY, &ports);
+    printf("m4u config_port_array ret=%d errno=%s\n", r, errname(errno));
+#endif
 
     M4U_MAU_STRUCT mau;
     memset(&mau, 0, sizeof(mau));
@@ -347,6 +377,19 @@ int main(void) {
     printf("smi mmdvfs_invalid ret=%d cmd_ret=0x%x\n", r, cmd.ret);
 #else
     MTK_MMDVFS_CMD cmd;
+#ifdef MEDIA_MMDVFS_D2_MODEL
+    /* A camera scenario needs the high step from 5.8 MP on; the size of the
+     * last SET is used when a query gives none (mmdvfs_mgr.c:144-187). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_QUERY;
+    cmd.scen = MEDIA_SMI_BWC_SCEN_VR;
+    cmd.sensor_size = MEDIA_MMDVFS_PIXEL_NUM_SENSOR_6M - 1;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_query_vr_small ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+    cmd.sensor_size = MEDIA_MMDVFS_PIXEL_NUM_SENSOR_6M;
+    r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+    printf("smi mmdvfs_query_vr_big ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+#endif
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;
     cmd.scen = MEDIA_SMI_BWC_SCEN_ICFP;
@@ -374,11 +417,26 @@ int main(void) {
     r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
     printf("smi mmdvfs_set_bad ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
     memset(&cmd, 0, sizeof(cmd));
+#ifdef MEDIA_MMDVFS_D2_MODEL
+    /* No MMSYS_SET on this kernel: an unknown type is a BUG(). The scenario
+     * concurrency path instead: leaving ICFP keeps the step high through the
+     * camera monitor (mmdvfs_mgr.c:359-366). */
+    cfg.scenario = MEDIA_SMI_BWC_SCEN_ICFP;
+    cfg.b_on_off = 0;
+    r = ioctl(sfd, MEDIA_BWC_IOC_SMI_BWC_CONFIG, &cfg);
+    printf("smi config_icfp_off ret=%d\n", r);
+    cmd.type = MEDIA_MMDVFS_CMD_TYPE_QUERY;
+#else
     cmd.type = MEDIA_MMDVFS_CMD_TYPE_MMSYS_SET;
+#endif
     cmd.scen = MEDIA_SMI_BWC_SCEN_NORMAL;
     cmd.ret = 0x77;
     r = ioctl(sfd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd);
+#ifdef MEDIA_MMDVFS_D2_MODEL
+    printf("smi mmdvfs_query_cam_mon ret=%d cmd_ret=%d\n", r, (int)cmd.ret);
+#else
     printf("smi mmdvfs_mmsys ret=%d cmd_ret=0x%x\n", r, cmd.ret);
+#endif
 #endif
     errno = 0;
     r = ioctl(sfd, 0x40084f99, &info);

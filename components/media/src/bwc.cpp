@@ -739,6 +739,24 @@ int BWC::property_name_str_get(const char*, char*) {
     return 0;
 }
 
+/* Scenario number for the running kernel. The profile tables carry the numbers
+ * of the kernel the stock library was built for; where the platform kernel
+ * numbers the scenarios differently its header lists the stock ones. */
+static int kernel_scenario(int stock) {
+#ifdef MEDIA_BWC_STOCK_SCENARIOS
+    switch (stock) {
+#define MEDIA_BWC_SCENARIO_CASE(number, name) \
+    case number: \
+        return MEDIA_SMI_BWC_SCEN_##name;
+        MEDIA_BWC_STOCK_SCENARIOS(MEDIA_BWC_SCENARIO_CASE)
+#undef MEDIA_BWC_SCENARIO_CASE
+        default:
+            break;
+    }
+#endif
+    return stock;
+}
+
 int BWC::smi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool on) {
     (void)codec;
     int fd = open(MEDIA_BWC_SMI_DEVICE, O_RDONLY);
@@ -764,7 +782,7 @@ int BWC::smi_bw_ctrl_set(BWC_PROFILE_TYPE profile, BWC_VCODEC_TYPE codec, bool o
         return -1;
     }
     MTK_SMI_BWC_CONFIG cfg;
-    cfg.scenario = smi;
+    cfg.scenario = kernel_scenario(smi);
     cfg.b_on_off = on ? 1 : 0;
     if (ioctl(fd, MEDIA_BWC_IOC_SMI_BWC_CONFIG, &cfg) < 0) {
         int e = errno;
@@ -1020,7 +1038,7 @@ extern "C" int mmdvfs_query(int profile, ...) {
 
     int smi = profileHelper.getSMIProfile(profile);
     if (smi == -1) smi = 0;
-    cmd.scen = (MTK_SMI_BWC_SCEN)smi;
+    cmd.scen = (MTK_SMI_BWC_SCEN)kernel_scenario(smi);
     cmd.type = MEDIA_MMDVFS_CMD_TYPE_QUERY;
     if (g_bwc_fd == -1) g_bwc_fd = open(MEDIA_BWC_SMI_DEVICE, O_RDONLY);
     if (ioctl(g_bwc_fd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd) < 0) {
@@ -1049,7 +1067,7 @@ extern "C" int mmdvfs_set(int profile, ...) {
 
     int smi = profileHelper.getSMIProfile(profile);
     if (smi == -1) smi = 0;
-    cmd.scen = (MTK_SMI_BWC_SCEN)smi;
+    cmd.scen = (MTK_SMI_BWC_SCEN)kernel_scenario(smi);
     cmd.type = MEDIA_MMDVFS_CMD_TYPE_SET;
     if (g_bwc_fd == -1) g_bwc_fd = open(MEDIA_BWC_SMI_DEVICE, O_RDONLY);
     if (ioctl(g_bwc_fd, MEDIA_BWC_IOC_MMDVFS_CMD, &cmd) < 0) {

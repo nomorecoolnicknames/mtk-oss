@@ -39,6 +39,18 @@
  * MTK_M4U_Init, m4u.c:2953-2977), so /proc/m4u is the only node. */
 #define MEDIA_M4U_DEVICE "/proc/m4u"
 
+/* The stock libm4u.so of this family exports the M4U_PORT_* constants as
+ * dynamic OBJECT symbols; the M5c values are the D2 list below. */
+#define MEDIA_M4U_EXPORT_PORT_CONSTANTS 1
+
+/* Kernel answers that differ from 3.18, for the emulated kernel of the tests:
+ * a port outside 0..M4U_PORT_UNKNOWN-1 is -EFAULT (m4u.c:2345, :2371, :2396,
+ * :2425, :2441, :2458); MONITOR_START/STOP pass the compat switch but have no
+ * native case, and CONFIG_PORT_ARRAY is disabled: -EINVAL. */
+#define MEDIA_M4U_KERNEL_CHECKS_PORT 1
+#define MEDIA_M4U_KERNEL_NO_MONITOR 1
+#define MEDIA_M4U_KERNEL_NO_PORT_ARRAY 1
+
 /* Ioctl commands, mt6735/m4u_priv.h:326-356 (magic 'g' at :326). The command
  * numbering is identical to 3.18; what changed is which commands the driver
  * actually dispatches (2.0/m4u.c:2338-2524). */
@@ -86,13 +98,10 @@
 #define M4U_FLAGS_START_FROM (1 << 3)     /* m4u_v2_ext.h:30; new on k4.9 */
 #define M4U_FLAGS_SG_READY (1 << 4)       /* m4u_v2_ext.h:31; new on k4.9 */
 
-/* Framework property checked by m4u_config_mau.
- * unknown on k4.9: no kernel-side property check exists in the 4.9 m4u
- * driver (no property_get anywhere under drivers/misc/mediatek/m4u/), and
- * the MTK_M4U_T_CONFIG_MAU ioctl is not dispatched (default -EINVAL,
- * m4u.c:2531-2534); would be settled by the 4.9 userspace framework / SPEC.
- * The 3.18 string is retained for compile compatibility. */
-#define MEDIA_M4U_MAU_ENABLE_PROPERTY "mtk.m4u.mau.enable" /* 3.18: "mtk.m4u.mau.enable"; unknown on k4.9 (see above) */
+/* Framework property checked by m4u_config_mau in the stock libm4u.so (the
+ * M5c .text is identical to the CT07 one, SPEC.md part 1). The kernel itself
+ * does not dispatch the ioctl behind it. */
+#define MEDIA_M4U_MAU_ENABLE_PROPERTY "mtk.m4u.mau.enable"
 
 typedef enum {
     RT_RANGE_HIGH_PRIORITY = 0,
@@ -144,6 +153,7 @@ enum {
     MEDIA_M4U_PORT_HW_VDEC_PPWRAP_EXT = 14,  /* m4u_port.h:37; 3.18: 13 */
     MEDIA_M4U_PORT_IMGO = 15,                /* m4u_port.h:39; 3.18: 14 */
     MEDIA_M4U_PORT_IMGO2O = 16,              /* m4u_port.h:40; new on k4.9 (no 3.18 name) */
+    MEDIA_M4U_PORT_IMG2O = 16,               /* the same port: the kernel spells it IMGO2O, the M5c stock libm4u.so exports M4U_PORT_IMG2O = 16; 3.18: 26 */
     MEDIA_M4U_PORT_LSCI = 17,                /* m4u_port.h:41; 3.18: 20 */
     MEDIA_M4U_PORT_VENC_BSDMA_VDEC_POST0 = 18, /* m4u_port.h:42; 3.18: -1 (absent) -> now present */
     MEDIA_M4U_PORT_JPGENC_RDMA = 19,         /* m4u_port.h:43; 3.18: 40 */
@@ -174,7 +184,6 @@ enum {
     MEDIA_M4U_PORT_BPCI_D = -1,           /* 3.18: 23; unknown on k4.9: not in D2 list */
     MEDIA_M4U_PORT_UFDI = -1,             /* 3.18: 24; unknown on k4.9: not in D2 list */
     MEDIA_M4U_PORT_IMGI = -1,             /* 3.18: 25; unknown on k4.9: D2 names this port CAM_IMGI (20), no M4U_PORT_IMGI */
-    MEDIA_M4U_PORT_IMG2O = -1,            /* 3.18: 26; unknown on k4.9: not in D2 list (D2 has IMGO2O=16, a different name) */
     MEDIA_M4U_PORT_IMG3O = -1,            /* 3.18: 27; unknown on k4.9: not in D2 list */
     MEDIA_M4U_PORT_VIPI = -1,             /* 3.18: 28; unknown on k4.9: not in D2 list */
     MEDIA_M4U_PORT_VIP2I = -1,            /* 3.18: 29; unknown on k4.9: not in D2 list */
@@ -216,14 +225,12 @@ typedef struct _M4U_PORT_ROTATOR {
     int ePortID;
 } M4U_PORT_ROTATOR; /* 3.18 layout; unknown on k4.9 (see above) */
 
-/* struct m4u_port_array, 2.0/m4u_v2.h:25-30: the kernel struct is
- * unsigned char ports[M4U_PORT_NR] -- 28 bytes on this D2 build
- * (M4U_PORT_NR = 28, mt6735m/m4u_port.h:55). 3.18: the header carried 51
- * (the stock userspace ABI length) while the kernel struct was 48. On 4.9
- * the CONFIG_PORT_ARRAY ioctl that would consume this struct is disabled
- * (#if 0 at m4u.c:2475-2496, returns -EINVAL), so nothing is copied from
- * userspace; the length below is the kernel struct size. */
-#define MEDIA_M4U_PORT_ARRAY_LEN 28 /* m4u_v2.h:29 + mt6735m/m4u_port.h:55; 3.18: 51 (stock userspace) / kernel 48 */
+/* struct m4u_port_array as the callers of the stock library allocate it: 51
+ * bytes, the userspace ABI (the .text of the M5c stock libm4u.so is identical
+ * to the CT07 one). The kernel struct is 28 bytes (2.0/m4u_v2.h:25-30,
+ * M4U_PORT_NR at mt6735m/m4u_port.h:55), but the ioctl that would read it is
+ * disabled and returns -EINVAL (#if 0 at m4u.c:2475-2496). */
+#define MEDIA_M4U_PORT_ARRAY_LEN 51
 struct m4u_port_array {
     unsigned char ports[MEDIA_M4U_PORT_ARRAY_LEN];
 };

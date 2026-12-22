@@ -4,7 +4,7 @@ The media libraries are built once for the MT6735/MT6737 platform family.
 Values that can differ between phones are read at run time from
 `/vendor/etc/mtkoss/media.conf` with `mtkoss_config_load("media")` (libbwc).
 A missing file or key gives the platform default in
-`platform/mt6735-k3.18/media_defaults.h`. The file syntax is `key = value`;
+`media_defaults.h` of the platform directory. The file syntax is `key = value`;
 `#` starts a comment; keys are case-sensitive and later lines win.
 
 Only a key whose phone value differs from the platform default needs to be
@@ -23,7 +23,7 @@ written. `devices/ctyon-ct07/media/media.conf` therefore has no overrides.
 The device-node paths (`/proc/m4u`, `/dev/MTK_SMI`), the SMI/EMI sysfs paths,
 the ioctl numbers, the structure layouts, the framework property name
 `mtk.m4u.mau.enable` and the M4U port ids are the same across the MT6735
-family and live in `platform/mt6735-k3.18/media_m4u.h` and `media_bwc.h`,
+family on one kernel line and live in `media_m4u.h` and `media_bwc.h` of the platform directory,
 each with the kernel file and line it comes from.
 
 ## Build-time stock tables

@@ -1,8 +1,8 @@
 # media
 
 Open replacements for the closed MediaTek media libraries `libm4u.so` and
-`libbwc.so` on MT6735/MT6737 phones with the 3.18 kernel and on MT6757
-phones with the 4.4 kernel (Meizu Pro 7s):
+`libbwc.so` on MT6735/MT6737 phones with the 3.18 or the 4.9 kernel
+(CT07, Meizu M5c) and on MT6757 phones with the 4.4 kernel (Meizu Pro 7s):
 
 - `src/m4u.cpp` + `src/m4u.h` — `libm4u.so`: the `MTKM4UDrv` C++ class, the
   exported `M4U_PORT_*` constants and the `/proc/m4u` ioctl wrapper;
@@ -10,16 +10,16 @@ phones with the 4.4 kernel (Meizu Pro 7s):
   sysfs writes, the stock profile tables and the `mmdvfs_query`/`mmdvfs_set`
   parser.
 
-One source builds for both platforms: the stock ABI differences are behind
-capability macros in the platform headers (`platform/mt6735-k3.18/media_*.h`,
-`platform/mt6757-k4.4/media_*.h`); SPEC.md part 7 lists them with the stock
+One source builds for all of them: the stock ABI differences are behind
+capability macros in the platform headers (`platform/*/media_*.h`). SPEC.md part 8
+covers the 4.9 kernel, where the stock `libbwc.so` speaks an older ABI; part 7 lists them with the stock
 addresses and audits the MT6757 MMDVFS v2 kernel model of the test emulator.
-The differential test passes against the stock blobs of both phones.
+The differential test passes against the stock blobs of all three phones.
 
 `SPEC.md` has the merged description of both blobs: interfaces, structures,
 kernel evidence, deliberate differences, emulated kernel answers and open
-questions. Kernel ABI values live in `platform/mt6735-k3.18/media_m4u.h` and
-`media_bwc.h`; platform defaults are in `media_defaults.h`. Run-time values
+questions. Kernel ABI values live in `media_m4u.h` and `media_bwc.h` of the
+platform directory; platform defaults are in `media_defaults.h`. Run-time values
 are read from `/vendor/etc/mtkoss/media.conf` (`CONFIG.md` lists every key,
 its default and how to find it on a phone); the reference phone's values are
 in `devices/ctyon-ct07/media/`. The `libbwc.so` profile tables exist only

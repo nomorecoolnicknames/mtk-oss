@@ -50,6 +50,9 @@
 #define MEDIA_BWC_DDR_LPDDR3_1600 "LPDDR3_1600" /* emi_bwl.c:446-447 */
 #define MEDIA_BWC_DDR_LPDDR2_1066 "LPDDR2_1066" /* emi_bwl.c:448-449 */
 
+/* Answer of the emulated ddr_type file in the tests (test-world fixture). */
+#define MEDIA_BWC_DDR_DEFAULT MEDIA_BWC_DDR_LPDDR3_1600
+
 /* SMI ioctl requests, mtk_smi.h:19-22 (MTK_IOW/IOR/IOWR, magic 'O'), :174-191.
  * Dispatch: smi_legacy.c:872-960 (smi_ioctl; cases at :884, :897, :910, :944).
  * Note: MTK_IOC_SMI_BWC_STATE (mtk_smi.h:175) exists in the header but has NO
@@ -85,6 +88,33 @@ typedef enum {
     MEDIA_SMI_BWC_SCEN_MM_GPU = 18,       /* mtk_smi.h:63; 3.18: 5 */
     MEDIA_SMI_BWC_SCEN_CNT = 19           /* mtk_smi.h:64; 3.18: 14 */
 } MTK_SMI_BWC_SCEN;
+
+/* The stock libbwc.so of the phones on this kernel line was built for the
+ * 3.18 kernel of the same SoC (M5c stock libbwc.so: MMDVFS request 0x401c4f58
+ * in mmdvfs_query/mmdvfs_set, 28-byte command). Its profile tables therefore
+ * hold 3.18 scenario numbers, which mean something else to this kernel: stock
+ * 8 is ICFP, 8 here is SWDEC_VP. The library keeps the stock numbers in its
+ * tables and its C++ API and converts them just before the ioctl.
+ * X(number in the 3.18 mt_smi.h:34-47 enum, scenario name). */
+#define MEDIA_BWC_STOCK_SCENARIOS(X) \
+    X(0, NORMAL) \
+    X(1, VR) \
+    X(2, SWDEC_VP) \
+    X(3, VP) \
+    X(4, VR_SLOW) \
+    X(5, MM_GPU) \
+    X(6, WFD) \
+    X(7, VENC) \
+    X(8, ICFP) \
+    X(9, UI_IDLE) \
+    X(10, VSS) \
+    X(11, FORCE_MMDVFS) \
+    X(12, HDMI) \
+    X(13, HDMI4K)
+
+/* smi_bwc_config refuses an unknown scenario with -EINVAL
+ * (smi_legacy.c:512-516); 3.18 returned a raw -1. */
+#define MEDIA_SMI_CONFIG_BAD_ERRNO EINVAL
 
 /* BWC.MM property ids, mtk_smi.h:136-147. Values unchanged from 3.18. */
 typedef enum {
@@ -127,6 +157,32 @@ typedef enum {
 #define MEDIA_MMDVFS_CAMERA_MODE_FLAG_MVHDR (1 << 6)     /* mtk_smi.h:106; new on k4.9 */
 #define MEDIA_MMDVFS_CAMERA_MODE_FLAG_ZVHDR (1 << 7)     /* mtk_smi.h:107; new on k4.9 */
 #define MEDIA_MMDVFS_CAMERA_MODE_FLAG_DUAL_ZOOM (1 << 8) /* mtk_smi.h:108; new on k4.9 */
+
+/* MMDVFS vararg protocol of the stock library (SPEC.md part 2): a userspace
+ * ABI, the same in the M5c and the CT07 stock libbwc.so. */
+#define MEDIA_MMDVFS_ARG_SENSOR_SIZE 0
+#define MEDIA_MMDVFS_ARG_SENSOR_FPS 1
+#define MEDIA_MMDVFS_ARG_VENC_SIZE 7
+#define MEDIA_MMDVFS_ARG_END 8
+#define MEDIA_MMDVFS_CAMERA_ARGS(X) \
+    X(2, MEDIA_MMDVFS_CAMERA_MODE_FLAG_PIP) \
+    X(3, MEDIA_MMDVFS_CAMERA_MODE_FLAG_VFB) \
+    X(4, MEDIA_MMDVFS_CAMERA_MODE_FLAG_EIS_2_0) \
+    X(5, MEDIA_MMDVFS_CAMERA_MODE_FLAG_IVHDR)
+
+/* Stock libbwc.so return values, as on 3.18 (platform/mt6735-k3.18/
+ * media_bwc.h explains both); the M5c stock library behaves the same. */
+#define MEDIA_BWC_PROFILE_ADD_RETURNS_LOG 1
+#define MEDIA_BWC_SETTER_RETURNS_HELPER_RESULT 1
+
+/* The manager built here is the SMI_D2 variant of mmdvfs_mgr.c: a camera
+ * scenario needs the high step from this sensor size on (mmdvfs_mgr.c:54,
+ * :164-172), and entering or leaving a scenario moves the step as well
+ * (:344-399). Selects the emulated model of the tests. */
+#define MEDIA_MMDVFS_D2_MODEL 1
+#define MEDIA_MMDVFS_PIXEL_NUM_SENSOR_6M 5800000
+/* MMDVFS_CAM_MON_SCEN = SMI_BWC_SCEN_CNT, mmdvfs_mgr.h:71. */
+#define MEDIA_MMDVFS_SCEN_CAM_MON 19
 
 /* MMDVFS query result steps, mmdvfs_mgr.c:77-84 ("remember to sync with user
  * space"). Values unchanged from 3.18. mmdvfs_mgr.c is the manager built for
