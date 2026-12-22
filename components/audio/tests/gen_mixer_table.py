@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate mixer_table.h for the audio tests from the phone's kernel source.
 
-Parses the ALSA control registrations under sound/soc/mediatek/mt_soc_audio_v3
+Parses the ALSA control registrations in the kernel's sound driver directory
+(tests/kernel_audio_dir.sh finds it)
 and emits the control name, type, enum values and integer range, so the
 emulated tinyalsa can answer mixer_ctl_get_type() and reject an enum string
 the kernel would not accept.
@@ -17,86 +18,19 @@ import os
 import re
 import sys
 
+from kernel_cond import filter_file, read_defconfig
+
 if len(sys.argv) != 3:
     raise SystemExit('usage: gen_mixer_table.py <kernel audio dir> <defconfig>')
 d = sys.argv[1]
 defconfig = sys.argv[2]
 
-enabled = set()
-disabled = set()
-if os.path.exists(defconfig):
-    for line in open(defconfig, errors='replace'):
-        line = line.strip()
-        if line.startswith('CONFIG_') and '=' in line:
-            k, v = line.split('=', 1)
-            if v == 'y':
-                enabled.add(k)
-            else:
-                disabled.add(k)
-        elif line.startswith('# CONFIG_') and line.endswith('is not set'):
-            k = line[2:-len(' is not set')].strip()
-            disabled.add(k)
-
-
-def condition_state(cond):
-    """"true", "false" or None (cannot tell from the defconfig)."""
-    cond = cond.strip()
-    m = re.match(r'^(!)?\s*defined\s*\(?\s*(CONFIG_\w+)\s*\)?', cond)
-    if m:
-        name = m.group(2)
-        val = name in enabled
-        return (not val) if m.group(1) else val
-    m = re.match(r'^(CONFIG_\w+)\s*$', cond)
-    if m:
-        return m.group(1) in enabled
-    if re.match(r'^0$', cond):
-        return False
-    if re.match(r'^1$', cond):
-        return True
-    return None
-
-
-def filter_file(raw):
-    out = []
-    stack = []  # (parent_active, branch_active)
-    for line in raw.splitlines(True):
-        s = line.strip()
-        m = re.match(r'#\s*(ifdef|ifndef|if|else|elif|endif)\b(.*)', s)
-        if m:
-            kind, rest = m.group(1), m.group(2).strip()
-            if kind in ('ifdef', 'ifndef', 'if'):
-                parent = stack[-1][1] if stack else True
-                if kind == 'ifdef':
-                    st = condition_state(rest)
-                elif kind == 'ifndef':
-                    v = condition_state(rest)
-                    st = None if v is None else (not v)
-                else:
-                    st = condition_state(rest)
-                active = parent and (st is not False)
-                stack.append((parent, active))
-            elif kind == 'else' and stack:
-                parent, active = stack.pop()
-                # only useful for a single condition; keep conservative
-                stack.append((parent, parent and not active))
-            elif kind == 'elif' and stack:
-                parent, active = stack.pop()
-                st = condition_state(rest)
-                stack.append((parent, parent and not active and (st is not False)))
-            elif kind == 'endif' and stack:
-                stack.pop()
-            out.append(line)
-            continue
-        if all(a for _, a in stack):
-            out.append(line)
-    return ''.join(out)
-
-
+enabled = read_defconfig(defconfig)
 files = [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(('.c', '.h'))]
 text = ''
 for f in files:
     with open(f, errors='replace') as fh:
-        text += filter_file(fh.read()) + '\n'
+        text += filter_file(fh.read(), enabled) + '\n'
 
 # ---- string arrays:  name[] = { "a", "b", ... };
 str_arrays = {}
@@ -113,6 +47,19 @@ for m in re.finditer(r'(\w+)\s*\[\s*\]\s*=\s*\{([^}]*SOC_ENUM[^}]*)\}', text):
     refs = re.findall(r'SOC_ENUM_SINGLE(?:_EXT)?\s*\(\s*ARRAY_SIZE\s*\(\s*(\w+)\s*\)\s*,\s*\1', body)
     if refs:
         enum_arrays.setdefault(name, refs)
+
+# ---- a control's maximum: a number or a macro that is one
+macros = dict(re.findall(r'^#[ \t]*define[ \t]+(\w+)[ \t]+\(?(0x[0-9a-fA-F]+|\d+)\)?[ \t]*(?:/[/*].*)?$',
+                         text, re.M))
+
+
+def limit(tok):
+    """The value of a maximum, None when it is an expression."""
+    try:
+        return int(macros.get(tok, tok), 0)
+    except ValueError:
+        return None
+
 
 ctl_re = re.compile(
     r'SOC_(ENUM_EXT|ENUM_SINGLE_DECL|ENUM|SINGLE_EXT|SINGLE|DOUBLE_R_S_TLV)\s*\(',
@@ -142,15 +89,16 @@ for m in re.finditer(r'SOC_ENUM\s*\(\s*"([^"]+)"\s*,\s*(\w+)\s*(?:\[\s*(\d+)\s*\
     ctls.setdefault(name, ('ENUM', vals, 0, 0))
 
 # SOC_SINGLE_EXT("name", reg, shift, max, invert, get, put) -> int control
-for m in re.finditer(r'SOC_SINGLE_EXT\s*\(\s*"([^"]+)"\s*,[^,]+,[^,]+,\s*([0-9xa-fA-F]+)\s*,', text):
+for m in re.finditer(r'SOC_SINGLE_EXT\s*\(\s*"([^"]+)"\s*,[^,]+,[^,]+,\s*(\w+)\s*,', text):
     name, mx = m.group(1), m.group(2)
-    mx = int(mx, 0)
-    ctls[name] = ('INT', [], 0, mx)
+    if limit(mx) is not None:
+        ctls[name] = ('INT', [], 0, limit(mx))
 
 # SOC_SINGLE("name", reg, shift, max, invert)
-for m in re.finditer(r'SOC_SINGLE\s*\(\s*"([^"]+)"\s*,[^,]+,[^,]+,\s*([0-9xa-fA-F]+)\s*,', text):
+for m in re.finditer(r'SOC_SINGLE\s*\(\s*"([^"]+)"\s*,[^,]+,[^,]+,\s*(\w+)\s*,', text):
     name, mx = m.group(1), m.group(2)
-    ctls.setdefault(name, ('INT', [], 0, int(mx, 0)))
+    if limit(mx) is not None:
+        ctls.setdefault(name, ('INT', [], 0, limit(mx)))
 
 print('/* Generated by tests/gen_mixer_table.py from the phone kernel source; do not edit. */')
 print('#ifndef MIXER_TABLE_H')

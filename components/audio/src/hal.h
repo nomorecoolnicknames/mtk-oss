@@ -69,6 +69,7 @@ struct audio_hal {
      * the mode enters IN_CALL and closed when it leaves.  Streams in a call
      * borrow these handles instead of opening their own PCM. */
     struct pcm* call_out;
+    bool call_ending; /* the voice link is being taken down */
     struct pcm* call_in;
 
     /* Open streams, for the device-level audio patch API (Android 11 routes
@@ -131,7 +132,9 @@ int volume_set_gain(struct mixer* m, enum audio_gain_ctl which, int index);
 int volume_gain_max(enum audio_gain_ctl which);
 void volume_apply_master(audio_hal* h, audio_devices_t device, float v);
 void volume_apply_voice(audio_hal* h, audio_devices_t device, float v);
-void volume_apply_capture(audio_hal* h);
+void volume_apply_capture(audio_hal* h, audio_devices_t in, audio_source_t source);
+int volume_call_downlink_gain(audio_devices_t device, float v);
+int volume_call_uplink_gain(audio_devices_t out);
 
 /* ------------------------------------------------------------- speech */
 
@@ -144,13 +147,15 @@ struct speech_driver* speech_open(const struct audio_hal_config* cfg);
 void speech_close(struct speech_driver* s);
 int speech_set_mode(struct speech_driver* s, audio_mode_t mode);
 void speech_set_mode_state(struct speech_driver* s, audio_mode_t mode);
-int speech_set_volume(struct speech_driver* s, float volume);
+int speech_set_volume(struct speech_driver* s, audio_devices_t device, float volume);
 int speech_on(struct speech_driver* s);
 int speech_off(struct speech_driver* s);
 int speech_mic_mute(struct speech_driver* s, bool mute);
 int speech_set_route(struct speech_driver* s, audio_devices_t device);
 int speech_call_output_opened(struct speech_driver* s);
-int speech_record_on(struct speech_driver* s);
+int speech_call_output_closed(struct speech_driver* s);
+int speech_record_on(struct speech_driver* s, audio_devices_t out);
+int speech_record_off(struct speech_driver* s);
 
 /* ------------------------------------------------------------- streams */
 
@@ -219,6 +224,8 @@ typedef struct hal_stream_in hal_stream_in;
 
 int hal_patch_route_output(audio_hal* h, audio_io_handle_t handle, audio_devices_t device);
 audio_devices_t hal_suspend_outputs_for_call(audio_hal* h);
+void hal_release_call_links(audio_hal* h);
+audio_devices_t hal_open_output_device(const audio_hal* h);
 int hal_patch_route_input(audio_hal* h, audio_io_handle_t handle, audio_devices_t device,
                           audio_source_t source);
 

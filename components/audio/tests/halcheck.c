@@ -504,6 +504,7 @@ static void sc_play_fm(void) {
                         AUDIO_OUTPUT_FLAG_DIRECT, &out) == 0 &&
         out) {
         write_silence(out, 1920, 2);
+        say("standby -> %d", out->common.standby(&out->common));
         g_dev->close_output_stream(g_dev, out);
         say("CLOSE_OUT");
     }
@@ -512,6 +513,7 @@ static void sc_play_fm(void) {
                        AUDIO_SOURCE_FM_TUNER, &in) == 0 &&
         in) {
         read_frames(in, 1920, 2);
+        say("standby -> %d", in->common.standby(&in->common));
         g_dev->close_input_stream(g_dev, in);
         say("CLOSE_IN");
     }
@@ -523,6 +525,7 @@ static void sc_play_bt(void) {
                         AUDIO_OUTPUT_FLAG_DIRECT, &out) == 0 &&
         out) {
         write_silence(out, 160, 2);
+        say("standby -> %d", out->common.standby(&out->common));
         g_dev->close_output_stream(g_dev, out);
         say("CLOSE_OUT");
     }
@@ -531,6 +534,7 @@ static void sc_play_bt(void) {
                        AUDIO_SOURCE_VOICE_COMMUNICATION, &in) == 0 &&
         in) {
         read_frames(in, 160, 2);
+        say("standby -> %d", in->common.standby(&in->common));
         g_dev->close_input_stream(g_dev, in);
         say("CLOSE_IN");
     }
@@ -557,6 +561,7 @@ static void sc_call(void) {
                         AUDIO_OUTPUT_FLAG_DIRECT, &out) == 0 &&
         out) {
         write_silence(out, 640, 2);
+        say("standby -> %d", out->common.standby(&out->common));
         g_dev->close_output_stream(g_dev, out);
         say("CLOSE_OUT");
     }
@@ -565,6 +570,7 @@ static void sc_call(void) {
                        AUDIO_SOURCE_VOICE_CALL, &in) == 0 &&
         in) {
         read_frames(in, 320, 2);
+        say("standby -> %d", in->common.standby(&in->common));
         g_dev->close_input_stream(g_dev, in);
         say("CLOSE_IN");
     }
@@ -668,6 +674,7 @@ static void mic_case(uint32_t dev, audio_source_t source, const char* what, bool
         for (int i = 0; i <= 10; i++)
             say("set_gain(%s, %.1f) -> %d", what, i / 10.0f, in->set_gain(in, i / 10.0f));
     }
+    say("standby -> %d", in->common.standby(&in->common));
     g_dev->close_input_stream(g_dev, in);
     say("CLOSE_IN %s", what);
 }

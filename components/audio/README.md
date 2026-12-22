@@ -2,7 +2,7 @@
 
 Open replacement for the closed MediaTek audio HAL
 `audio.primary.<platform>.so` (Android 11 userspace, MT6735/MT6737 with a 3.18
-kernel):
+or 4.9 kernel):
 
 - `src/audio_hal.c` - the `audio_hw_device` object and its API;
 - `src/audio_config.c` - run-time configuration loaded from
@@ -17,12 +17,12 @@ kernel):
 
 `SPEC.md` has the interface, structures, kernel evidence, deliberate
 differences and open questions.  Kernel ABI values and the platform defaults
-for configuration live in `platform/mt6735-k3.18/audio*.h`; values that can
+for configuration live in `platform/<platform>/audio*.h`; values that can
 differ between phones are read at run time from `/vendor/etc/mtkoss/audio.conf`
 (`CONFIG.md` lists every key, its default and how to find it on a phone).  The
 reference phone's overrides are in `devices/ctyon-ct07/audio/audio.conf`.
-Stock-only tables (the per-slot volume ranges and the speech record
-LIDs/sizes) are generated at build or test time from the phone's
+Stock-only tables (the per-slot volume ranges, the microphone gains and
+the speech record LIDs/sizes) are generated at build or test time from the phone's
 `system/lib/libcustom_nvram.so` (named in BoardConfig.mk as
 `MTKOSS_audio_NVRAM_LIB`) by `tools/audio-extract.py`.  No vendor bytes or
 stock logs are stored in the repository.

@@ -40,8 +40,10 @@ enum ccci_msg {
     MSG_SPEECH_OFF = 0x2f21,
     MSG_SET_SPEECH_MODE = 0x2f22,
     MSG_SET_SPEECH_ENHANCEMENT_MASK = 0x2f24,
-    MSG_SET_RECORD_TYPE = 0x2f3c,
+    MSG_RECORD_ON = 0x2f3c,
+    MSG_RECORD_OFF = 0x2f3d,
     MSG_BGSOUND_ON = 0x2f43,
+    MSG_BGSOUND_OFF = 0x2f44,
     MSG_BGSOUND_CONFIG = 0x2f45,
     MSG_SET_NB_PARAM = 0x2f71,
     MSG_SET_WB_PARAM = 0x2f73,
@@ -82,13 +84,16 @@ struct speech_driver {
     int modem;
     audio_mode_t mode;
     audio_devices_t device;
-    float last_volume;
     bool mic_mute_set;
     bool mic_mute;
     bool modem_away;     /* the port failed under us and has to be reopened */
     int acks_lost;       /* messages the modem never acknowledged */
     bool blocks_sent;    /* the parameter blocks went out for this call */
-    bool sidetone_armed; /* the modem still has to be told the sidetone gain */
+    bool speech_running;
+    int dl_gain;       /* what the modem was last told, GAIN_UNSET when nothing */
+    int enh1_dl_gain;
+    int ul_gain;
+    int sidetone_gain;
 };
 
 /* libnvram, resolved once: two symbols, and the library is only opened when a
@@ -321,12 +326,31 @@ void speech_close(struct speech_driver* s) {
     free(s);
 }
 
+/* The stock HAL sends a gain only when it differs from the last one and
+ * forgets them all at the end of a call (SetDownlinkGain(), CleanGainValue()). */
+#define GAIN_UNSET 0x7fff
+
+static void gains_forget(struct speech_driver* s) {
+    s->dl_gain = s->enh1_dl_gain = s->ul_gain = s->sidetone_gain = GAIN_UNSET;
+}
+
+static void gain_send(struct speech_driver* s, uint16_t msg, int* last, int gain) {
+    if (*last == gain) return;
+    *last = gain;
+    ccci_send(s, msg, (uint16_t)gain, NULL, 0);
+}
+
 int speech_on(struct speech_driver* s) {
-    return s ? ccci_send(s, MSG_SPEECH_ON, 0, NULL, 0) : -ENODEV;
+    if (!s) return -ENODEV;
+    gains_forget(s);
+    s->speech_running = true;
+    return ccci_send(s, MSG_SPEECH_ON, 0, NULL, 0);
 }
 
 int speech_off(struct speech_driver* s) {
-    return s ? ccci_send(s, MSG_SPEECH_OFF, 0, NULL, 0) : -ENODEV;
+    if (!s) return -ENODEV;
+    s->speech_running = false;
+    return ccci_send(s, MSG_SPEECH_OFF, 0, NULL, 0);
 }
 
 /*
@@ -398,14 +422,15 @@ static void speech_send_mask(struct speech_driver* s) {
 }
 
 static void speech_send_params(struct speech_driver* s) {
-    int nb, wb, hac;
+    int nb, wb, hac = 0;
 
     if (s->blocks_sent) return;
     nb = speech_send_block(s, MSG_SET_NB_PARAM, 7, AUDIO_NVRAM_SPEECH_NB_LID,
                            AUDIO_NVRAM_SPEECH_NB_RECORD_SIZE);
-    hac = speech_send_block(s, MSG_SET_HAC_PARAM, 17, AUDIO_NVRAM_SPEECH_HAC_LID,
-                            s->config ? s->config->speech_hac_send_len
-                                      : AUDIO_DEFAULT_SPEECH_HAC_SEND_LEN);
+    if (AUDIO_STOCK_HAC)
+        hac = speech_send_block(s, MSG_SET_HAC_PARAM, 17, AUDIO_NVRAM_SPEECH_HAC_LID,
+                                s->config ? s->config->speech_hac_send_len
+                                          : AUDIO_DEFAULT_SPEECH_HAC_SEND_LEN);
     wb = speech_send_block(s, MSG_SET_WB_PARAM, 7, AUDIO_NVRAM_SPEECH_WB_LID,
                            AUDIO_NVRAM_SPEECH_WB_RECORD_SIZE);
     speech_send_mask(s);
@@ -429,9 +454,6 @@ int speech_set_mode(struct speech_driver* s, audio_mode_t mode) {
     if (s->fd < 0 || s->modem_away) speech_reopen(s);
     ccci_send(s, MSG_SET_SIDETONE_GAIN, 0, NULL, 0);
     ccci_send(s, MSG_SET_MODEM_SAMPLING_RATE, AUDIO_PCM_VOICE_RATE, NULL, 0);
-    /* The stock HAL sends the sidetone gain again on the first
-     * setVoiceVolume() of the call (SPEC.md 7). */
-    s->sidetone_armed = true;
     speech_send_params(s);
     ccci_send(s, MSG_SET_SPEECH_MODE, speech_mode_for(s->device), NULL, 0);
     return 0;
@@ -453,41 +475,44 @@ int speech_call_output_opened(struct speech_driver* s) {
     return ccci_send(s, MSG_BGSOUND_CONFIG, 0x00ff, NULL, 0);
 }
 
-int speech_record_on(struct speech_driver* s) {
-    uint16_t gain;
-
+int speech_record_on(struct speech_driver* s, audio_devices_t out) {
     if (!s) return -ENODEV;
-    gain = (uint16_t)(s->config ? s->config->speech_md_ul_gain
-                                : AUDIO_DEFAULT_SPEECH_MD_UL_GAIN);
-    ccci_send(s, MSG_SET_UL_GAIN, gain, NULL, 0);
-    return ccci_send(s, MSG_SET_RECORD_TYPE, 0, NULL, 0);
+    gain_send(s, MSG_SET_UL_GAIN, &s->ul_gain, volume_call_uplink_gain(out));
+    return ccci_send(s, MSG_RECORD_ON, 0, NULL, 0);
 }
 
-/* In-call volume: the stock HAL sends modem gain messages on every route,
- * but the 0x2f00 offset is not established, so the replacement keeps the
- * analog path only on non-BT routes and sends the four messages on a SCO
- * route (SPEC.md sections 7 and 10). */
-int speech_set_volume(struct speech_driver* s, float volume) {
-    int gain;
+/* The capture stream of the call was closed (RecordOff(record_type_t)). */
+int speech_record_off(struct speech_driver* s) {
+    return s ? ccci_send(s, MSG_RECORD_OFF, 0, NULL, 0) : -ENODEV;
+}
+
+/* The last stream of the call side went away: the modem stops mixing it in. */
+int speech_call_output_closed(struct speech_driver* s) {
+    return s ? ccci_send(s, MSG_BGSOUND_OFF, 0, NULL, 0) : -ENODEV;
+}
+
+/*
+ * The modem's part of the in-call volume: the downlink gain left over by the
+ * analog one, and the digital part of the microphone gain.  A SCO headset does
+ * both itself and gets 0 everywhere; without an output device only the
+ * sidetone is set (ApplyVoiceGain(), SPEC.md section 7).
+ */
+int speech_set_volume(struct speech_driver* s, audio_devices_t device, float volume) {
+    const audio_devices_t sco =
+            AUDIO_DEVICE_OUT_BLUETOOTH_SCO | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET;
+    const audio_devices_t wired = AUDIO_DEVICE_OUT_EARPIECE | AUDIO_DEVICE_OUT_SPEAKER |
+                                  AUDIO_DEVICE_OUT_WIRED_HEADSET |
+                                  AUDIO_DEVICE_OUT_WIRED_HEADPHONE;
 
     if (!s) return -ENODEV;
-    if (volume < 0.0f) volume = 0.0f;
-    if (volume > 1.0f) volume = 1.0f;
-    if (s->sidetone_armed) {
-        s->sidetone_armed = false;
-        ccci_send(s, MSG_SET_SIDETONE_GAIN, 0, NULL, 0);
+    if (!s->speech_running) return 0;
+    if (device & (wired | sco)) {
+        gain_send(s, MSG_SET_DL_GAIN, &s->dl_gain, volume_call_downlink_gain(device, volume));
+        gain_send(s, MSG_SET_ENH1_DL_GAIN, &s->enh1_dl_gain, 0);
+        gain_send(s, MSG_SET_UL_GAIN, &s->ul_gain,
+                  device & sco ? 0 : volume_call_uplink_gain(device));
     }
-    if (!(s->device & (AUDIO_DEVICE_OUT_BLUETOOTH_SCO | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET)))
-        return 0;
-    if (s->last_volume == volume) return 0;
-    s->last_volume = volume;
-    /* The uplink gain message carries 4 dB per step of the degraded value. */
-    gain = 64 - (int)(64.0f * volume);
-    if (gain < 0) gain = 0;
-    ccci_send(s, MSG_SET_DL_GAIN, 0, NULL, 0);
-    ccci_send(s, MSG_SET_ENH1_DL_GAIN, 0, NULL, 0);
-    ccci_send(s, MSG_SET_UL_GAIN, (uint16_t)gain, NULL, 0);
-    ccci_send(s, MSG_SET_SIDETONE_GAIN, 0, NULL, 0);
+    gain_send(s, MSG_SET_SIDETONE_GAIN, &s->sidetone_gain, 0);
     return 0;
 }
 

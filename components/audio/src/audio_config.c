@@ -56,8 +56,6 @@ struct audio_hal_config* audio_hal_config_load(void) {
 
     c->speech_enh_mask =
             mtkoss_config_str(raw, "speech_enh_mask", AUDIO_DEFAULT_SPEECH_ENH_MASK);
-    c->speech_md_ul_gain =
-            (int)mtkoss_config_int(raw, "speech_md_ul_gain", AUDIO_DEFAULT_SPEECH_MD_UL_GAIN);
     c->speech_hac_send_len =
             (int)mtkoss_config_int(raw, "speech_hac_send_len",
                                    AUDIO_DEFAULT_SPEECH_HAC_SEND_LEN);

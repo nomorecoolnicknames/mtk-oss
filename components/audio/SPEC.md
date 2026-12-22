@@ -433,10 +433,11 @@ Control types, from the kernel (**[kern]** `mt_soc_codec_63xx.c`):
 Two things the XML does not contain are written by the HAL's own code:
 
 - **Input start and stop.** Starting an input device writes the ADC gains
-  (`Audio_PGA1..4_Setting = 18Db`, from its NVRAM record), then the microphone
+  (`Audio_PGA1..4_Setting`, from the NVRAM microphone table, §6), then the microphone
   mode of MIC1 *and* MIC2 (`setMIC1Mode(), isphonemic 0, micmode 2` →
-  `DCCMODE` for source DEFAULT; `isphonemic 1, micmode 6` →
-  `DCCECMSINGLEMODE` for source MIC), and only then the XML sequence
+  `DCCMODE` for the phone's own microphone; `isphonemic 1, micmode 6` →
+  `DCCECMSINGLEMODE` for the headset's; the source does not matter,
+  `startInputDevice()`), and only then the XML sequence
   (**[blob log]**, scenario `capture`, in that order). Stopping it writes the
   MIC1 mode again — MIC2 not — and then the turnoff sequence. The stop happens
   on `standby`; the stock HAL's input device count stays up when a stream is
@@ -528,13 +529,22 @@ with a call stream open so the device bit is the one the call uses: on
 the earpiece the handset PGA follows `2·((256 - logToLinear(v))/4)` saturating
 at 18; on the speaker the headset pair follows the same curve saturating at 5;
 on a wired headset the blob writes 6 for the whole sweep, independent of the
-volume (the table it would index is not the one its log names — **unknown**
-which, see §10). The replacement reproduces all three. The modem side does get
-packets on every route: `0x2f00` per volume step plus `0x2f05`, `0x2f01` and
-`0x2f04` on the first step (measured in `voice_earpiece`/`voice_speaker` and
-`call_over_music`; the earlier statement that only BT gets packets was wrong).
-The replacement sends only the BT branch; the downlink table is the open item
-in §7/§10.
+volume. What the analog gain does not cover goes to the modem's downlink gain:
+with `dB = min(2·((256 - logToLinear(v))/4), 40)`, message `0x2f00` carries
+`-4·(dB - analog part)`, so 0…-88 on the earpiece, 0…-140 on the speaker and
+0…-160 on the headset. `0x2f05` is 0 in the tables without DRC, and `0x2f01`
+carries the digital part of the call microphone gain (below). The blob sends
+each of them only when the value changes and forgets them at speech off.
+
+**Microphone gain.** `audio_ver1_custom_default` in `libcustom_nvram.so` holds,
+from offset 0x78, one 15-byte row per output mode (0 earpiece, 1 headset,
+2 speaker); the column is the use: 2 camcorder, 3 call, 4 other recording,
+5 voice recognition, 6 VoIP. A raw value is worth `(raw - 56)/4` dB, and
+`ApplyMicGain()` splits it with a table of 46 pairs: the ADC PGA takes 0…24 dB
+in steps of 6 so that 4…16 dB stay for the digital side. In a call and in VoIP
+the row follows the device of the open output stream (the headset row without
+one); otherwise it follows the input device. The digital part in 0.25 dB units
+is the parameter of `0x2f01`. `tools/audio-extract.py` generates the table.
 
 The analog gain at playback start is not a fixed `-2Db`: it is the master volume
 mapping applied at open, so a 44100 Hz speaker stream opens at `-2Db` on
@@ -575,7 +585,9 @@ The load-bearing facts, all **[blob addr]** unless marked:
   speech enhancement and its mask, `0x2f25` acoustic loopback, `0x2f29`
   speech router on/off, `0x2f30`/`0x2f31` PCM 2-way on/off,
   `0x2f34`/`0x2f36` dual-mic PCM 2-way, `0x2f38`/`0x2f39` record on/off,
-  `0x2f3a`/`0x2f3b` voice memo, `0x2f40`/`0x2f41` TTY/CTM on/off,
+  `0x2f3a`/`0x2f3b` voice memo,
+  `0x2f3c`/`0x2f3d` `RecordOn(record_type_t)`/`RecordOff(record_type_t)`, sent when
+  a capture stream opens and stands by in a call, `0x2f40`/`0x2f41` TTY/CTM on/off,
   `0x2f43`/`0x2f44` background sound on/off, `0x2f06` side-tone filter,
   `0x2f10` modem-side sampling rate. Payload ids: `0x2f71` NB params,
   `0x2f73` WB params, `0x2f77` HAC, `0x2f80` vib-spk, `0x2f81` NXP smart-PA.
@@ -604,8 +616,7 @@ blob's byte for byte. The enhancement mask comes from
 `persist.af.modem.sph_enh_mask` (framework property name in
 `platform/mt6735-k3.18/audio_framework.h`; default `0xffbf 0xffffff9e` in the
 `speech_enh_mask` config key), which is where the blob's log says it comes
-from; the uplink gain parameter comes from the `speech_md_ul_gain` config key
-(default `0x38`). Acknowledgement: the modem acks the ids the
+from; the gain messages are described in §6. Acknowledgement: the modem acks the ids the
 blob's own table covers and the blob serialises on it; the payload it bounds
 that wait with is its `A2MBufLock` (3000 ms, **[blob log]** "Cannot get Lock!!
 Timeout : 3000 msec"), which is why a dead modem costs it seconds per message.
@@ -626,10 +637,10 @@ replacement implements the A11 layout and routes open streams by I/O handle
 reason a replacement is needed for A11, not something a differential test can
 copy from the blob. The speech port is opened once at device open and stays
 open across calls; each call sends the parameter blocks again (`two_calls`).
-The blob's speech API also sends `0x2f00`/`0x2f05`/`0x2f01`/`0x2f04` on every
-in-call volume step for every route, and `0x2f44` BGSoundOff at call end when a
-stream was open before the call (`call_over_music`); those remain open items,
-kept as bounded known differences. The period sentinel `0x0FFFFFFF` and its
+The gain messages of an in-call volume step are in §6. A stream that opens during
+a call is announced with `0x2f43`/`0x2f45` and taken back with `0x2f44`; what a
+music stream writes during a call is dropped here, so it is not announced
+(`call_over_music`). The period sentinel `0x0FFFFFFF` and its
 harness clamp to 1024 are a model, not a kernel answer (see §10).
 
 ## 8. The helper libraries: what is actually needed
@@ -698,8 +709,6 @@ harness clamp to 1024 are a model, not a kernel answer (see §10).
 | ~~what the phone's `libtinyalsa.so` does with `period_size = 0x0FFFFFFF`~~ — settled: nothing asks it. The stock handler computes the period from the link's `buffer_bytes_max` and the phone logs `period_size = 2048`; `0x0FFFFFFF` was the test world's unmodelled `PCM_PARAM_BUFFER_BYTES` divided by 16 (`NOTES-playback.md` §5) | n/a |
 | what `ChooseTargetSampleRate()` does with a client rate the link cannot take (it maps 192000/96000 when `DeviceSupportHifi()` agrees and 44100 above 48000 otherwise, **[blob addr]** 0x988bc-0x98930; the replacement passes the client rate and lets the kernel refuse it) | a phone log of a 96 kHz stream, or `dumpsys media.audio_flinger` with a 96 kHz client |
 | ~~the contents of the speech parameter blocks `0x2f71` (NB), `0x2f73` (WB), `0x2f77` (HAC)~~ — settled: they are the `Audio_Sph`, `Audio_Wb_Sph` and `Audio_HAC_Param` NVRAM records, read through `NVM_GetFileDesc` and framed as `SpeechDriverLAD::SendMessage` frames them; the bytes are the default record `libnvram` creates, and all three frames hash like the blob's | n/a on a unit with the defaults; on another unit the payloads are that unit's records, which is why they are read rather than compiled in |
-| the meaning of `0x2f3c` (the blob sends it when a capture stream opens in a call) and why `0x2f01` carries `0x38` | `0x2f3c` is sent where the blob sends it and with its parameter, but the *name* of the operation is unknown; `0x38` is the uplink gain `ApplyMdUlGain degradeDb = 14` from the NVRAM microphone table, which this HAL does not read — a unit with a different table sets `speech_md_ul_gain` in its `audio.conf` |
-| which `micmode` number belongs to which `audio_source_t` beyond DEFAULT (2) and MIC (6) | sweep `setParameters("input_source=…")` against the blob, as scenario `capture` does for two sources |
 | ~~whether sending speech messages at all is right on this device~~ — settled: the blob sends them on the phone too (`/dev/ccci_aud`, §2.1); the replacement sends the same list (§7) | what is still unknown is only how fast the modem answers (the 100 ms ack bound is ours) |
 | speech mode numbers per output device | `GetSpeechModeByOutputDevice` (blob 0xbdfd4) returned values; or watch the modem log during a call |
 | modem gain / mute / sidetone message ids | the wrappers at 0xbd544…0xbd9b8 are computed calls; resolve them with the APS2-packed `.rel.dyn` (0x307f8) decoded, which `readelf`/`rizin` do not do |

@@ -10,16 +10,19 @@ Every one of those values is read out of the kernel source here, so the test
 world cannot drift from the kernel it claims to model; the generated header
 carries the file and line each number came from.
 
-usage: gen_pcm_limits.py <kernel audio dir> <out dir>
+usage: gen_pcm_limits.py <kernel audio dir> <defconfig> <out dir>
 """
 
 import os
 import re
 import sys
 
-if len(sys.argv) != 3:
-    raise SystemExit('usage: gen_pcm_limits.py <kernel audio dir> <out dir>')
-KDIR, OUT = sys.argv[1], sys.argv[2]
+from kernel_cond import filter_file, read_defconfig
+
+if len(sys.argv) != 4:
+    raise SystemExit('usage: gen_pcm_limits.py <kernel audio dir> <defconfig> <out dir>')
+KDIR, OUT = sys.argv[1], sys.argv[3]
+ENABLED = read_defconfig(sys.argv[2])
 
 
 def fail(msg):
@@ -36,7 +39,7 @@ def strip(text):
     return re.sub(r'//[^\n]*', ' ', text)
 
 
-FILES = {name: strip(read(name)) for name in os.listdir(KDIR) if name.endswith(('.c', '.h'))}
+FILES = {name: strip(filter_file(read(name), ENABLED)) for name in os.listdir(KDIR) if name.endswith(('.c', '.h'))}
 
 # ---------------------------------------------------------------- constants
 # Macros are per translation unit: mt_soc_tdm_capture.c redefines

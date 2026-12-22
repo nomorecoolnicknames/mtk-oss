@@ -39,9 +39,9 @@
  * (SPEC.md section 7). */
 #define AUDIO_DEFAULT_SPEECH_ENH_MASK "0xffbf 0xffffff9e"
 
-/* Uplink gain message parameter for the default NVRAM microphone table
- * (0x38 = 14 dB in 0.25 dB units, SPEC.md section 10). */
-#define AUDIO_DEFAULT_SPEECH_MD_UL_GAIN 0x38
+/* The playback interrupt period counts the link's frames of the stream buffer
+ * (SPEC.md section 4.1). */
+#define AUDIO_IRQ_PERIOD_CLIENT_FRAMES 0
 
 /* Bytes of the HAC record block the stock HAL sends (SPEC.md section 7); the
  * record itself is 650 bytes on the reference phone. */

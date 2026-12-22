@@ -242,7 +242,7 @@ static void emu_del(int fd) {
 
 /*
  * Control table generated from the phone kernel's
- * sound/soc/mediatek/mt_soc_audio_v3 by tests/gen_mixer_table.py: name, type,
+ * sound driver (tests/kernel_audio_dir.sh) by tests/gen_mixer_table.py: name, type,
  * number of enum values, enum values, min, max.  Types follow tinyalsa's MIXER_CTL_TYPE_*
  * numbering.
  */

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "audio_defaults.h"
 #include "audio_mixer.h"
 #include "hal.h"
 
@@ -117,6 +118,16 @@ static unsigned stream_period_frames(unsigned rate) {
     if (rate <= 48000) return 1024;
     if (rate <= 96000) return 2048;
     return 4096;
+}
+
+/* Frames between two playback interrupts: the stream buffer divided by a frame,
+ * which is the link's frame in the 3.18 stock HAL and the client's in the 4.9
+ * one (AudioALSAPlaybackHandlerNormal::setLowLatencyMode()). */
+static unsigned out_irq_frames(const hal_stream_out* o) {
+    if (AUDIO_IRQ_PERIOD_CLIENT_FRAMES)
+        return o->period_frames * bytes_per_frame(&o->cfg) /
+               (o->client_channels * sizeof(int16_t));
+    return o->period_frames;
 }
 
 static audio_channel_mask_t out_get_channels(const struct audio_stream* s) {
@@ -635,6 +646,7 @@ static void hp_impedance_probe(audio_hal* h) {
     unsigned period;
 
     (void)h;
+    if (AUDIO_PCM_HP_IMPEDANCE < 0) return; /* this kernel has no such link */
     memset(&cfg, 0, sizeof cfg);
     cfg.channels = 2;
     cfg.rate = 44100;
@@ -665,6 +677,8 @@ static void out_path_off_locked(hal_stream_out* o) {
 
     if (o->pcm_borrowed) {
         /* The voice link belongs to the call, not to this stream. */
+        if (h->speech && o->call_signalled) speech_call_output_closed(h->speech);
+        o->call_signalled = false;
         o->pcm = NULL;
         o->pcm_borrowed = false;
         o->running = false;
@@ -696,7 +710,7 @@ static int out_path_on_locked(hal_stream_out* o, bool hp_probe) {
     if (h->mode == AUDIO_MODE_IN_CALL) {
         /* In a call the stream borrows the voice link PCM and writes no path
          * control (SPEC.md section 7). */
-        if (!h->call_out) return -ENODEV;
+        if (!h->call_out || h->call_ending) return -ENODEV;
         o->pcm = h->call_out;
         o->pcm_borrowed = true;
         o->period_frames = stream_period_frames(o->cfg.rate);
@@ -723,7 +737,7 @@ static int out_path_on_locked(hal_stream_out* o, bool hp_probe) {
         set_enum_named(h->mixer, AUDIO_CTL_SPEECH_MD_USAGE, AUDIO_ENUM_ON);
     if (h->speech) speech_set_route(h->speech, o->device);
     volume_apply_master(h, o->device, h->master_volume);
-    routes_irq_period(h->mixer, o->period_frames);
+    routes_irq_period(h->mixer, out_irq_frames(o));
     o->running = true;
     return 0;
 }
@@ -1100,6 +1114,8 @@ static void in_path_off_locked(hal_stream_in* i) {
     if (i->pcm_borrowed) {
         i->pcm = NULL;
         i->pcm_borrowed = false;
+        if (i->hal->speech && i->call_signalled) speech_record_off(i->hal->speech);
+        i->call_signalled = false;
         i->running = false;
         return;
     }
@@ -1155,13 +1171,13 @@ static int in_path_on_locked(hal_stream_in* i) {
     if (h->mode == AUDIO_MODE_IN_CALL) {
         /* A capture stream in a call borrows the voice link input and only
          * applies the ADC gain; its read returns 0 bytes (SPEC.md 7). */
-        if (!h->call_in) return -ENODEV;
-        volume_apply_capture(h);
+        if (!h->call_in || h->call_ending) return -ENODEV;
+        volume_apply_capture(h, i->device, i->source);
         i->pcm = h->call_in;
         i->pcm_borrowed = true;
         i->running = true;
         if (h->speech && !i->call_signalled) {
-            speech_record_on(h->speech);
+            speech_record_on(h->speech, hal_open_output_device(h));
             i->call_signalled = true;
         }
         return 0;
@@ -1202,6 +1218,40 @@ void hal_close_input_stream(audio_hal* h, struct audio_stream_in* s) {
     pthread_mutex_unlock(&h->lock);
     pthread_mutex_destroy(&i->lock);
     free(i);
+}
+
+/*
+ * The call is over: take the voice link away from the streams that borrowed it
+ * before it is closed, so none of them keeps a closed PCM.  Called without
+ * h->lock, because a stream's own lock comes first; h->call_ending keeps a
+ * stream from borrowing the link again meanwhile.
+ */
+void hal_release_call_links(audio_hal* h) {
+    pthread_mutex_lock(&h->lock);
+    h->call_ending = true;
+    for (;;) {
+        hal_stream_out* o = h->outs;
+        hal_stream_in* i = h->ins;
+
+        while (o && !o->pcm_borrowed) o = o->next;
+        while (i && !i->pcm_borrowed) i = i->next;
+        if (!o && !i) break;
+        pthread_mutex_unlock(&h->lock);
+        if (o) pthread_mutex_lock(&o->lock);
+        if (i) pthread_mutex_lock(&i->lock);
+        pthread_mutex_lock(&h->lock);
+        if (o && o->pcm_borrowed) out_path_off_locked(o);
+        if (i && i->pcm_borrowed) in_path_off_locked(i);
+        if (i) pthread_mutex_unlock(&i->lock);
+        if (o) pthread_mutex_unlock(&o->lock);
+    }
+    pthread_mutex_unlock(&h->lock);
+}
+
+/* The device of the open output stream, none without one: what the stock HAL
+ * chooses the microphone gain by. */
+audio_devices_t hal_open_output_device(const audio_hal* h) {
+    return h->outs ? h->outs->device : AUDIO_DEVICE_NONE;
 }
 
 audio_devices_t hal_suspend_outputs_for_call(audio_hal* h) {

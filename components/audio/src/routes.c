@@ -370,19 +370,18 @@ static const struct in_route in_routes[] = {
 
 /*
  * Starting an input device writes the ADC gains, then the microphone mode of
- * MIC1 and MIC2, then the device sequence (SPEC.md section 5).  The mode is
- * DCCECMSINGLEMODE for the voice/headset sources and DCCMODE otherwise.
+ * MIC1 and MIC2, then the device sequence (SPEC.md section 5).  The mode
+ * belongs to the microphone, not to what it records for: DCCECMSINGLEMODE for
+ * the headset's, DCCMODE for the phone's own (startInputDevice()).
  */
-static const char* input_mic_mode_name(audio_source_t source) {
-    bool phonemic = source == AUDIO_SOURCE_MIC || source == AUDIO_SOURCE_VOICE_RECOGNITION ||
-                    source == AUDIO_SOURCE_VOICE_COMMUNICATION || source == AUDIO_SOURCE_VOICE_CALL;
-    return phonemic ? AUDIO_MIC_MODE_DCCECM : AUDIO_MIC_MODE_DCC;
+static const char* input_mic_mode_name(audio_devices_t device) {
+    return device == AUDIO_DEVICE_IN_WIRED_HEADSET ? AUDIO_MIC_MODE_DCCECM : AUDIO_MIC_MODE_DCC;
 }
 
-static void input_mic_mode(audio_hal* h, audio_source_t source) {
-    const char* mode = input_mic_mode_name(source);
+static void input_mic_mode(audio_hal* h, audio_devices_t device, audio_source_t source) {
+    const char* mode = input_mic_mode_name(device);
 
-    volume_apply_capture(h);
+    volume_apply_capture(h, device, source);
     set_enum_named(h->mixer, AUDIO_CTL_MIC1_MODE_SELECT, mode);
     set_enum_named(h->mixer, AUDIO_CTL_MIC2_MODE_SELECT, mode);
 }
@@ -417,7 +416,7 @@ int routes_input_on(audio_hal* h, audio_devices_t device, audio_source_t source)
         return count;
     }
     if (count > 1) return count;
-    input_mic_mode(h, source);
+    input_mic_mode(h, device, source);
     devcfg_apply(h->cfg, h->mixer, audio_hal_config_seq(h->config, r->on),
                  AUDIO_FRAMEWORK_XML_TURNON);
     return 1;
@@ -435,7 +434,7 @@ int routes_input_off(audio_hal* h, audio_devices_t device, audio_source_t source
     if (!r || count > 0) return count;
     /* Stop sets MIC1's mode again before the turnoff sequence (SPEC.md
      * section 5). */
-    set_enum_named(h->mixer, AUDIO_CTL_MIC1_MODE_SELECT, input_mic_mode_name(source));
+    set_enum_named(h->mixer, AUDIO_CTL_MIC1_MODE_SELECT, input_mic_mode_name(device));
     devcfg_apply(h->cfg, h->mixer, audio_hal_config_seq(h->config, r->off),
                  AUDIO_FRAMEWORK_XML_TURNOFF);
     return 0;

@@ -47,7 +47,6 @@ struct audio_hal_config {
     int vowcfg4;
 
     const char* speech_enh_mask;
-    int speech_md_ul_gain;
     int speech_hac_send_len;
 };
 

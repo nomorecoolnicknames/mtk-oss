@@ -15,6 +15,7 @@
 
 #include "audio_config.h"
 #include "audio_defaults.h"
+#include "audio_generated.h"
 #include "audio_mixer.h"
 #include "hal.h"
 
@@ -39,6 +40,11 @@ static int adev_init_check(const struct audio_hw_device* dev) {
     return h->mixer ? 0 : -ENODEV;
 }
 
+static void apply_voice_volume(audio_hal* h, audio_devices_t device) {
+    volume_apply_voice(h, device, h->voice_volume);
+    if (h->speech) speech_set_volume(h->speech, device, h->voice_volume);
+}
+
 static int adev_set_voice_volume(struct audio_hw_device* dev, float volume) {
     audio_hal* h = (audio_hal*)dev;
 
@@ -47,8 +53,7 @@ static int adev_set_voice_volume(struct audio_hw_device* dev, float volume) {
     pthread_mutex_lock(&h->lock);
     h->voice_volume = volume;
     ALOGD("setVoiceVolume %f", volume);
-    volume_apply_voice(h, h->out_device, volume);
-    if (h->speech) speech_set_volume(h->speech, volume);
+    apply_voice_volume(h, h->out_device);
     pthread_mutex_unlock(&h->lock);
     return 0;
 }
@@ -136,7 +141,9 @@ static void call_link_close(audio_hal* h) {
 static int adev_set_mode(struct audio_hw_device* dev, audio_mode_t mode) {
     audio_hal* h = (audio_hal*)dev;
 
+    if (mode != AUDIO_MODE_IN_CALL) hal_release_call_links(h);
     pthread_mutex_lock(&h->lock);
+    h->call_ending = false;
     ALOGI("setMode %d (was %d)", mode, h->mode);
     if (mode == h->mode) {
         pthread_mutex_unlock(&h->lock);
@@ -154,10 +161,8 @@ static int adev_set_mode(struct audio_hw_device* dev, audio_mode_t mode) {
             /* "Speech on" goes last, after the speech-mode setup messages. */
             speech_set_mode(h->speech, mode);
             speech_on(h->speech);
-            if (call_dev != AUDIO_DEVICE_NONE) {
-                routes_output_on(h, call_dev);
-                volume_apply_voice(h, call_dev, h->voice_volume);
-            }
+            if (call_dev != AUDIO_DEVICE_NONE) routes_output_on(h, call_dev);
+            apply_voice_volume(h, call_dev);
             break;
         }
         default:
@@ -207,7 +212,7 @@ static int adev_set_parameters(struct audio_hw_device* dev, const char* kv_pairs
          * off; nothing to do here. */
         return 0;
     }
-    if (!strncmp(kv_pairs, "HACSetting=", 11)) return 0;
+    if (AUDIO_STOCK_HAC && !strncmp(kv_pairs, "HACSetting=", 11)) return 0;
     /* Every other key is rejected with -EINVAL, including tty_mode
      * (SPEC.md section 6). */
     return -EINVAL;

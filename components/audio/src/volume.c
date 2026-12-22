@@ -174,71 +174,131 @@ void volume_apply_master(audio_hal* h, audio_devices_t device, float v) {
 }
 
 /*
- * setVoiceVolume: the in-call volume.  The index is 256 - logToLinear(v), the
- * degraded value is (256 - index) / 4, then the analog write depends on the
- * device bit (SPEC.md section 6):
- *   earpiece  handset PGA = 2 * degraded, saturating at 18
- *   speaker   headset PGA = 2 * degraded, saturating at 5, line-out at 0Db
- *   headset   headset PGA = 6 (constant; the table is unknown, SPEC.md 10)
+ * Microphone gain.  The stored value is worth (value - 56) / 4 dB; the stock
+ * HAL gives the ADC PGA (0..24 dB in steps of 6, control index 0..4) as much
+ * of it as leaves at most 16 dB to the digital side: ApplyMicGain() and its
+ * table of 46 pairs (SPEC.md section 6).
  */
-/* After the DAC write the stock HAL re-applies the call microphone's ADC gain
- * on every in-call volume set: all four PGA controls, index 1 (6Db) for the
- * handset microphone and index 3 (18Db) for the headset one (SPEC.md 6). */
-static void voice_apply_call_adc(struct mixer* m, audio_devices_t device) {
-    int idx;
+static void mic_gain_split(enum audio_mic_gain_use use, int* pga, int* digital_db) {
+    int step = (252 - audio_mic_gain[use]) / 4;
+    int total;
 
-    if (device & (AUDIO_DEVICE_OUT_WIRED_HEADSET | AUDIO_DEVICE_OUT_WIRED_HEADPHONE))
-        idx = 3;
+    if (step > 45) step = 45;
+    total = 49 - step;
+    *pga = total > 16 ? (total - 16 + 5) / 6 : 0;
+    if (*pga > 4) *pga = 4;
+    *digital_db = total - 6 * *pga;
+}
+
+static void mic_gain_apply(struct mixer* m, enum audio_mic_gain_use use) {
+    int pga, digital_db;
+
+    mic_gain_split(use, &pga, &digital_db);
+    volume_set_gain(m, GAIN_MIC1, pga);
+    volume_set_gain(m, GAIN_MIC2, pga);
+    volume_set_gain(m, GAIN_MIC3, pga);
+    volume_set_gain(m, GAIN_MIC4, pga);
+}
+
+/* The call microphone follows the output device. */
+static enum audio_mic_gain_use call_mic_use(audio_devices_t out) {
+    if (out == AUDIO_DEVICE_OUT_EARPIECE) return AUDIO_MIC_GAIN_CALL;
+    if (out == AUDIO_DEVICE_OUT_SPEAKER) return AUDIO_MIC_GAIN_CALL_SPEAKER;
+    return AUDIO_MIC_GAIN_CALL_HEADSET;
+}
+
+/* The modem's share of the call microphone gain, in its 0.25 dB units. */
+int volume_call_uplink_gain(audio_devices_t out) {
+    int pga, digital_db;
+
+    mic_gain_split(call_mic_use(out), &pga, &digital_db);
+    return digital_db * 4;
+}
+
+/*
+ * setVoiceVolume: the in-call volume as an attenuation in dB, 0..40 in steps
+ * of 2.  The analog gain takes the first part of it and the modem's downlink
+ * gain the rest (the ApplyVoiceGain() tables, SPEC.md section 6):
+ *   earpiece  handset PGA down to index 18, then the modem
+ *   speaker   headset PGA down to index 5, then the modem; line-out at 0Db
+ *   headset   headset PGA fixed at index 6, all of it in the modem
+ */
+#define VOICE_EARPIECE_PGA_LAST 18
+#define VOICE_SPEAKER_PGA_LAST 5
+#define VOICE_HEADSET_PGA 6
+#define VOICE_ATTENUATION_MAX 40
+#define VOICE_HEADSET_DEVICES (AUDIO_DEVICE_OUT_WIRED_HEADSET | AUDIO_DEVICE_OUT_WIRED_HEADPHONE)
+
+static int voice_attenuation(float v) {
+    int db = 2 * ((256 - log_to_linear(v)) / 4);
+
+    return db > VOICE_ATTENUATION_MAX ? VOICE_ATTENUATION_MAX : db;
+}
+
+static int min_int(int a, int b) {
+    return a < b ? a : b;
+}
+
+/* The modem's share of the in-call volume, in its 0.25 dB units (0 or less). */
+int volume_call_downlink_gain(audio_devices_t device, float v) {
+    int db = voice_attenuation(v);
+
+    if (device & AUDIO_DEVICE_OUT_EARPIECE)
+        db -= min_int(db, VOICE_EARPIECE_PGA_LAST);
+    else if (device & VOICE_HEADSET_DEVICES)
+        ; /* all of it */
+    else if (device & AUDIO_DEVICE_OUT_SPEAKER)
+        db -= min_int(db, VOICE_SPEAKER_PGA_LAST);
     else
-        idx = 1;
-    volume_set_gain(m, GAIN_MIC1, idx);
-    volume_set_gain(m, GAIN_MIC2, idx);
-    volume_set_gain(m, GAIN_MIC3, idx);
-    volume_set_gain(m, GAIN_MIC4, idx);
+        db = 0;
+    return -4 * db;
 }
 
 void volume_apply_voice(audio_hal* h, audio_devices_t device, float v) {
     struct mixer* m = h->mixer;
-    int idx, dd;
+    int db = voice_attenuation(v);
 
     if (!m) return;
-    idx = log_to_linear(v);
-    dd = 256 - idx;
-    if (dd < 0) dd += 3;
-    dd >>= 2;
-
     if (device & AUDIO_DEVICE_OUT_EARPIECE) {
-        int gain = 2 * dd;
-        if (gain > 18) gain = 18;
-        volume_set_gain(m, GAIN_HANDSET, gain);
-    } else if (device & (AUDIO_DEVICE_OUT_WIRED_HEADSET | AUDIO_DEVICE_OUT_WIRED_HEADPHONE)) {
+        volume_set_gain(m, GAIN_HANDSET, min_int(db, VOICE_EARPIECE_PGA_LAST));
+    } else if (device & VOICE_HEADSET_DEVICES) {
         /* Right before left on this path (SPEC.md section 6). */
-        volume_set_gain(m, GAIN_HEADSET_R, 6);
-        volume_set_gain(m, GAIN_HEADSET_L, 6);
+        volume_set_gain(m, GAIN_HEADSET_R, VOICE_HEADSET_PGA);
+        volume_set_gain(m, GAIN_HEADSET_L, VOICE_HEADSET_PGA);
     } else if (device & AUDIO_DEVICE_OUT_SPEAKER) {
-        int gain = 2 * dd;
-        if (gain > 5) gain = 5;
         /* A speaker call parks the line-out pair at 0Db and writes the headset
          * pair right before left (SPEC.md section 6). */
         volume_set_gain(m, GAIN_LINEOUT_L, 8);
         volume_set_gain(m, GAIN_LINEOUT_R, 8);
-        volume_set_gain(m, GAIN_HEADSET_R, gain);
-        volume_set_gain(m, GAIN_HEADSET_L, gain);
+        volume_set_gain(m, GAIN_HEADSET_R, min_int(db, VOICE_SPEAKER_PGA_LAST));
+        volume_set_gain(m, GAIN_HEADSET_L, min_int(db, VOICE_SPEAKER_PGA_LAST));
     } else {
         /* No device bit: the stock HAL writes nothing for setVoiceVolume()
          * before any stream (SPEC.md section 6). */
         return;
     }
-    voice_apply_call_adc(m, device);
+    mic_gain_apply(m, call_mic_use(device));
 }
 
-/* Capture gain: the ADC PGA controls from the microphone parameters; with
- * the default NVRAM record all four are written at index 3, 18Db (SPEC.md 6). */
-void volume_apply_capture(audio_hal* h) {
-    struct mixer* m = h->mixer;
-    if (!m) return;
-    volume_set_gain(m, GAIN_MIC1, 3);
-    volume_set_gain(m, GAIN_MIC2, 3);
-    volume_set_gain(m, GAIN_MIC3, 3);
-    volume_set_gain(m, GAIN_MIC4, 3);
+/* Capture gain: the ADC PGA controls for this use of the microphone, chosen
+ * by mode, output device, source and input device as SetCaptureGain() does. */
+void volume_apply_capture(audio_hal* h, audio_devices_t in, audio_source_t source) {
+    bool headset = in == AUDIO_DEVICE_IN_WIRED_HEADSET;
+    audio_devices_t out = hal_open_output_device(h);
+    enum audio_mic_gain_use use;
+
+    if (!h->mixer) return;
+    if (h->mode == AUDIO_MODE_IN_CALL)
+        use = call_mic_use(out);
+    else if (h->mode == AUDIO_MODE_IN_COMMUNICATION)
+        use = out == AUDIO_DEVICE_OUT_EARPIECE  ? AUDIO_MIC_GAIN_VOIP
+              : out == AUDIO_DEVICE_OUT_SPEAKER ? AUDIO_MIC_GAIN_VOIP_SPEAKER
+                                                : AUDIO_MIC_GAIN_VOIP_HEADSET;
+    else if (source == AUDIO_SOURCE_VOICE_RECOGNITION)
+        use = headset ? AUDIO_MIC_GAIN_RECOGNITION_HEADSET : AUDIO_MIC_GAIN_RECOGNITION;
+    else if (source == AUDIO_SOURCE_CAMCORDER)
+        use = headset ? AUDIO_MIC_GAIN_CAMCORDER_HEADSET : AUDIO_MIC_GAIN_CAMCORDER;
+    else
+        use = headset ? AUDIO_MIC_GAIN_RECORD_HEADSET : AUDIO_MIC_GAIN_RECORD;
+    mic_gain_apply(h->mixer, use);
 }

@@ -6,7 +6,7 @@ The PCM names come from the phone's kernel source, where the card's dai_link
 list fixes the PCM device number (soc-pcm.c: snd_pcm_new(card, new_name, num,
 ...) with num the link index) and AudDrv_Def.h fixes the stream name.
 
-usage: gen_fakefs.py <kernel audio dir> <test world config> <out dir> [<pcm_links.txt>]
+usage: gen_fakefs.py <kernel audio dir> <defconfig> <test world config> <out dir> <pcm_links.txt>
 
 <pcm_links.txt> is the device/direction table tests/gen_pcm_limits.py reads out
 of the same kernel sources; with it /proc/asound/pcm carries the direction each
@@ -16,17 +16,18 @@ import os
 import re
 import sys
 
-if len(sys.argv) not in (4, 5):
-    raise SystemExit('usage: gen_fakefs.py <kernel audio dir> <test world config> <out dir> '
-                     '[<pcm_links.txt>]')
-kdir, conf, out = sys.argv[1], sys.argv[2], sys.argv[3]
+from kernel_cond import filter_file, read_defconfig
+
+if len(sys.argv) != 6:
+    raise SystemExit('usage: gen_fakefs.py <kernel audio dir> <defconfig> <test world config> '
+                     '<out dir> <pcm_links.txt>')
+kdir, conf, out = sys.argv[1], sys.argv[3], sys.argv[4]
 dirs = {}
-if len(sys.argv) == 5:
-    with open(sys.argv[4], errors='replace') as fh:
-        for line in fh:
-            parts = line.split()
-            if len(parts) == 3:
-                dirs[int(parts[0])] = (int(parts[1]), parts[2])
+with open(sys.argv[5], errors='replace') as fh:
+    for line in fh:
+        parts = line.split()
+        if len(parts) == 3:
+            dirs[int(parts[0])] = (int(parts[1]), parts[2])
 world = {}
 with open(conf, errors='replace') as fh:
     for line in fh:
@@ -35,7 +36,8 @@ with open(conf, errors='replace') as fh:
             key, value = line.split('=', 1)
             world[key.strip()] = value.strip()
 defs = open(os.path.join(kdir, 'AudDrv_Def.h'), errors='replace').read()
-machine = open(os.path.join(kdir, 'mt_soc_machine.c'), errors='replace').read()
+machine = filter_file(open(os.path.join(kdir, 'mt_soc_machine.c'), errors='replace').read(),
+                      read_defconfig(sys.argv[2]))
 
 macro = dict(re.findall(r'#define\s+(\w+)\s+"([^"]*)"', defs))
 

@@ -31,12 +31,16 @@ mkdir -p "$d"/nvdata/APCFG/APRDCL "$d"/nvdata/APCFG/APRDEB "$d"/nvdata/media
 mkdir -p "$d"/nvram "$d"/misc "$d"/proinfo "$d"/data
 ln -sfn ../nvdata "$d"/data/nvram
 mkdir -p "$d"/dev/block
-cp "$repo/devices/$device/audio/fixtures/fstab.mt6735" "$d"/data/nvram/fstab.mt6735
-for n in 1 2 6 18; do : > "$d"/dev/block/mmcblk0p$n; done
-truncate -s 16M "$d"/dev/block/mmcblk0p2      # nvram
-truncate -s 1M  "$d"/dev/block/mmcblk0p6      # misc
-truncate -s 1M  "$d"/dev/block/mmcblk0p1      # proinfo
-truncate -s 64M "$d"/dev/block/mmcblk0p18     # nvdata
+# The fstab and the partition numbers are the ones the NVRAM component's tests
+# use for this phone.
+fix=$repo/devices/$device/nvram/fixtures
+. "$fix/testworld.env"
+cp "$fix/fstab.mt6735" "$d"/data/nvram/fstab.mt6735
+for n in $NVRAM_PARTITIONS; do : > "$d"/dev/block/mmcblk0p$n; done
+truncate -s $NVRAM_NVRAM_DEV_SIZE "$d"/dev/block/mmcblk0p$NVRAM_NVRAM_PART      # nvram
+truncate -s $NVRAM_MISC_DEV_SIZE "$d"/dev/block/mmcblk0p$NVRAM_MISC_PART      # misc
+truncate -s $NVRAM_PROINFO_DEV_SIZE "$d"/dev/block/mmcblk0p$NVRAM_PROINFO_PART      # proinfo
+truncate -s $NVRAM_NVDATA_DEV_SIZE "$d"/dev/block/mmcblk0p$NVRAM_NVDATA_PART     # nvdata
 : > "$d"/dev/mtk-adc-cali                     # AUXADC calibration node
 : > "$d"/dev/nvram;   truncate -s 16M "$d"/dev/nvram
 : > "$d"/dev/misc;    truncate -s 1M  "$d"/dev/misc

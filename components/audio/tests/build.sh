@@ -19,12 +19,8 @@ OUT=${1:?usage: build.sh <outdir>}
 CONFIG_DIR=$OUT/config
 KERNEL=${MTKOSS_KERNEL_SRC:?set MTKOSS_KERNEL_SRC to the phone kernel tree}
 DEFCONFIG="$KERNEL/$(cat "$FIXTURES/kernel_defconfig")"
-KAUDIO="$KERNEL/sound/soc/mediatek/mt_soc_audio_v3"
+KAUDIO=$("$HERE/kernel_audio_dir.sh" "$KERNEL" "$DEFCONFIG") || exit 2
 MODULE="$OUT/hw/audio.primary.$MTKOSS_PLATFORM.so"
-
-for d in "$KAUDIO" "$(dirname "$DEFCONFIG")"; do
-    [ -d "$d" ] || { echo "build: missing kernel source path $d" >&2; exit 2; }
-done
 
 mkdir -p "$OUT/build" "$OUT/hw" "$OUT/hdr/include/hardware" "$OUT/gen"
 rm -rf "$CONFIG_DIR"
@@ -38,17 +34,18 @@ fail() { echo "build: $*" >&2; exit 1; }
 HDR=$OUT/hdr
 cp "$MTKOSS_TREE/hardware/libhardware/include/hardware/audio.h" \
     "$HDR/include/hardware/audio.h" || fail "copy audio.h"
-patch -s --forward --batch -p1 -d "$HDR" < "$FIXTURES/audio_hw_device.patch" \
+patch -s --forward --batch -p1 -d "$HDR" < "$HERE/audio_hw_device.patch" \
     || fail "patch audio.h"
 
+export PYTHONDONTWRITEBYTECODE=1
 python3 "$REPO/tools/audio-extract.py" \
     --nvram-lib "$MTKOSS_SYSROOT/system/lib/libcustom_nvram.so" --out-dir "$OUT/gen" \
     || fail "audio-extract.py"
 python3 "$HERE/gen_mixer_table.py" "$KAUDIO" "$DEFCONFIG" > "$OUT/gen/mixer_table.h" \
     || fail "gen_mixer_table.py"
-python3 "$HERE/gen_pcm_limits.py" "$KAUDIO" "$OUT/gen" > /dev/null \
+python3 "$HERE/gen_pcm_limits.py" "$KAUDIO" "$DEFCONFIG" "$OUT/gen" > /dev/null \
     || fail "gen_pcm_limits.py"
-python3 "$HERE/gen_fakefs.py" "$KAUDIO" "$FIXTURES/test_world.conf" "$OUT/fakefs" \
+python3 "$HERE/gen_fakefs.py" "$KAUDIO" "$DEFCONFIG" "$FIXTURES/test_world.conf" "$OUT/fakefs" \
     "$OUT/gen/pcm_links.txt" > /dev/null \
     || fail "gen_fakefs.py"
 

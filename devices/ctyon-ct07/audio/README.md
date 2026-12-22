@@ -14,15 +14,10 @@ That defaults match this phone is recorded in the fixture files under
   files contain, and the device nodes this kernel does not create.
 - `fixtures/kernel_defconfig`: the kernel configuration the test table
   generator reads, relative to `$MTKOSS_KERNEL_SRC` (github.com/nomorecoolnicknames/android_kernel_ctyon_ct07, branch ct07-go-arm64).
-- `fixtures/fstab.mt6735`: the phone's fstab as copied into `/data/nvram/` by
-  `tests/setup_nvram.sh`.
-- `fixtures/audio_hw_device.patch`: the device tree's `hardware/libhardware`
-  patch that moves `get_microphones` to the end of `audio_hw_device`.  The
-  tests build against the same patched header as the phone.
 
-The NVRAM speech record list, the volume ranges and the mixer control table
-are not committed: `tools/audio-extract.py` generates the volume ranges and
-speech record ids/sizes from the phone's own
+The NVRAM speech record list, the volume ranges, the microphone gains and the
+mixer control table are not committed: `tools/audio-extract.py` generates the
+ranges, the gains and the speech record ids/sizes from the phone's own
 `system/lib/libcustom_nvram.so` (named in `BoardConfig.mk` as
 `MTKOSS_audio_NVRAM_LIB`), and `components/audio/tests/gen_mixer_table.py`
 generates the mixer table from the phone's kernel source and defconfig.
@@ -41,9 +36,10 @@ generates the mixer table from the phone's kernel source and defconfig.
   enhancement mask default is printed by the stock HAL's own log and can be
   overridden by `speech_enh_mask`.
 - **Kernel configuration and PCM layout**: read the kernel defconfig path from
-  the kernel source root, and check `sound/soc/mediatek/mt_soc_audio_v3` for
-  the link table and control registrations.  The kernel ABI headers in
-  `platform/mt6735-k3.18/audio*.h` already list the line numbers.
+  the kernel source root; the tests find the sound driver directory from
+  `sound/soc/mediatek/Makefile` and that defconfig, and generate the link and
+  control tables from it.  The kernel ABI headers are
+  `platform/<platform>/audio*.h`.
 - **Node existence**: check the kernel config, DTS and `ueventd.*.rc` for
   `/dev/ccci_aud`, `/dev/fm` and `/sys/kernel/ccci/version`; a node absent
   from the kernel belongs in `fixtures/test_world.conf`'s `absent_nodes` for
@@ -53,5 +49,5 @@ generates the mixer table from the phone's kernel source and defconfig.
   `/sys/class/BOOT/BOOT/boot/boot_mode` on the phone.
 - **Header patch**: if its stock HAL was built for a pre-Android-9
   `audio_hw_device` and the device tree carries the corresponding
-  `libhardware` patch, replace `fixtures/audio_hw_device.patch` with that
+  `libhardware` patch, replace `components/audio/tests/audio_hw_device.patch` with that
   patch.

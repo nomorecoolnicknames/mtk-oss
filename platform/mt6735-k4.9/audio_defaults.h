@@ -48,9 +48,9 @@
  * (userspace HAL constant). */
 #define AUDIO_DEFAULT_SPEECH_ENH_MASK "0xffbf 0xffffff9e"
 
-/* Uplink gain message parameter for the default NVRAM microphone table
- * (0x38 = 14 dB in 0.25 dB units; userspace HAL/NVRAM constant). */
-#define AUDIO_DEFAULT_SPEECH_MD_UL_GAIN 0x38
+/* The playback interrupt period counts the client's frames of the stream buffer
+ * (SPEC.md section 4.1). */
+#define AUDIO_IRQ_PERIOD_CLIENT_FRAMES 1
 
 /* Bytes of the HAC record block the stock HAL sends (userspace HAL
  * constant). */

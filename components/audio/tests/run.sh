@@ -72,6 +72,7 @@ build() {
 # run_one <side> <module path> <scenario>
 run_one() {
     local side=$1 mod=$2 sc=$3
+    local nv=$OUT/nvram.$sc
     local raw=$b/$side.$sc.raw.log
     local fa kv
     local -a envs=()
@@ -79,7 +80,7 @@ run_one() {
     # Each side starts from the same storage: a fresh NVRAM tree, whose records
     # libnvram then creates from its compiled-in defaults, as on a phone that
     # never had them.  What the two sides leave behind is compared separately.
-    "$here/setup_nvram.sh" "$OUT/nvram" >/dev/null || return 1
+    "$here/setup_nvram.sh" "$nv" >/dev/null || return 1
     : > "$raw"
     : > "$raw.time"
     # The fault specs contain commas; qemu's -E parses its argument as a
@@ -91,7 +92,7 @@ run_one() {
         -E HALREC_LOG="$raw" \
         -E HALREC_TIME=1 \
         -E HALREC_FS="$OUT/fakefs" \
-        -E HALREC_NVRAM="$OUT/nvram" \
+        -E HALREC_NVRAM="$nv" \
         -E HALREC_ABSENT="$ABSENT_NODES" \
         "$b/halcheck" "$mod" "$sc" > "$b/$side.$sc.steps" 2>&1
     # The driver's own noise (a dlerror line from the blob's missing AudioSystem
@@ -140,8 +141,8 @@ run_one() {
         echo "dev_open=$(grep -c '^DEV open' "$raw") dev_close=$(grep -c '^DEV close' "$raw")"
         echo "hotplug=$(grep -c '^DEVR' "$raw") ioctl=$(grep -c '^IOCTL' "$raw")"
     } > "$b/$side.$sc.leak"
-    find "$OUT/nvram" -type f | sed "s|$OUT/nvram||" | sort > "$b/$side.$sc.nvfiles"
-    ( cd "$OUT/nvram" && find . -type f -exec md5sum {} + | sort -k2 ) > "$b/$side.$sc.nvsum"
+    find "$nv" -type f | sed "s|$nv||" | sort > "$b/$side.$sc.nvfiles"
+    ( cd "$nv" && find . -type f -exec md5sum {} + | sort -k2 ) > "$b/$side.$sc.nvsum"
     return 0
 }
 
@@ -216,7 +217,9 @@ check_pcm_world() {
         say "  WORLD  $f: device 8 is not playback-only with a 48 KiB period limit"
         rc=1
     }
-    grep -q '\[1\] = {2, pcm_rates_[0-9]*, 9, 0, 36864, 36864' "$f" ||
+    # 3.18 swaps in the SRAM size at open; 4.9 keeps UL1_MAX_BUFFER_SIZE, 48 KiB
+    # (mt_soc_pcm_common.h:136).
+    grep -Eq '\[1\] = \{2, pcm_rates_[0-9]*, 9, (0, 36864, 36864|49152, 49152)' "$f" ||
         { say "  WORLD  $f: device 1 is not capture-only with the nine normal rates"; rc=1; }
     grep -q '\[2\] = {3, pcm_rates_[0-9]*, 3,' "$f" ||
         { say "  WORLD  $f: device 2 does not take exactly three rates"; rc=1; }
@@ -226,7 +229,8 @@ check_pcm_world() {
     grep -q '^00-01: MultiMedia1_Capture .*capture 1$' "$f" ||
         { say "  WORLD  $f: 00-01 is not capture only"; rc=1; }
     if [ -n "${MTKOSS_KERNEL_SRC:-}" ]; then
-        kaudio=$MTKOSS_KERNEL_SRC/sound/soc/mediatek/mt_soc_audio_v3
+        kaudio=$("$here/kernel_audio_dir.sh" "$MTKOSS_KERNEL_SRC" \
+            "$MTKOSS_KERNEL_SRC/$(cat "$FIXTURES/kernel_defconfig")")
         if [ -d "$kaudio" ]; then
             grep -q '\.period_bytes_max = SOC_NORMAL_USE_BUFFERSIZE_MAX' \
                 "$kaudio/mt_soc_pcm_dl1_i2s0Dl1.c" || {
@@ -277,11 +281,11 @@ known_diff() {
     capture_playback:pcm)
         echo "4|two streams at once: same links, same parameters, same byte counts; the first write lands before the capture open on our side (the blob defers it) and the output PCM is stopped and closed on close without a prior standby (SPEC.md difference 3)" ;;
     mic_gain:ctl)
-        echo "51|the scenario walks capture sources: the blob re-applies only the controls that changed, the replacement re-applies the whole capture sequence. Same values, more writes" ;;
-    mic_gain:ccciq | call_ccci:ccciq | voice_earpiece:ccciq | voice_speaker:ccciq | voice_headset:ccciq)
-        echo "26|the modem's downlink gain: on every in-call volume step the blob also sends 0x2f00 (and 0x2f05/0x2f01 once), the replacement only writes the analog gain - SPEC.md section 10" ;;
+        echo "12|the back microphone: the blob accepts the device and writes no path for it, the replacement applies the back microphone sequence of audio_device.xml" ;;
+    mic_gain:pcm)
+        echo "7|recording for VoIP: the blob also opens the playback reference link (device 9) for its echo canceller; the replacement has no echo canceller" ;;
     call_over_music:ccciq)
-        echo "12|a pre-existing stream in a call: the blob sends the in-call downlink gain messages and BGSoundOff at call end on top of the same controls and PCM (SPEC.md section 10); the replacement's analog/PCM path is identical" ;;
+        echo "3|the replacement drops what a music stream writes during a call, so it does not announce it to the modem either (0x2f43, 0x2f45, 0x2f44)" ;;
     mode:ctl)
         echo "10|IN_CALL after RINGTONE: the blob re-applies the five media gains (its ringtone path leaves the device at 0x0) before Speech_MD_USAGE; the replacement has no ringtone path and does not" ;;
     mode:ccciq)
@@ -313,7 +317,22 @@ known_diff() {
     two_streams:ctl)
         echo "18|two streams: the blob defers the second stream's path and PCM to its first write, the replacement opens them at open - SPEC.md section 4" ;;
     two_streams:pcm)
+        # Only for a stock HAL that converts 44100 Hz while 48000 Hz is open.
+        grep -q 'rate=44100' "$b/blob.two_streams.pcm" || {
+            echo "8|two streams: this stock HAL runs every open stream at one rate (AudioALSASampleRateController) and converts the 44100 Hz stream to 48000 Hz, the replacement opens each at its own; the second PCM is opened at open - SPEC.md section 4"
+            return
+        }
         echo "4|two streams: the blob defers the second stream's PCM to its first write, the replacement opens it at open - SPEC.md section 4" ;;
+    play_bt:pcm)
+        echo "3|the BT capture link is read a period (4096 bytes) at a time, the blob reads the same data in 1024-byte pieces; the replacement asks for the link's limits first" ;;
+    params:steps)
+        # Only for a stock HAL that accepts the key.
+        grep -q '^set_parameters("tty_mode=0") -> 0' "$b/blob.params.steps" &&
+            echo "2|tty_mode: this stock HAL answers 0 and does nothing with it, the replacement answers -EINVAL" ;;
+    route_change:ctl | route_change:pcm)
+        # Only where the kernel has no headset impedance link.
+        grep -q 'device=4294967295' "$b/blob.route_change.pcm" &&
+            echo "5|the stock HAL runs its headset impedance probe on a link this kernel does not have (device -1) and writes the headset gain once more around it; the replacement skips the probe" ;;
     *) echo "" ;;
     esac
 }
@@ -333,8 +352,37 @@ report_reason() {
     esac
 }
 
-# Known differences, printed once at the end.
+# Known differences, printed once at the end.  Scenarios run in parallel, so
+# each one keeps its own list and run_parallel() joins them in order.
 known_report=()
+
+# Scenarios running at the same time.  Every scenario has its own storage and
+# its own trace files; the timed checks (check_ack_modes) run alone.
+JOBS=${MTKOSS_AUDIO_JOBS:-4}
+
+# run_parallel <function> <scenario>...: run the function once per scenario,
+# print the outputs in the order given; 1 when any of them failed.
+run_parallel() {
+    local fn=$1 sc rc=0 line
+    shift
+    for sc in "$@"; do
+        while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+        (
+            known_report=()
+            "$fn" "$sc" > "$b/job.$sc.out" 2>&1
+            echo $? > "$b/job.$sc.rc"
+            [ ${#known_report[@]} -eq 0 ] || printf '%s\n' "${known_report[@]}"
+        ) > "$b/job.$sc.known" &
+    done
+    wait
+    for sc in "$@"; do
+        cat "$b/job.$sc.out"
+        [ "$(cat "$b/job.$sc.rc" 2>/dev/null)" = 0 ] || rc=1
+        while IFS= read -r line; do known_report+=("$line"); done < "$b/job.$sc.known"
+        rm -rf "$b/job.$sc".* "$OUT/nvram.$sc"
+    done
+    return $rc
+}
 
 # emit <scenario> <kind> <side>: what one side produced for that kind.  Most
 # kinds are files written by run_one(); ccciq has none, because the order a side
@@ -356,7 +404,11 @@ emit() {
             # converter's rounding (NOTES-playback.md section 10).
             uniq "$b/$side.$sc.$kind" |
                 sed -E 's/^(PCM write card=0 device=14 bytes=[0-9]+) first=[0-9a-f]+ hash=[0-9a-f]+$/\1/' ;;
-        capture | capture_playback | faults)
+        mic_gain)
+            # As below, but two capture links are read at once, from two
+            # threads: keep the first of each read between two other events.
+            awk '!/^PCM read/ { split("", seen); print; next } !seen[$0]++' "$b/$side.$sc.$kind" ;;
+        capture | capture_playback | faults | play_bt)
             # The blob's capture provider reads PCM from its own thread, so the
             # number of identical back-to-back reads varies between runs and
             # with machine load; collapse consecutive identical lines for the
@@ -498,11 +550,12 @@ check_faults() {
 check_a11_patch() {
     local raw=$b/repl.a11_patch.raw.log rc=0
     local spk_off spk_on hs_gain
+    # The headset gain differs from the speaker's; the values are the phone's.
     spk_off=$(grep -c '^MIXER set "Ext_Speaker_Amp_Switch" = "Off"' "$raw")
     spk_on=$(grep -c '^MIXER set "Ext_Speaker_Amp_Switch" = "On"' "$raw")
-    hs_gain=$(grep -c '^MIXER set "Headset_PGAL_GAIN" = "3Db"' "$raw")
-    if [ "$spk_on" -lt 2 ] || [ "$spk_off" -lt 3 ] || [ "$hs_gain" -lt 1 ]; then
-        say "  FAIL   a11_patch: replacement did not route speaker->headset->speaker (speaker on=$spk_on off=$spk_off headset gain=$hs_gain)"
+    hs_gain=$(grep '^MIXER set "Headset_PGAL_GAIN"' "$raw" | sort -u | wc -l)
+    if [ "$spk_on" -lt 2 ] || [ "$spk_off" -lt 3 ] || [ "$hs_gain" -lt 2 ]; then
+        say "  FAIL   a11_patch: replacement did not route speaker->headset->speaker (speaker on=$spk_on off=$spk_off headset gains=$hs_gain)"
         rc=1
     fi
     return $rc
@@ -552,25 +605,29 @@ compare() {
 # supported devices, mixer tuning).  The defaults are the reference phone's
 # values, so the same must-match rules apply; a default that differs from the
 # reference has to be a documented difference in known_diff().
+no_config_one() {
+    local sc=$1 rc=0
+    say "== no-config $sc"
+    rm -f "$b/blob2.$sc".*
+    run_one blob "$STOCK" "$sc" || rc=1
+    if needs_blob2 "$sc"; then
+        run_one blob2 "$STOCK" "$sc" || rc=1
+    fi
+    run_one repl "$MODULE" "$sc" || rc=1
+    compare "$sc" || rc=1
+    if [ "$sc" = device ]; then
+        check_device_order || rc=1
+    fi
+    return $rc
+}
+
 check_no_config() {
-    local sc rc=0 saved=$OUT/config.saved
+    local rc=0 saved=$OUT/config.saved
     say "== no configuration file (platform defaults)"
     rm -rf "$saved"
     mv "$OUT/config" "$saved" || { say "  FAIL   no config directory to hide"; return 1; }
     mkdir -p "$OUT/config"
-    for sc in device play_speaker route_change call mic_gain; do
-        say "== no-config $sc"
-        rm -f "$b/blob2.$sc".*
-        run_one blob "$STOCK" "$sc" || rc=1
-        if needs_blob2 "$sc"; then
-            run_one blob2 "$STOCK" "$sc" || rc=1
-        fi
-        run_one repl "$MODULE" "$sc" || rc=1
-        compare "$sc" || rc=1
-        if [ "$sc" = device ]; then
-            check_device_order || rc=1
-        fi
-    done
+    run_parallel no_config_one device play_speaker route_change call mic_gain || rc=1
     rm -rf "$OUT/config"
     mv "$saved" "$OUT/config"
     return $rc
@@ -675,6 +732,25 @@ needs_blob2() {
     return 1
 }
 
+scenario_one() {
+    local sc=$1 rc=0
+    say "== $sc"
+    run_one blob "$STOCK" "$sc"
+    if needs_blob2 "$sc"; then
+        run_one blob2 "$STOCK" "$sc"
+    else
+        rm -f "$b/blob2.$sc".*
+    fi
+    run_one repl "$MODULE" "$sc"
+    compare "$sc" || rc=1
+    case $sc in
+    a11_patch) check_a11_patch || rc=1 ;;
+    faults) check_faults || rc=1 ;;
+    device) check_device_order || rc=1 ;;
+    esac
+    return $rc
+}
+
 case "${1:-}" in
 -l | --list) say "$scenarios_all"; exit 0 ;;
 esac
@@ -689,26 +765,7 @@ scenarios=("$@")
 
 fail=0
 if ! check_pcm_world; then fail=1; fi
-for sc in "${scenarios[@]}"; do
-    say "== $sc"
-    run_one blob "$STOCK" "$sc"
-    if needs_blob2 "$sc"; then
-        run_one blob2 "$STOCK" "$sc"
-    else
-        rm -f "$b/blob2.$sc".*
-    fi
-    run_one repl "$MODULE" "$sc"
-    compare "$sc" || fail=1
-    if [ "$sc" = a11_patch ]; then
-        check_a11_patch || fail=1
-    fi
-    if [ "$sc" = faults ]; then
-        check_faults || fail=1
-    fi
-    if [ "$sc" = device ]; then
-        check_device_order || fail=1
-    fi
-done
+run_parallel scenario_one "${scenarios[@]}" || fail=1
 check_no_config || fail=1
 check_ack_modes || fail=1
 
