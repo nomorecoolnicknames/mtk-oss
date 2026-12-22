@@ -685,3 +685,27 @@ without the variable to show the refused command.
 The emulated MMDVFS follows the SMI_D2 build of `smi/mmdvfs_mgr.c`. Limits: the
 panel is HD, and the 4 s timeout of the camera monitor is not modelled. Not
 claimed: behaviour on the phone.
+
+## Part 9 — the 64-bit libraries (Meizu M5c, Meizu Pro 7s)
+
+Same source, tables and requests as the 32-bit ones. What differs:
+
+| | 32-bit stock | 64-bit stock |
+|---|---|---|
+| M4U structures with a user address | 28, 20, 24 bytes (kernel compat path) | 40, 24, 32 bytes (the kernel's own structures) |
+| `BWC_SIZE`, the sizes in `BWC_SETTING` | 4 bytes each | 8 bytes each: the members are `long` (`SensorSize_Set` reads offsets 0 and 8, M5c 0x7d08-0x7d10, Pro 7s 0xa578-0xa57c) |
+| `CalcThroughput_VR/VT` | 32-bit arithmetic, wraps | 64-bit arithmetic, returns `unsigned long` (M5c 0x7890, 0x78e8) |
+| `profile_add`/`profile_remove`, id outside 0..31 | bit mask 0 | shift modulo 32 (`lsl w`, M5c 0x8c94) |
+| `m4u_port_array_init` return value | the array | undefined on the M5c (0x2570 leaves x0 alone); not compared |
+| MT6757 setters, `_Profile_Add`/`_Profile_Remove` | return 0 (part 7.1) | return the real result: the canary check uses x8 (Pro 7s 0xa588-0xa590) |
+
+The size members matter most: a caller compiled for the 64-bit library passes
+two 8-byte numbers, so a build with `int` members would read a wrong height.
+
+The profile tables are extracted from the 32-bit library for both builds. The
+64-bit comparison prints every entry through the stock helper, so it fails if
+the two stock libraries ever disagree.
+
+On the M5c the 64-bit users are the same six as the 32-bit ones (hwcomposer,
+libacdk, libcam3_hwpipeline, libcamdrv, libcamdrv_FrmB, libvcodec_utility). They
+import nine functions, all implemented here.

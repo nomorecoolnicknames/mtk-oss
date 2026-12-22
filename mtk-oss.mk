@@ -14,7 +14,8 @@
 # from $(MTKOSS_CONFIG)/<component>/*.conf; a missing file means the platform defaults. Without
 # MTKOSS_CONFIG, MTKOSS_DEVICE picks one of the phones in devices/.
 #
-# MTKOSS_REPLACED_FILES then lists the stock files (relative to system/) the components replace,
+# MTKOSS_REPLACED_FILES then lists the stock files (relative to system/, or to vendor/ where the
+# phone keeps them there) the components replace,
 # so the vendor makefile can leave those blobs out:
 #     PRODUCT_COPY_FILES += $(filter-out $(addprefix %:$(TARGET_COPY_OUT_SYSTEM)/,\
 #         $(MTKOSS_REPLACED_FILES)),$(MY_BLOB_COPY_FILES))

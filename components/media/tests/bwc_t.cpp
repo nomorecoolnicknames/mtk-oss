@@ -33,8 +33,8 @@ enum {
 
 class BWC_SIZE {
   public:
-    int width;
-    int height;
+    long width; /* long in the stock ABI, see src/bwc.cpp */
+    long height;
     int LoadFromProperty(const char*);
     int SetToProperty(const char*) const;
 };
@@ -47,15 +47,15 @@ class BWC_INT {
 };
 
 struct BWC_SETTING {
-    int sensor_size[2];
-    int vr_size[2];
-    int disp_size[2];
-    int tv_size[2];
+    long sensor_size[2];
+    long vr_size[2];
+    long disp_size[2];
+    long tv_size[2];
     int fps;
     int venc_codec_type;
     int vdec_codec_type;
-    uint32_t CalcThroughput_VR() const;
-    uint32_t CalcThroughput_VT() const;
+    unsigned long CalcThroughput_VR() const;
+    unsigned long CalcThroughput_VT() const;
     void DumpInfo();
 };
 
@@ -144,7 +144,7 @@ extern "C" int mmdvfs_direct_mmclk_step_set(int, int, int);
 const char* BwcProfileType_GetStr(BWC_PROFILE_TYPE);
 
 static void p2(const char* name, BWC_SIZE s) {
-    printf("%s -> %d,%d\n", name, s.width, s.height);
+    printf("%s -> %ld,%ld\n", name, s.width, s.height);
 }
 
 int main(int argc, char** argv) {
@@ -182,9 +182,14 @@ int main(int argc, char** argv) {
     st.fps = 30;
     st.venc_codec_type = 1;
     st.vdec_codec_type = 2;
-    printf("vr=%u vt=%u\n", st.CalcThroughput_VR(), st.CalcThroughput_VT());
+    printf("vr=%lu vt=%lu\n", st.CalcThroughput_VR(), st.CalcThroughput_VT());
     st.tv_size[0] = st.tv_size[1] = 0;
-    printf("vr_notv=%u vt_notv=%u\n", st.CalcThroughput_VR(), st.CalcThroughput_VT());
+    printf("vr_notv=%lu vt_notv=%lu\n", st.CalcThroughput_VR(), st.CalcThroughput_VT());
+    /* 4K at 120: past 32 bits, so it wraps for 32-bit callers only. */
+    st.sensor_size[0] = st.vr_size[0] = st.tv_size[0] = 4096;
+    st.sensor_size[1] = st.vr_size[1] = st.tv_size[1] = 2160;
+    st.fps = 120;
+    printf("vr_4k=%lu vt_4k=%lu\n", st.CalcThroughput_VR(), st.CalcThroughput_VT());
 
     if (!strcmp(scen, "setget")) {
         int r1, r2;

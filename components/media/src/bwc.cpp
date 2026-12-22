@@ -22,6 +22,15 @@
 #include "media_stock_generated.h"
 #include "mtkoss_config.h"
 
+/* Every 64-bit stock library returns the real results; only the 32-bit MT6757
+ * one loses them (setter_return, _Profile_Add). */
+#ifdef __LP64__
+#undef MEDIA_BWC_SETTER_RETURNS_HELPER_RESULT
+#define MEDIA_BWC_SETTER_RETURNS_HELPER_RESULT 1
+#undef MEDIA_BWC_PROFILE_ADD_RETURNS_LOG
+#define MEDIA_BWC_PROFILE_ADD_RETURNS_LOG 1
+#endif
+
 #define MEDIA_CONFIG_KEY_MONITOR_SMI_BW_STATE "monitor_smi_bw_state"
 #define MEDIA_CONFIG_KEY_MONITOR_HWC_MAX_PIXEL "monitor_hwc_max_pixel"
 
@@ -55,25 +64,26 @@ typedef enum {
     BWC_VCODEC_HEVC = 6
 } BWC_VCODEC_TYPE;
 
+/* Sizes are long in the stock ABI: 4 bytes for 32-bit callers, 8 for 64-bit. */
 class BWC_SIZE {
   public:
-    int width;
-    int height;
+    long width;
+    long height;
     int LoadFromProperty(const char* name);
     int SetToProperty(const char* name) const;
 };
 
 struct BWC_SETTING {
-    int sensor_size[2];
-    int vr_size[2];
-    int disp_size[2];
-    int tv_size[2];
+    long sensor_size[2];
+    long vr_size[2];
+    long disp_size[2];
+    long tv_size[2];
     int fps;
     int venc_codec_type;
     int vdec_codec_type;
 
-    uint32_t CalcThroughput_VR() const;
-    uint32_t CalcThroughput_VT() const;
+    unsigned long CalcThroughput_VR() const;
+    unsigned long CalcThroughput_VT() const;
     void DumpInfo();
 };
 
@@ -310,42 +320,42 @@ const char* BwcProfileType_GetStr(BWC_PROFILE_TYPE profile) {
 }
 
 /* BWC_SETTING. */
-uint32_t BWC_SETTING::CalcThroughput_VR() const {
-    uint32_t a = (uint32_t)sensor_size[0] * (uint32_t)sensor_size[1];
-    uint32_t b = (uint32_t)vr_size[0] * (uint32_t)vr_size[1];
-    uint32_t c = (uint32_t)disp_size[0] * (uint32_t)disp_size[1];
-    uint32_t tv = (uint32_t)tv_size[0] * (uint32_t)tv_size[1];
-    uint32_t r1 = a + b + c;
-    uint32_t r2 = r1 << 1;
+unsigned long BWC_SETTING::CalcThroughput_VR() const {
+    unsigned long a = (unsigned long)sensor_size[0] * (unsigned long)sensor_size[1];
+    unsigned long b = (unsigned long)vr_size[0] * (unsigned long)vr_size[1];
+    unsigned long c = (unsigned long)disp_size[0] * (unsigned long)disp_size[1];
+    unsigned long tv = (unsigned long)tv_size[0] * (unsigned long)tv_size[1];
+    unsigned long r1 = a + b + c;
+    unsigned long r2 = r1 << 1;
     if (tv != 0) r2 += tv;
-    uint32_t out = (uint32_t)fps * r2;
-    return (uint32_t)((float)out * 1.5f);
+    unsigned long out = (unsigned long)fps * r2;
+    return (unsigned long)((float)out * 1.5f);
 }
 
-uint32_t BWC_SETTING::CalcThroughput_VT() const {
-    uint32_t a = (uint32_t)sensor_size[0] * (uint32_t)sensor_size[1];
-    uint32_t b = (uint32_t)vr_size[0] * (uint32_t)vr_size[1];
-    uint32_t c = (uint32_t)disp_size[0] * (uint32_t)disp_size[1];
-    uint32_t tv = (uint32_t)tv_size[0] * (uint32_t)tv_size[1];
-    uint32_t r4 = a + b;
-    uint32_t ip = b + (r4 << 1);
-    uint32_t r3 = ip + (c << 1);
+unsigned long BWC_SETTING::CalcThroughput_VT() const {
+    unsigned long a = (unsigned long)sensor_size[0] * (unsigned long)sensor_size[1];
+    unsigned long b = (unsigned long)vr_size[0] * (unsigned long)vr_size[1];
+    unsigned long c = (unsigned long)disp_size[0] * (unsigned long)disp_size[1];
+    unsigned long tv = (unsigned long)tv_size[0] * (unsigned long)tv_size[1];
+    unsigned long r4 = a + b;
+    unsigned long ip = b + (r4 << 1);
+    unsigned long r3 = ip + (c << 1);
     if (tv != 0) r3 += tv << 1;
-    uint32_t out = r3 * (uint32_t)fps;
-    return (uint32_t)((float)out * 1.5f);
+    unsigned long out = r3 * (unsigned long)fps;
+    return (unsigned long)((float)out * 1.5f);
 }
 
 void BWC_SETTING::DumpInfo() {
     __android_log_print(ANDROID_LOG_INFO, nullptr,
                         "[BWC INFO](%lu): BWC_SETTING::DumpInfo--------\n",
                         (unsigned long)gettid());
-    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6d x %6d\n",
+    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6ld x %6ld\n",
                         (unsigned long)gettid(), "sensor_size", sensor_size[0], sensor_size[1]);
-    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6d x %6d\n",
+    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6ld x %6ld\n",
                         (unsigned long)gettid(), "vr_size", vr_size[0], vr_size[1]);
-    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6d x %6d\n",
+    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6ld x %6ld\n",
                         (unsigned long)gettid(), "disp_size", disp_size[0], disp_size[1]);
-    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6d x %6d\n",
+    __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6ld x %6ld\n",
                         (unsigned long)gettid(), "tv_size", tv_size[0], tv_size[1]);
     __android_log_print(ANDROID_LOG_INFO, nullptr, "[BWC INFO](%lu): %20s = %6d\n",
                         (unsigned long)gettid(), "fps", fps);
@@ -444,9 +454,14 @@ int BWCHelper::get_bwc_mm_property(MTK_SMI_BWC_MM_INFO_USER* info) {
     return -1;
 }
 
-/* ARM lsl by a profile id outside 0..31 yields bit mask 0 (SPEC.md part 2). */
+/* Profile ids outside 0..31: a 32-bit ARM lsl yields bit mask 0, the AArch64
+ * one takes the shift modulo 32 (SPEC.md part 2). */
 static uint32_t profile_bit(int profile) {
+#ifdef __LP64__
+    return 1u << ((unsigned)profile & 31);
+#else
     return (profile >= 0 && profile < 32) ? (1u << profile) : 0;
+#endif
 }
 
 int BWCHelper::profile_add(MTK_SMI_BWC_MM_INFO_USER* info, BWC_PROFILE_TYPE profile) {
@@ -526,7 +541,15 @@ int BWC::Profile_Change(BWC_PROFILE_TYPE profile, bool enable) {
     emi_bw_ctrl_set(profile, codec, enable, emi_buf);
 #else
     BWC_SETTING setting;
-    memcpy(&setting, &info.sensor_size[0], sizeof(setting));
+    for (int i = 0; i < 2; i++) {
+        setting.sensor_size[i] = info.sensor_size[i];
+        setting.vr_size[i] = info.video_record_size[i];
+        setting.disp_size[i] = info.display_size[i];
+        setting.tv_size[i] = info.tv_out_size[i];
+    }
+    setting.fps = info.fps;
+    setting.venc_codec_type = info.video_encode_codec;
+    setting.vdec_codec_type = info.video_decode_codec;
     setting.DumpInfo();
 
     int ddr = emi_ddr_type_get();
@@ -566,7 +589,8 @@ static int setter_return(BWCHelper& helper, int property, int value1, int value2
 
 int BWC::SensorSize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return setter_return(helper, MEDIA_SMI_BWC_INFO_SENSOR_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_SENSOR_SIZE, (int)size.width,
+                         (int)size.height);
 }
 
 BWC_SIZE BWC::SensorSize_Get() {
@@ -583,7 +607,8 @@ BWC_SIZE BWC::SensorSize_Get() {
 
 int BWC::VideoRecordSize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return setter_return(helper, MEDIA_SMI_BWC_INFO_VIDEO_RECORD_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_VIDEO_RECORD_SIZE, (int)size.width,
+                         (int)size.height);
 }
 
 BWC_SIZE BWC::VideoRecordSize_Get() {
@@ -600,7 +625,8 @@ BWC_SIZE BWC::VideoRecordSize_Get() {
 
 int BWC::DisplaySize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return setter_return(helper, MEDIA_SMI_BWC_INFO_DISP_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_DISP_SIZE, (int)size.width,
+                         (int)size.height);
 }
 
 BWC_SIZE BWC::DisplaySize_Get() {
@@ -617,7 +643,8 @@ BWC_SIZE BWC::DisplaySize_Get() {
 
 int BWC::TvOutSize_Set(const BWC_SIZE& size) {
     BWCHelper helper;
-    return setter_return(helper, MEDIA_SMI_BWC_INFO_TV_OUT_SIZE, size.width, size.height);
+    return setter_return(helper, MEDIA_SMI_BWC_INFO_TV_OUT_SIZE, (int)size.width,
+                         (int)size.height);
 }
 
 BWC_SIZE BWC::TvOutSize_Get() {

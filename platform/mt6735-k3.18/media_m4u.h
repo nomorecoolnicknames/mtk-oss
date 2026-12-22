@@ -232,9 +232,17 @@ typedef struct _M4U_TF {
 #endif
 #endif
 
+/* The three structures with a user address differ between a 32-bit caller (the
+ * kernel's compat path) and a 64-bit one (its native structures). */
+#ifdef __LP64__
+MEDIA_STATIC_ASSERT(sizeof(M4U_MOUDLE_STRUCT) == 40, "M4U_MOUDLE_STRUCT layout");
+MEDIA_STATIC_ASSERT(sizeof(M4U_CACHE_STRUCT) == 24, "M4U_CACHE_STRUCT layout");
+MEDIA_STATIC_ASSERT(sizeof(M4U_DMA_STRUCT) == 32, "M4U_DMA_STRUCT layout");
+#else
 MEDIA_STATIC_ASSERT(sizeof(M4U_MOUDLE_STRUCT) == 28, "M4U_MOUDLE_STRUCT layout");
 MEDIA_STATIC_ASSERT(sizeof(M4U_CACHE_STRUCT) == 20, "M4U_CACHE_STRUCT layout");
 MEDIA_STATIC_ASSERT(sizeof(M4U_DMA_STRUCT) == 24, "M4U_DMA_STRUCT layout");
+#endif
 MEDIA_STATIC_ASSERT(sizeof(M4U_PORT_STRUCT) == 24, "M4U_PORT_STRUCT layout");
 MEDIA_STATIC_ASSERT(sizeof(M4U_MAU_STRUCT) == 20, "M4U_MAU_STRUCT layout");
 MEDIA_STATIC_ASSERT(sizeof(M4U_TF_STRUCT) == 8, "M4U_TF_STRUCT layout");

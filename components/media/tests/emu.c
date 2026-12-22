@@ -54,7 +54,7 @@ struct m4u_alloc {
     int used;
     int port;
     uint32_t mva;
-    uint32_t va;
+    unsigned long va;
     uint32_t size;
     uint32_t prot;
     uint32_t flags;
@@ -396,26 +396,26 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
     if (cmd == MEDIA_M4U_T_ALLOC_MVA) {
         M4U_MOUDLE_STRUCT* m = (M4U_MOUDLE_STRUCT*)arg;
         int port = m->port;
-        uint32_t va = (uint32_t)m->BufAddr;
+        unsigned long va = m->BufAddr;
         uint32_t size = m->BufSize;
         uint32_t prot = m->prot;
         uint32_t mva_start = m->MVAStart;
         uint32_t flags = m->flags;
         if (getenv("EMU_M4U_FAIL_ALLOC")) {
-            logline("M4U ioctl ALLOC port=%d va=0x%x size=%u prot=0x%x flags=0x%x -> -ENOMEM", port,
+            logline("M4U ioctl ALLOC port=%d va=0x%lx size=%u prot=0x%x flags=0x%x -> -ENOMEM", port,
                     va, size, prot, flags);
             errno = ENOMEM;
             return -1;
         }
         if (size == 0) {
-            logline("M4U ioctl ALLOC port=%d va=0x%x size=0 -> -EINVAL", port, va);
+            logline("M4U ioctl ALLOC port=%d va=0x%lx size=0 -> -EINVAL", port, va);
             errno = EINVAL;
             return -1;
         }
         uint32_t out;
         if (flags & M4U_FLAGS_FIX_MVA) {
             if (mva_start == 0) {
-                logline("M4U ioctl ALLOC port=%d va=0x%x size=%u flags=0x%x in_mva=0 -> -EINVAL",
+                logline("M4U ioctl ALLOC port=%d va=0x%lx size=%u flags=0x%x in_mva=0 -> -EINVAL",
                         port, va, size, flags);
                 errno = EINVAL;
                 return -1;
@@ -454,7 +454,7 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
         g_m4u_alloc[slot].prot = prot;
         g_m4u_alloc[slot].flags = flags;
         m->MVAStart = out;
-        logline("M4U ioctl ALLOC port=%d va=0x%x size=%u prot=0x%x in_mva=0x%x flags=0x%x -> "
+        logline("M4U ioctl ALLOC port=%d va=0x%lx size=%u prot=0x%x in_mva=0x%x flags=0x%x -> "
                 "mva=0x%x",
                 port, va, size, prot, mva_start, flags, out);
         return 0;
@@ -488,7 +488,7 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
         M4U_CACHE_STRUCT* m = (M4U_CACHE_STRUCT*)arg;
         int port = m->port;
         uint32_t sync = (uint32_t)m->eCacheSync;
-        uint32_t va = (uint32_t)m->va;
+        unsigned long va = m->va;
         uint32_t size = m->size;
         uint32_t mva = m->mva;
         long ret = 0;
@@ -505,7 +505,7 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
         } else {
             ret = 0;
         }
-        logline("M4U ioctl CACHE_SYNC port=%d sync=%u va=0x%x size=%u mva=0x%x -> %ld", port, sync,
+        logline("M4U ioctl CACHE_SYNC port=%d sync=%u va=0x%lx size=%u mva=0x%x -> %ld", port, sync,
                 va, size, mva, ret);
         /* m4u_cache_sync() returns raw -1 (m4u.c:1044,1062,1088): EPERM. */
         if (ret < 0) errno = EPERM;
@@ -516,7 +516,7 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
         int port = m->port;
         uint32_t type = (uint32_t)m->eDMAType;
         uint32_t dir = (uint32_t)m->eDMADir;
-        uint32_t va = (uint32_t)m->va;
+        unsigned long va = m->va;
         uint32_t size = m->size;
         uint32_t mva = m->mva;
         long ret = -1;
@@ -532,12 +532,12 @@ static long emulate_m4u(unsigned long cmd, void* arg) {
          * M4U_DMA_FLUSH_BY_RANGE (the kernel ignores the direction for
          * this type, m4u.c:1239-1240), so it is not logged for it. */
         if (type == MEDIA_M4U_DMA_TYPE_FLUSH_BY_RANGE) {
-            logline("M4U ioctl DMA_OP port=%d type=%u va=0x%x size=%u mva=0x%x -> %ld", port, type,
+            logline("M4U ioctl DMA_OP port=%d type=%u va=0x%lx size=%u mva=0x%x -> %ld", port, type,
                     va, size, mva, ret);
         } else
 #endif
         {
-            logline("M4U ioctl DMA_OP port=%d type=%u dir=%u va=0x%x size=%u mva=0x%x -> %ld", port,
+            logline("M4U ioctl DMA_OP port=%d type=%u dir=%u va=0x%lx size=%u mva=0x%x -> %ld", port,
                     type, dir, va, size, mva, ret);
         }
         /* m4u_dma_op() returns raw -1 for an unknown mva or a size/va

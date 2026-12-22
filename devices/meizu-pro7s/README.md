@@ -22,7 +22,7 @@ Flyme 6.1.3.2G (Android 7.0).
 | ccci | system/vendor/bin/gsm0710muxd, gsm0710muxdmd2 | 32-bit | yes, differ from dump |
 | connectivity | system/vendor/bin/wmt_loader | 64-bit only | yes (lib64), differs |
 | gnss | system/vendor/bin/mnld | 32-bit | yes, differs from dump |
-| media | system/vendor/lib/libm4u.so, libbwc.so | 32-bit | yes, byte-identical (lib + lib64) |
+| media | system/vendor/lib/libm4u.so, libbwc.so; the same in lib64 | both | yes, byte-identical (lib + lib64) |
 | graphics | system/vendor/lib/hw/gralloc.mt6757.so, lib/libged.so, libion_mtk.so | 32-bit | ged same; gralloc, ion_mtk differ |
 | hwc | system/vendor/lib/hw/hwcomposer.mt6757.so | 32-bit | no (open forge_hwc.c in device tree) |
 | audio | system/vendor/lib/hw/audio.primary.mt6757.so | 32-bit | no (not in proprietary tree) |

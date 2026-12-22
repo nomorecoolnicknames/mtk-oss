@@ -10,6 +10,9 @@
 # emulator's own answers against the kernel ABI, runs a no-configuration
 # module against the stock normal behaviour and checks that media.conf keys
 # take effect. Exit status 0 only if every check passes.
+#
+# All of it runs once for the 32-bit libraries, in <outdir>, and at the same
+# time once for the 64-bit ones, in <outdir>/arm64, when the phone has them.
 set -u
 : "${RUN32:?source tools/emu/env.sh first}"
 : "${MTKOSS_SYSROOT:?source tools/emu/env.sh first}"
@@ -20,10 +23,39 @@ DEV=$REPO/devices/${MTKOSS_DEVICE:-ctyon-ct07}/media
 OUT=${1:?usage: run.sh <outdir>}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-STOCK_M4U=$MTKOSS_SYSROOT/system/lib/libm4u.so
-[ -f "$STOCK_M4U" ] || STOCK_M4U=$MTKOSS_SYSROOT/system/vendor/lib/libm4u.so
-STOCK_BWC=$MTKOSS_SYSROOT/system/lib/libbwc.so
-[ -f "$STOCK_BWC" ] || STOCK_BWC=$MTKOSS_SYSROOT/system/vendor/lib/libbwc.so
+
+stock_lib() { # libdir name
+    local f=$MTKOSS_SYSROOT/system/$1/$2
+    [ -f "$f" ] || f=$MTKOSS_SYSROOT/system/vendor/$1/$2
+    echo "$f"
+}
+
+if [ -z "${MEDIA_TEST_BITS:-}" ]; then
+    if [ ! -f "$(stock_lib lib64 libbwc.so)" ] || [ ! -f "$(stock_lib lib64 libm4u.so)" ]; then
+        echo "no 64-bit stock libraries: 32-bit only"
+        MEDIA_TEST_BITS=32 exec bash "$0" "$OUT"
+    fi
+    mkdir -p "$OUT/arm64"
+    MEDIA_TEST_BITS=64 bash "$0" "$OUT/arm64" >"$OUT/arm64.log" 2>&1 &
+    pid64=$!
+    echo "== 32-bit"
+    MEDIA_TEST_BITS=32 bash "$0" "$OUT"
+    rc32=$?
+    wait "$pid64"
+    rc64=$?
+    echo "== 64-bit"
+    cat "$OUT/arm64.log"
+    [ "$rc32" = 0 ] && [ "$rc64" = 0 ]
+    exit
+fi
+
+LIB=lib
+if [ "$MEDIA_TEST_BITS" = 64 ]; then
+    RUN32=${RUN64:?source tools/emu/env.sh first}
+    LIB=lib64
+fi
+STOCK_M4U=$(stock_lib $LIB libm4u.so)
+STOCK_BWC=$(stock_lib $LIB libbwc.so)
 for f in "$STOCK_M4U" "$STOCK_BWC"; do
     [ -f "$f" ] || { echo "missing stock library: $f"; exit 2; }
 done
@@ -48,7 +80,13 @@ cp "$OUT/libbwc.override.so" "$OUT/mods/override/libbwc.so"
 # ---- platform ABI and emulated kernel answers ------------------------------
 "$RUN32" -E LD_PRELOAD="$OUT/libemu.so" "$OUT/answers" \
     >"$OUT/answers.out" 2>"$OUT/answers.trace"
-cp "$PLAT/media-answers.expected" "$OUT/answers.expected"
+if [ "$MEDIA_TEST_BITS" = 64 ]; then
+    # The structures that hold a user address (platform/*/media_m4u.h).
+    sed 's/^abi sizes m4u=28,20,24,/abi sizes m4u=40,24,32,/' "$PLAT/media-answers.expected" \
+        >"$OUT/answers.expected"
+else
+    cp "$PLAT/media-answers.expected" "$OUT/answers.expected"
+fi
 if diff -u "$OUT/answers.expected" "$OUT/answers.out" >"$OUT/answers.diff"; then
     pass "platform ABI values and emulator answers"
 else
@@ -88,9 +126,9 @@ run_one() { # prefix moddir driver scenario [qemu options...]
     if [ "$moddir" = stock ]; then
         # The stock library may speak the ABI of an older kernel (emu.c).
         [ -n "$STOCK_ABI" ] && abi="-E EMU_STOCK_ABI=1"
-        lp="/system/lib:/system/vendor/lib"
+        lp="/system/$LIB:/system/vendor/$LIB"
     else
-        lp="$moddir:/system/lib:/system/vendor/lib"
+        lp="$moddir:/system/$LIB:/system/vendor/$LIB"
     fi
     ( cd "$OUT" && timeout 30 "$RUN32" -E LD_PRELOAD="$OUT/libemu.so" \
         -E LD_LIBRARY_PATH="$lp" $abi "$@" "$OUT/$driver" "$scen" ) \

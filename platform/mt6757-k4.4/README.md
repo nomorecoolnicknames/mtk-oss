@@ -35,7 +35,7 @@
 #   ccci          gsm0710muxd (32)              not ported yet (kernel: eccci, not ccci)
 #   connectivity  wmt_loader (64 only)          not ported; 64-bit stock
 #   gnss          mnld (32)                     not ported yet
-#   media         libm4u.so, libbwc.so (32)     ported: component compiles
+#   media         libm4u.so, libbwc.so (32, 64) ported: component compiles
 #                                               unchanged behind platform
 #                                               capability macros; profile
 #                                               table extracted from the

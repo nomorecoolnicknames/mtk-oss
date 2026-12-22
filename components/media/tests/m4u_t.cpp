@@ -194,8 +194,18 @@ int main(int argc, char** argv) {
     struct m4u_port_array arr;
     memset(&arr, 0xaa, sizeof(arr));
     int ilen = drv.m4u_port_array_init(&arr);
+    int zeroed = 1;
+    for (int i = 0; i < MEDIA_M4U_PORT_ARRAY_LEN; i++)
+        if (arr.ports[i]) zeroed = 0;
+#ifdef __LP64__
+    /* The 64-bit stock library leaves the return value undefined (it returns
+     * whatever is in x0), so there is nothing to compare. */
+    (void)ilen;
+    printf("port_array_init zeroed=%d\n", zeroed);
+#else
     printf("port_array_init matches_ptr=%d zeroed=%d\n",
-           (unsigned int)ilen == (unsigned int)(uintptr_t)&arr, arr.ports[0] == 0 ? 1 : 0);
+           (unsigned int)ilen == (unsigned int)(uintptr_t)&arr, zeroed);
+#endif
     por("arr_add1", drv.m4u_port_array_add(&arr, 3, 1, 0));
     por("arr_add2", drv.m4u_port_array_add(&arr, 4, 0, 1));
     por("arr_add3", drv.m4u_port_array_add(&arr, 5, 1, 1));
@@ -226,6 +236,19 @@ int main(int argc, char** argv) {
      * (still mapped) and a size-mismatched range. */
     por("flush_range", drv.m4u_cache_flush_by_range(25, 0x20000000, 0x2000, mva2));
     por("flush_range_bad", drv.m4u_cache_flush_by_range(25, 0x20000000, 0x1000, mva2));
+#endif
+#ifdef __LP64__
+    /* A 64-bit caller's buffers live above 4 GB. */
+    unsigned int mva_high = 0;
+    por("alloc_high", drv.m4u_alloc_mva(7, 0x7112345000UL, 0x3000, 3, 0, &mva_high));
+    printf("alloc_high mva=0x%x\n", mva_high);
+    por("cache_sync_high",
+        drv.m4u_cache_sync(7, M4U_CACHE_FLUSH_BY_RANGE, 0x7112345000UL, 0x3000, mva_high));
+    por("dma_map_high",
+        drv.m4u_dma_map_area(7, M4U_DMA_TO_DEVICE, 0x7112345000UL, 0x3000, mva_high));
+    por("dma_unmap_high",
+        drv.m4u_dma_unmap_area(7, M4U_DMA_TO_DEVICE, 0x7112345000UL, 0x3000, mva_high));
+    por("dealloc_high", drv.m4u_dealloc_mva(7, 0x7112345000UL, 0x3000, mva_high));
 #endif
     por("dump_pagetable", drv.m4u_dump_pagetable(7, 0x12345000, 0x1000, 0x10000000));
 

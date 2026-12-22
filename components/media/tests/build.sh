@@ -3,11 +3,17 @@
 # Build the media replacements, the profile table, the emulated kernel shim,
 # the ABI probe and the differential drivers.
 #   tests/build.sh <outdir>
+# MEDIA_TEST_BITS=64 builds everything for AArch64 instead (tests/run.sh does both).
 set -e
 : "${ARMCC:?source tools/emu/env.sh first}"
 : "${MTKOSS_SYSROOT:?source tools/emu/env.sh first}"
 : "${MTKOSS_TREE:?source tools/emu/env.sh first}"
 : "${MTKOSS_PLATFORM:?source tools/emu/env.sh first}"
+LIB=lib
+if [ "${MEDIA_TEST_BITS:-32}" = 64 ]; then
+    ARMCC=${ARMCC64:?source tools/emu/env.sh first}
+    LIB=lib64
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMP=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$COMP/../.." && pwd)
@@ -34,6 +40,8 @@ for f in "$DEV"/*.conf; do
     [ -f "$f" ] && cp "$f" "$OUT/config/"
 done
 
+# The profile tables always come from the 32-bit stock library, as in Android.mk;
+# the 64-bit comparison then proves that the 64-bit one holds the same tables.
 if [ -n "${MTKOSS_media_STOCK_BWC_LIB:-}" ]; then
     python3 "$REPO/tools/media-extract.py" --stock-lib "$MTKOSS_media_STOCK_BWC_LIB" \
         --out-dir "$OUT/gen"
@@ -71,10 +79,10 @@ build_bwc "$OUT/libbwc.override.so" "$OUT/override" "$OUT/mtkoss_config.override
 
 # The differential drivers link against the phone's stock libraries (run.sh
 # selects stock or replacement at run time with LD_LIBRARY_PATH). The stock
-# libm4u/libbwc live in system/lib on the CT07 and in system/vendor/lib on
+# libm4u/libbwc live in system/$LIB on the CT07 and in system/vendor/$LIB on
 # the Pro 7s.
-STOCKLIB=$MTKOSS_SYSROOT/system/lib
-[ -f "$STOCKLIB/libm4u.so" ] || STOCKLIB=$MTKOSS_SYSROOT/system/vendor/lib
+STOCKLIB=$MTKOSS_SYSROOT/system/$LIB
+[ -f "$STOCKLIB/libm4u.so" ] || STOCKLIB=$MTKOSS_SYSROOT/system/vendor/$LIB
 [ -f "$STOCKLIB/libm4u.so" ] || { echo "build.sh: no stock libm4u.so under $MTKOSS_SYSROOT" >&2; exit 2; }
 
 "$ARMCC" --so "${INC[@]}" "$HERE/emu.c" -o "$OUT/libemu.so" -Wall -Wno-unused-parameter

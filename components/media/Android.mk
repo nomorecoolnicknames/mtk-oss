@@ -32,14 +32,23 @@ MEDIA_INCLUDES := \
     $(MEDIA_GEN_DIR) \
     $(MEDIA_ROOT)/common/config
 
+# The users of these libraries are vendor libraries, 32-bit and 64-bit. With a
+# separate vendor namespace (BOARD_VNDK_VERSION) they can only load them from
+# /vendor; without one the libraries stay in /system, where the stock ones are.
+ifneq ($(BOARD_VNDK_VERSION),)
+MEDIA_VENDOR := true
+MEDIA_CONFIG_LIB := libmtkoss_config_vendor
+else
+MEDIA_VENDOR := false
+MEDIA_CONFIG_LIB := libmtkoss_config
+endif
+
 include $(CLEAR_VARS)
 LOCAL_MODULE := libm4u
 LOCAL_MODULE_TAGS := optional
 LOCAL_MODULE_CLASS := SHARED_LIBRARIES
-LOCAL_MODULE_PATH := $(TARGET_OUT)/lib
-# The M4U ioctl structures use 32-bit plain-C layouts and the stock library is
-# loaded by 32-bit callers only.
-LOCAL_MULTILIB := 32
+LOCAL_VENDOR_MODULE := $(MEDIA_VENDOR)
+LOCAL_MULTILIB := both
 LOCAL_SRC_FILES := src/m4u.cpp
 LOCAL_C_INCLUDES := $(MEDIA_INCLUDES)
 LOCAL_SHARED_LIBRARIES := liblog libcutils
@@ -50,13 +59,11 @@ include $(CLEAR_VARS)
 LOCAL_MODULE := libbwc
 LOCAL_MODULE_TAGS := optional
 LOCAL_MODULE_CLASS := SHARED_LIBRARIES
-LOCAL_MODULE_PATH := $(TARGET_OUT)/lib
-# The stock library is a 32-bit drop-in for 32-bit media blobs; its exported
-# profile tables and C++ API are consumed at the 32-bit ABI.
-LOCAL_MULTILIB := 32
+LOCAL_VENDOR_MODULE := $(MEDIA_VENDOR)
+LOCAL_MULTILIB := both
 LOCAL_SRC_FILES := src/bwc.cpp
 LOCAL_C_INCLUDES := $(MEDIA_INCLUDES)
-LOCAL_STATIC_LIBRARIES := libmtkoss_config
+LOCAL_STATIC_LIBRARIES := $(MEDIA_CONFIG_LIB)
 LOCAL_SHARED_LIBRARIES := liblog
 LOCAL_CFLAGS := -std=c++17 -Wall -Werror -Wno-unused-parameter
 include $(BUILD_SHARED_LIBRARY)

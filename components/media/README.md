@@ -14,7 +14,8 @@ One source builds for all of them: the stock ABI differences are behind
 capability macros in the platform headers (`platform/*/media_*.h`). SPEC.md part 8
 covers the 4.9 kernel, where the stock `libbwc.so` speaks an older ABI; part 7 lists them with the stock
 addresses and audits the MT6757 MMDVFS v2 kernel model of the test emulator.
-The differential test passes against the stock blobs of all three phones.
+The differential test passes against the stock blobs of all three phones, for the
+64-bit libraries too where the phone has them (M5c, Pro 7s; SPEC.md part 9).
 
 `SPEC.md` has the merged description of both blobs: interfaces, structures,
 kernel evidence, deliberate differences, emulated kernel answers and open
@@ -45,17 +46,18 @@ include hardware/mtk-oss/mtk-oss.mk
 ```
 
 `component.mk` supplies `MTKOSS_media_PACKAGES` (`libm4u libbwc`) and
-`MTKOSS_media_REPLACES` (`lib/libm4u.so lib/libbwc.so`); it requires no other
-component. Both modules are 32-bit only because the stock libraries and their
-callers are 32-bit and the M4U ioctl structures use 32-bit `unsigned long`
-layouts. `libm4u` links `liblog` and `libcutils`; `libbwc` links `liblog` and
+`MTKOSS_media_REPLACES` (both libraries in `lib/` and `lib64/`); it requires no
+other component. The modules are built for every architecture of the device. They
+are installed in `/vendor` when the device builds against a VNDK
+(`BOARD_VNDK_VERSION`), else in `/system`. `libm4u` links `liblog` and `libcutils`; `libbwc` links `liblog` and
 the static `libmtkoss_config`. Neither `libm4u` nor `libbwc` exists as a module
 in the Android 11 tree (checked `Android.mk` and `Android.bp`), so no
 conditional module guard is needed.
 
 In `BoardConfig.mk` name the phone's stock bandwidth-control library for the
 build-time table extraction (if unset, `MTKOSS_SYSROOT/system/lib/libbwc.so`
-is used):
+is used). It is always the 32-bit file, also for the 64-bit build; both hold the
+same tables:
 
 ```make
 MTKOSS_media_STOCK_BWC_LIB := $(LOCAL_PATH)/proprietary/system/lib/libbwc.so
@@ -76,6 +78,9 @@ export MTKOSS_PLATFORM=mt6737t
 source tools/emu/env.sh
 components/media/tests/run.sh /tmp/media-test
 ```
+
+When the phone has 64-bit stock libraries the whole suite runs a second time for
+them, in `<outdir>/arm64`; this needs the AArch64 crt objects (`tools/emu/armcc64`).
 
 `tests/run.sh <outdir>` builds everything first (the extracted profile table,
 the replacements with and without configuration, the emulated kernel shim, the
@@ -107,6 +112,7 @@ configuration checks that both keys take effect. Logs and traces stay under
   programming (`CONFIG_PORT`, `CONFIG_PORT_ARRAY`, monitor, power) is not
   modelled; only ioctl arguments and returns are compared. Failure injections
   (`EMU_*`) are test-only and their errno values are not claims about hardware.
-- `libm4u.so`/`libbwc.so` are 32-bit only. The reference phone has not been
+- The 64-bit stock libraries differ in three details without a caller
+  (SPEC.md part 9). The reference phone has not been
   booted with the replacements; wrong MVA/cache/SMI state could affect camera,
   video or display, so deploy one library at a time keeping the other stock.
