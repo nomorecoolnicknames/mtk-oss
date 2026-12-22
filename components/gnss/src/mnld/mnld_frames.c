@@ -205,7 +205,7 @@ int mnld_frag_plan(const uint8_t *img, size_t len, uint16_t *lens, int max)
     return n;
 }
 
-int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, int gnss_mode,
+int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, const mnld_chip_t *chip,
                    uint16_t nfrag, uint8_t out[MNLD_CFG_LEN])
 {
     int rc = 0;
@@ -213,13 +213,13 @@ int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, int gnss_mo
     out[0] = 26; /* 0x5c74 */
     /* [2..5], [10..13] stay 0: download number, baud code (0x5c70-0x5ca6) */
     /* [14..21]: the 8 bytes in front of the image (0x5ae8, download at +8) */
-    if (tab && tab->clock_ok)
-        memcpy(out + 14, tab->clock + MNLD_TAB_HEAD, 8);
+    if (tab && tab->head_ok)
+        memcpy(out + 14, tab->head, MNLD_IMAGE_HEAD);
     wr16(out + 22, nfrag);
     out[28] = 5;
     if (nv && nv->valid && nv->tcxo_hz && tab && tab->clock_ok) {
-        /* flags bit 2: NVRAM lna_mode == 1 (0x5a4a); alt: 0 on this chip */
-        unsigned flags = nv->lna_mode == 1 ? 4 : 0;
+        /* flags bit 2: NVRAM lna_mode == 1 (0x5a4a), or the chip; alt: 0 on this family */
+        unsigned flags = (nv->lna_mode == 1 ? 4u : 0u) | (unsigned)chip->clock_flags;
         uint16_t w[14], row[18], da, db;
         clock_block(tab->clock, nv->tcxo_hz, flags, 0, w, &da, &db);
         wr16(out + 6, da);
@@ -235,7 +235,7 @@ int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, int gnss_mo
     } else {
         rc = -1;
     }
-    wr16(out + 58, (uint16_t)gnss_mode);
+    wr16(out + 58, (uint16_t)chip->gnss_mode);
     /* [60] = 1 only when the config byte 23 is 0xfe (0x4e7e); not on CT07 */
     memcpy(out + 98, "HIJKLMNO", 8); /* 0x6002-0x6068 */
     return rc;
@@ -266,20 +266,22 @@ void mnld_build_time(double utc, int valid, uint8_t out[17])
     chip_wr_split32(out + 11, (uint32_t)v);
 }
 
-int mnld_build_svlist(const mnld_tables_t *tab, uint8_t out[94])
+/* Returns the payload length: 94, or 66 for a chip without GLONASS. */
+int mnld_build_svlist(const mnld_tables_t *tab, const mnld_chip_t *chip, uint8_t out[94])
 {
-    /* func_91b88 0x921ec-0x922a8: list type 1, 46 (id, system) pairs: the
+    /* func_91b88 0x921ec-0x922a8: list type 1, 46 or 32 (id, system) pairs: the
      * GPS search order (system 0x01), then GLONASS 1..14 (system 0x10). */
+    int glo = chip->glonass ? 14 : 0;
     memset(out, 0, 94);
     out[0] = 1;
-    out[1] = 46;
+    out[1] = (uint8_t)(32 + glo);
     for (int i = 0; i < 32; i++) {
         out[2 + 2 * i] = tab && tab->sv_order_ok ? tab->sv_order[i] : (uint8_t)(i + 1);
         out[3 + 2 * i] = 0x01;
     }
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < glo; i++) {
         out[66 + 2 * i] = (uint8_t)(i + 1);
         out[67 + 2 * i] = 0x10;
     }
-    return tab && tab->sv_order_ok ? 0 : -1;
+    return 2 + 2 * (32 + glo);
 }

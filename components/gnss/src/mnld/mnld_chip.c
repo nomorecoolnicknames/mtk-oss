@@ -206,8 +206,7 @@ int mnld_chip_boot_config(mnld_state_t *st, uint32_t elapsed_ms)
 {
     uint8_t payload[MNLD_CFG_LEN];
     (void)elapsed_ms;
-    /* GNSS mode 3 (GPS + GLONASS) for chip 0x0321, from its key at 0x5330-0x598c */
-    if (mnld_build_cfg(&st->tab, &st->nv, 3, (uint16_t)st->nfrag, payload) != 0)
+    if (mnld_build_cfg(&st->tab, &st->nv, &st->cfg.chip, (uint16_t)st->nfrag, payload) != 0)
         mnld_log(&st->cfg, "config frame: clock fields missing (NVRAM or tables)");
     return mnld_chip_send(st, MNLD_CFG_CMD, payload, sizeof(payload));
 }
@@ -281,7 +280,8 @@ int mnld_chip_periodic(mnld_state_t *st, int first)
     struct timespec ts;
     int tv = clock_gettime(CLOCK_REALTIME, &ts) == 0;
     mnld_build_time((double)ts.tv_sec + ts.tv_nsec / 1e9, tv, p01);
-    if (mnld_build_svlist(&st->tab, p03b) != 0 && first)
+    int svlen = mnld_build_svlist(&st->tab, &st->cfg.chip, p03b);
+    if (!st->tab.sv_order_ok && first)
         mnld_log(&st->cfg, "03/94: no search order table, PRNs in ascending order");
     memset(p04, 0xff, sizeof(p04)); /* func_914e0 */
 
@@ -292,7 +292,7 @@ int mnld_chip_periodic(mnld_state_t *st, int first)
         int only_first;
     } group[] = {
         {0x00, p00, 4, 0},     {0x01, p01, 17, 0},   {0x03, p03a, 2, 0},
-        {0x03, p03b, 94, 0},   {0x04, p04, 28, 1},   {0x08, p0810, 10, 0},
+        {0x03, p03b, (uint8_t)svlen, 0},   {0x04, p04, 28, 1},   {0x08, p0810, 10, 0},
         {0x08, p084, 4, 1},    {MNLD_TICK_CMD, NULL, 0, 0}, {0x05, p052, 2, 0},
     };
     unsigned sent = 0;
@@ -325,6 +325,8 @@ int mnld_chip_burst(mnld_state_t *st)
     rc |= mnld_chip_sub(st, 0x36, 0); /* 0x79254: state byte == 1 */
     rc |= mnld_chip_sub(st, 0x2a, 0); /* 0x781d8: func_4b750 */
     rc |= mnld_chip_sub(st, 0x34, 1); /* 0x4f6e6 */
+    if (st->cfg.interval_ms)              /* newer libmnl builds only */
+        rc |= mnld_chip_sub(st, 0x0f, (uint32_t)st->cfg.interval_ms);
     rc |= mnld_chip_sub(st, 0x15, 2); /* 0x1135a */
     rc |= mnld_chip_periodic(st, 1);
     return rc ? -1 : 0;
@@ -507,7 +509,8 @@ static uint8_t *read_region(const mnld_cfg_t *cfg, const char *what, const char 
     return buf;
 }
 
-static void read_image(const mnld_cfg_t *cfg, uint8_t **image, size_t *image_len)
+static void read_image(const mnld_cfg_t *cfg, mnld_tables_t *tab, uint8_t **image,
+                       size_t *image_len)
 {
     if (cfg->libmnl_sha256[0])
         mnld_log(cfg, "libmnl: %s is a build this platform does not list (sha256 %s); "
@@ -516,6 +519,18 @@ static void read_image(const mnld_cfg_t *cfg, uint8_t **image, size_t *image_len
         mnld_log(cfg, "libmnl: %s is a known build", cfg->download_file);
     size_t want = cfg->download_size ? (size_t)cfg->download_size : (1u << 20);
     size_t n = 0;
+    /* Without a place inside the library there is no image: never send the library itself. */
+    if (!cfg->download_offset) {
+        static const uint8_t elf[4] = {0x7f, 'E', 'L', 'F'};
+        uint8_t *m = read_region(cfg, "download", cfg->download_file, 0, sizeof(elf), NULL, &n);
+        int skip = !m || n != sizeof(elf) || memcmp(m, elf, sizeof(elf)) == 0;
+        free(m);
+        if (skip) {
+            mnld_log(cfg, "download: no engine image known for chip %#x in %s", cfg->chip_id,
+                     cfg->download_file);
+            return;
+        }
+    }
     uint8_t *buf = read_region(cfg, "download", cfg->download_file, cfg->download_offset,
                                want, cfg->download_sha256, &n);
     if (buf && cfg->download_size && n != want) {
@@ -525,6 +540,17 @@ static void read_image(const mnld_cfg_t *cfg, uint8_t **image, size_t *image_len
     }
     *image = buf;
     *image_len = buf ? n : 0;
+    /* The image is the checked one, so the bytes in front of it are its header. */
+    size_t hn = 0;
+    uint8_t *h = buf && cfg->download_offset >= MNLD_IMAGE_HEAD
+                     ? read_region(cfg, "image header", cfg->download_file,
+                                   cfg->download_offset - MNLD_IMAGE_HEAD, MNLD_IMAGE_HEAD, NULL, &hn)
+                     : NULL;
+    if (h && hn == MNLD_IMAGE_HEAD) {
+        memcpy(tab->head, h, hn);
+        tab->head_ok = 1;
+    }
+    free(h);
 }
 
 static void read_tables(mnld_state_t *st)
@@ -592,11 +618,10 @@ int mnld_chip_read_aiding(mnld_state_t *st, uint8_t **image, size_t *image_len)
     }
 
     if (st->cfg.download_file[0])
-        read_image(&st->cfg, image, image_len);
+        read_image(&st->cfg, &st->tab, image, image_len);
     read_tables(st);
-    if (st->cfg.chip_id != MNLD_CHIP_ID)
-        mnld_log(&st->cfg, "chip id %#x: frames are derived for %#x only", st->cfg.chip_id,
-                 MNLD_CHIP_ID);
+    mnld_log(&st->cfg, "chip id %#x%s", st->cfg.chip_id,
+             st->cfg.chip.id ? "" : ": not a chip this platform lists");
     if (*image) {
         st->nfrag = mnld_frag_plan(*image, *image_len, st->frag, MNLD_FRAG_MAX);
         if (st->nfrag < 0)

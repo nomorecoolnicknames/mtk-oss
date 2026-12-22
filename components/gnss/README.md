@@ -92,6 +92,9 @@ frames it sends, the NMEA sentences and the order of its device operations with
 what the recording of the stock daemon shows; a second run makes the emulated
 chip track the made-up sky and checks the position in the NMEA.
 `tests/mnld_diff.sh` runs the stock `mnld` + `libmnl.so` and the daemon on the
-same emulated chip (`tests/stock_shim.c`) with synthetic NVRAM records and
-compares the frames they send byte for byte.  Tests need the phone's system
+same emulated chip (`tests/stock_shim.c`) for every chip id the platform lists,
+with synthetic NVRAM records, and compares the frames they send byte for byte;
+it also checks that an unknown library or chip gets no download.  The codec test
+calls libmnl functions by address and is skipped for a build other than the
+Android 6 one.  Tests need the phone's system
 tree for `mnld` and `libmnl.so`; they do not need a phone.

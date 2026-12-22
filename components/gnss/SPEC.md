@@ -791,7 +791,7 @@ The warm start is the same sequence; the engine download happens every time.
 
 Derived from the builders in the stock `libmnl.so` (addresses below) and
 checked by running the stock `mnld` + `libmnl.so` under the emulator
-(chip id `0x0321`, synthetic NVRAM records, a fixed date): the open daemon
+(every chip id of §7.4, synthetic NVRAM records, a fixed date): the open daemon
 produces the same bytes (`tests/mnld_diff.sh`).  Run with the phone's own
 NVRAM record and chip answers, the stock code reproduces the recorded frames
 from `0x08`/106 through the burst, except the `0x01`/17 time field.  Split order below means a
@@ -801,9 +801,9 @@ first; `chip_wr_split32`).
 **`0x08`/106, start-up configuration** (`func_521c`, sent at `0x61ee` through
 `func_22fe2`).  Inputs: the NVRAM GPS record (TCXO frequency at offset `0x18`,
 LNA mode at `0x21`; nothing else in the record changes the frame), the chip
-id, the image and two tables in `libmnl.so` (rodata `0xbb180`, 820 bytes: ten
+id, the image and two tables in `libmnl.so` (rodata `0xbb180`, 810 bytes: ten
 72-byte rows, ten u32 clock thresholds, five float clocks, three u16[5]
-tables, and the 8 bytes in front of the image).
+tables), and the 8 bytes in front of the image.
 
 | offset | content | source |
 |---:|---|---|
@@ -881,6 +881,32 @@ What is proven and what is not:
   daemon writes the first group (nine frames) the same way.
 - Download frames are one `write()` each, 708..1424 wire bytes.
 
+### 7.4 What depends on the chip and on the libmnl build
+
+The stock daemon takes the chip id from `persist.mtk.wcn.combo.chipid`, which the
+WMT loader publishes from the kernel, and libmnl selects by it.  Seen by running
+the stock daemon once per id and reading what it sends:
+
+| chip id | SoC | image | GNSS mode (58..59) | clock flags | frame `0x03` list |
+|---|---|---|---|---|---|
+| `0x0321` | MT6735, MT6737T | 61440 bytes, 45 frames | 3 | LNA bit only | 32 GPS + 14 GLONASS (`03`/94) |
+| `0x0337` | MT6753 | the same image | 3 | LNA bit only | the same |
+| `0x0335` | MT6735M, MT6737M | 45056 bytes, its own | 5 | bit 2 always set | 32 GPS only (`03`/66) |
+
+Everything else in the exchange is the same for the three.
+
+Two libmnl builds are known (`platform/*/gnss_releases.h`).  The Android 6 one
+is the same file on the Ctyon CT07 and, as shipped, on the Meizu M5c.  The
+Android 7 one has the same two tables and the same image for `0x0321` and
+`0x0337`, a newer image for `0x0335`, and sends one frame more in the engine
+start, before subcommand `0x15`: `05`/5 with subcommand `0x0f` and the value
+1000.  Its `mnld` also talks to another HAL (`components/gps/SPEC.md` §10.2);
+the open daemon always speaks the protocol of §8.2, so it goes with the open GPS
+HAL or with a stock HAL of that generation.
+
+With an unlisted build or chip there is no image: nothing is downloaded, and the
+log has the hash of the file or the chip id.
+
 ## 8. The two interfaces towards the rest of the system
 
 ### 8.1 `/dev/gps`: NMEA
@@ -951,15 +977,14 @@ frames, download, receive dispatch), `mnld_frames.c` (the payloads of §7.2), `m
 Deliberate differences, each one a place where the replacement does not behave
 like the blob:
 
-1. **Payloads come from libmnl's builders, for chip `0x0321`.**  The frames
+1. **Payloads come from libmnl's builders, for the chips of §7.4.**  The frames
    of §7.2 are built as libmnl builds them; the tables and the image header
    are read at run time from the phone's `libmnl.so`
    (`chip.tables_file`, `chip.config_table_offset`/`_sha256`,
    `chip.sv_order_offset`/`_sha256`).  Without them the table fields of
    `0x08`/106 are zero and the `0x03`/94 list falls back to PRN order 1..32;
    both are logged.  The per-satellite fields stay empty (the daemon does
-   not run libmnl's tracking state), and other chip ids get the `0x0321`
-   frames with a log line.
+   not run libmnl's tracking state).
 2. **The engine download comes from a file.**  `chip.download_file` names an
    image; without one the download is skipped and logged.  The CT07
    configuration points at the phone's own `libmnl.so`, checked by hash.

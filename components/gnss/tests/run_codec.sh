@@ -21,4 +21,10 @@ mkdir -p "$OUT/build"
     -I"$REPO/components/gnss/src" -I"$HERE" \
     -o "$OUT/build/test_gnss" \
     -ldl -lm
+# The test calls internal functions of libmnl by address, which hold for one build only.
+KNOWN=71b3b84fd17045b1aa3122ce38e38873100e676133ee51d57890bb8d97b126bc
+if [ "$(sha256sum "$MTKOSS_SYSROOT/system/lib/libmnl.so" | cut -d' ' -f1)" != "$KNOWN" ]; then
+    echo "SKIP codec: function addresses are known only for libmnl build ${KNOWN:0:16}"
+    exit 0
+fi
 "$RUN32" "$OUT/build/test_gnss"

@@ -43,20 +43,19 @@
 #define MNLD_STOP_SUB 0x04      /* 05/2 "04 00" at the end of a session */
 #define MNLD_FRAG_MAX 128       /* download fragments, halves included */
 #define MNLD_NVRAM_LEN 52
-#define MNLD_CHIP_ID 0x0321     /* the combo chip the frames were derived for */
 
 /* Byte layout of the configuration tables read from libmnl.so
  * (chip.config_table_*): ten 72-byte rows, ten u32 thresholds, five float
- * clocks, three u16[5], two spare bytes, then the 8-byte header of the engine
- * image, which ends where the image starts. */
+ * clocks, three u16[5].  The engine image has its own 8-byte header, right in
+ * front of it. */
 #define MNLD_TAB_ROWS 0
 #define MNLD_TAB_THRESH 720
 #define MNLD_TAB_FREQ 760
 #define MNLD_TAB_A 780
 #define MNLD_TAB_B 790
 #define MNLD_TAB_C 800
-#define MNLD_TAB_HEAD 812
-#define MNLD_TAB_CONFIG_SIZE 820
+#define MNLD_TAB_CONFIG_SIZE 810
+#define MNLD_IMAGE_HEAD 8
 #define MNLD_TAB_SV_ORDER_SIZE 32
 
 /* The fields of the 52-byte NVRAM GPS record the frames use. */
@@ -71,7 +70,17 @@ typedef struct {
     int clock_ok;
     uint8_t sv_order[MNLD_TAB_SV_ORDER_SIZE];
     int sv_order_ok;
+    uint8_t head[MNLD_IMAGE_HEAD]; /* in front of the engine image */
+    int head_ok;
 } mnld_tables_t;
+
+/* What differs between the chips of the family (platform gnss_releases.h). */
+typedef struct {
+    int id;           /* 0: unknown */
+    int gnss_mode;
+    int clock_flags;
+    int glonass;
+} mnld_chip_t;
 
 typedef struct {
     char chip_dev[MNLD_PATH_MAX];
@@ -94,7 +103,9 @@ typedef struct {
     char sv_order_sha256[65];
     int libmnl_known;            /* regions came from gnss_releases.h */
     char libmnl_sha256[65];      /* set when the build is not in the list */
-    int chip_id;
+    int chip_id;                 /* chip.id, or the published chip id; 0: none */
+    mnld_chip_t chip;
+    int interval_ms;             /* 05/5 subcommand 15 of the start; 0: not sent */
     int tick_ms;
     int ticks_max;      /* stop after this many cycles; 0 = run until signalled */
     int rx_buffer;
@@ -174,11 +185,11 @@ int mnld_chip_wait(mnld_state_t *st, uint8_t cmd, unsigned count, int timeout_ms
 /* mnld_frames.c */
 void mnld_nvram_parse(const uint8_t *rec, size_t len, mnld_nvram_t *nv);
 int mnld_frag_plan(const uint8_t *img, size_t len, uint16_t *lens, int max);
-int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, int gnss_mode,
+int mnld_build_cfg(const mnld_tables_t *tab, const mnld_nvram_t *nv, const mnld_chip_t *chip,
                    uint16_t nfrag, uint8_t out[MNLD_CFG_LEN]);
 void mnld_build_sub(uint8_t sub, uint32_t arg, uint8_t out[5]);
 void mnld_build_time(double utc, int valid, uint8_t out[17]);
-int mnld_build_svlist(const mnld_tables_t *tab, uint8_t out[94]);
+int mnld_build_svlist(const mnld_tables_t *tab, const mnld_chip_t *chip, uint8_t out[94]);
 
 /* mnld_nmea.c */
 int mnld_nmea_open(mnld_state_t *st);

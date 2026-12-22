@@ -28,6 +28,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <cutils/properties.h>
+
 #include "mtkoss_blob.h"
 #include "mtkoss_config.h"
 #include "gnss_releases.h"
@@ -102,6 +104,27 @@ static uint32_t now_ms(void)
     return (uint32_t)(tv.tv_sec * 1000u + (uint32_t)(tv.tv_usec / 1000));
 }
 
+/* The chip: chip.id, or the id the WMT loader publishes from the kernel. */
+static void chip_detect(mnld_cfg_t *cfg)
+{
+    for (int i = 0; !cfg->chip_id && i < GNSS_CHIPID_TRIES; i++) {
+        char v[PROPERTY_VALUE_MAX] = "";
+        if (i)
+            usleep(GNSS_CHIPID_INTERVAL_MS * 1000);
+        if (property_get(GNSS_CHIPID_PROPERTY, v, "") > 0)
+            cfg->chip_id = (int)strtol(v, NULL, 16);
+    }
+    for (size_t i = 0; i < sizeof(gnss_chips) / sizeof(gnss_chips[0]); i++) {
+        const struct gnss_chip *c = &gnss_chips[i];
+        if (c->id != cfg->chip_id)
+            continue;
+        cfg->chip.id = c->id;
+        cfg->chip.gnss_mode = c->gnss_mode;
+        cfg->chip.clock_flags = c->clock_flags;
+        cfg->chip.glonass = c->glonass;
+    }
+}
+
 /* Fill in where libmnl.so and its three regions are when gnss.conf does not
  * say: the library from the usual paths, the regions from the platform's list
  * of known libmnl builds (gnss_releases.h), keyed by the file's SHA-256. */
@@ -121,10 +144,14 @@ static void libmnl_locate(mnld_cfg_t *cfg)
         const struct gnss_libmnl_release *r = &gnss_libmnl_releases[i];
         if (strcmp(r->file_sha256, hex) != 0)
             continue;
-        if (!cfg->download_offset) {
-            cfg->download_offset = r->download_offset;
-            cfg->download_size = r->download_size;
-            snprintf(cfg->download_sha256, sizeof(cfg->download_sha256), "%s", r->download_sha256);
+        cfg->interval_ms = r->interval_ms;
+        for (int k = 0; !cfg->download_offset && k < GNSS_LIBMNL_IMAGES; k++) {
+            const struct gnss_libmnl_image *im = &r->images[k];
+            if (!im->sha256 || im->chip_id != cfg->chip_id)
+                continue;
+            cfg->download_offset = im->offset;
+            cfg->download_size = im->size;
+            snprintf(cfg->download_sha256, sizeof(cfg->download_sha256), "%s", im->sha256);
         }
         if (!cfg->config_table_offset) {
             cfg->config_table_offset = r->config_table_offset;
@@ -156,14 +183,16 @@ static void config_load(mnld_cfg_t *cfg, const char *conf_path)
     snprintf(cfg->gps_dir, sizeof(cfg->gps_dir), "/data/misc/gps");
     snprintf(cfg->sock_dir, sizeof(cfg->sock_dir), "/data/gps_mnl");
     snprintf(cfg->agps_dir, sizeof(cfg->agps_dir), "/data/agps_supl");
-    cfg->chip_id = MNLD_CHIP_ID;
     cfg->tick_ms = 1000;
     cfg->rx_buffer = 512;
 
     struct mtkoss_config *c =
         conf_path ? mtkoss_config_load_path(conf_path) : mtkoss_config_load("gnss");
-    if (!c)
+    if (!c) {
+        chip_detect(cfg);
+        libmnl_locate(cfg);
         return;
+    }
     const char *s;
     if ((s = mtkoss_config_str(c, "chip.dev", NULL)))
         snprintf(cfg->chip_dev, sizeof(cfg->chip_dev), "%s", s);
@@ -197,7 +226,7 @@ static void config_load(mnld_cfg_t *cfg, const char *conf_path)
     cfg->sv_order_offset = mtkoss_config_int(c, "chip.sv_order_offset", 0);
     if ((s = mtkoss_config_str(c, "chip.sv_order_sha256", NULL)))
         snprintf(cfg->sv_order_sha256, sizeof(cfg->sv_order_sha256), "%s", s);
-    cfg->chip_id = (int)mtkoss_config_int(c, "chip.id", MNLD_CHIP_ID);
+    cfg->chip_id = (int)mtkoss_config_int(c, "chip.id", 0);
     cfg->tick_ms = (int)mtkoss_config_int(c, "chip.tick_ms", 1000);
     cfg->ticks_max = (int)mtkoss_config_int(c, "chip.ticks_max", 0);
     cfg->rx_buffer = (int)mtkoss_config_int(c, "chip.rx_buffer", 512);
@@ -206,6 +235,7 @@ static void config_load(mnld_cfg_t *cfg, const char *conf_path)
         snprintf(cfg->log_file, sizeof(cfg->log_file), "%s", s);
     cfg->log_file_max = mtkoss_config_int(c, "log.file_max", 1048576);
     mtkoss_config_free(c);
+    chip_detect(cfg);
     libmnl_locate(cfg);
 }
 

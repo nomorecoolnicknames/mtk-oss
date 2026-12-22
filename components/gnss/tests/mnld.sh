@@ -38,7 +38,7 @@ INC=(-I"$SRC" -I"$SRC/mnld" -I"$REPO/common/config" -I"$REPO/common/blob" -I"${M
     "$SRC/chip_stream.c" "$SRC/ephemeris.c" "$SRC/pvt.c" "$SRC/gnss_fix.c" "$REPO/common/blob/mtkoss_blob.c" \
     "$SRC/mnld/mnld_main.c" "$SRC/mnld/mnld_chip.c" "$SRC/mnld/mnld_frames.c" "$SRC/mnld/mnld_hal.c" \
     "$SRC/mnld/mnld_nmea.c" "$REPO/common/config/mtkoss_config.c" \
-    -o "$OUT/mnld" -llog -lm || exit 1
+    -o "$OUT/mnld" -llog -lcutils -lm || exit 1
 "$ARMCC" --so "${INC[@]}" -I"$HERE" -std=c11 -Wall -Werror -Wno-unused-parameter \
     "$HERE/mnld_shim.c" "$HERE/sky.c" "$SRC/chip_stream.c" "$SRC/ephemeris.c" \
     -o "$OUT/mnld_shim.so" -llog -lm || exit 1
@@ -82,17 +82,17 @@ esc = [sum(1 for b in image[c * 1400:(c + 1) * 1400] if b in (0xAA, 0xDE)) for c
 assert [c for c in range(44) if esc[c] >= 14] == [16], esc
 
 # Configuration tables in libmnl's layout (made-up numbers): rows, clock
-# thresholds, the listed clocks, three small tables, the image header.
+# thresholds, the listed clocks, three small tables; the image header sits right before the image.
 import struct
 tab = bytearray((i * 7 + 3) & 0xFF for i in range(720))
 tab += struct.pack('<10I', 10000000, 13000000, 15000000, 18000000, 22000000,
                    26000000, 30000000, 36000000, 44000000, 48000000)
 tab += struct.pack('<5f', 26000000.0, 13000000.0, 30000000.0, 15000000.0, 18000000.0)
-tab += struct.pack('<15H', *range(101, 116)) + bytes(2)
-tab += bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
-assert len(tab) == 820
+tab += struct.pack('<15H', *range(101, 116))
+assert len(tab) == 810
+head = bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
 svo = bytes((i * 5) % 32 + 1 for i in range(32))
-open(work + '/download.bin', 'wb').write(bytes(100) + image + bytes(50) + tab + svo)
+open(work + '/download.bin', 'wb').write(bytes(92) + head + image + bytes(50) + tab + svo)
 image_sha = hashlib.sha256(image).hexdigest()
 tab_sha = hashlib.sha256(tab).hexdigest()
 svo_sha = hashlib.sha256(svo).hexdigest()
@@ -116,12 +116,13 @@ chip.config_table_offset = {tab_off}
 chip.config_table_sha256 = {tab_sha}
 chip.sv_order_offset = {svo_off}
 chip.sv_order_sha256 = {svo_sha}
+chip.id = 0x0321
 chip.ticks_max = {ticks}
 chip.tick_ms = 100
 
 log.verbose = 1
 """.format(work=work, ticks=ticks, image_sha=image_sha, tab_off=tab_off,
-           tab_sha=tab_sha, svo_off=tab_off + 820, svo_sha=svo_sha)
+           tab_sha=tab_sha, svo_off=tab_off + 810, svo_sha=svo_sha)
 open(work + '/gnss.conf', 'w').write(conf)
 PY
 [ -f "$1/gnss.conf" ] || { echo "world setup failed"; exit 1; }

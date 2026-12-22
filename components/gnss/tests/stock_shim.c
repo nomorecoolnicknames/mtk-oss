@@ -376,10 +376,23 @@ static const struct sockaddr *rw_sun(const struct sockaddr *sa, socklen_t *len,
     if (!sa || sa->sa_family != AF_UNIX)
         return sa;
     const struct sockaddr_un *su = (const struct sockaddr_un *)sa;
-    if (strncmp(su->sun_path, "/data/", 6) != 0)
+    /* Abstract names are shared by every process of the host: give each run its own,
+     * as the file SHIM_DIR/root/data/gps_mnl/<name>, with '_' for '/'. */
+    int abstract = !su->sun_path[0] && su->sun_path[1];
+    if (!abstract && strncmp(su->sun_path, "/data/", 6) != 0)
         return sa;
     memset(tmp, 0, sizeof(*tmp));
     tmp->sun_family = AF_UNIX;
+    if (abstract) {
+        init_once();
+        snprintf(tmp->sun_path, sizeof(tmp->sun_path), "%s/root/data/gps_mnl/%.31s", g_dir,
+                 su->sun_path + 1);
+        for (char *c = strrchr(tmp->sun_path, 0) - strnlen(su->sun_path + 1, 31); *c; c++)
+            if (*c == '/')
+                *c = '_';
+        *len = sizeof(*tmp);
+        return (const struct sockaddr *)tmp;
+    }
     char b[320];
     snprintf(tmp->sun_path, sizeof(tmp->sun_path), "%s", rewrite(su->sun_path, b, sizeof(b)));
     *len = sizeof(*tmp);

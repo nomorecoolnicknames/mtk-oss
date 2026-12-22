@@ -163,9 +163,9 @@ the world setup and the checks, and no phone.
    fails the check: the download is skipped and the table fields of
    `0x08`/106 are zero (logged as `hash ... does not match` and
    `config frame: clock fields missing`).  The chip will then stay silent.
-2. **Chip id.**  The frames are derived for `persist.mtk.wcn.combo.chipid`
-   `0x0321` (`chip.id`).  Another chip needs another image, fragment count,
-   GNSS mode and list; the daemon logs it and sends the `0x0321` frames.
+2. **Chip id.**  Read from `persist.mtk.wcn.combo.chipid` (or `chip.id`).
+   `0x0321`, `0x0335` and `0x0337` are listed (SPEC.md §7.4); only `0x0321` has
+   run on a phone.  For another chip no image is downloaded and the log says so.
 3. **The HAL may not talk.**  The daemon binds `/data/gps_mnl/hal2mnld` and
    `mnld2hal`; if the running HAL expects the stock daemon's exact message set
    and timing, callbacks may not fire.  The daemon accepts both HAL encodings

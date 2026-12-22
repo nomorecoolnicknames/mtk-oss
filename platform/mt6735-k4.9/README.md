@@ -44,7 +44,7 @@ Headers present (each cites the 4.9 kernel source per value):
 | `fm_*.h` | fm | replaced: suite passes against the M5c stock libraries; the FM driver interface is the same as on 3.18 |
 | `stubs_kernel.h` | stubs | replaced: `libaed` returns the same values as the M5c stock one; `libmrdump` and `libperfservicenative` are compared by symbol set only, as on the CT07 |
 | - | thermal | not ported: the M5c has only `thermal_manager`, and unlike on the CT07 it has a policy file to load (`/system/etc/.tp/thermal.conf`) |
-| - | gnss | not ported: the M5c `libmnl.so` is another build than the listed ones and needs its row in a `gnss_releases.h` |
+| `gnss_releases.h` | gnss | replaced: every frame the daemon sends equals that of the Android 7 `mnld` + `libmnl.so` for the chip ids 0x0321, 0x0335 (this phone) and 0x0337; the phone's factory `libmnl.so` is the same file as the CT07's and is tested there for the same ids. Not run on the phone. The receive decoders are compared with the Android 6 library only |
 
 An empty file under `devices/meizu-m5c/` means that nothing is set for the phone, not that the
 component was tested on it; this table says what was.
