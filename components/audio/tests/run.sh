@@ -52,7 +52,7 @@ scenarios_all="device play_speaker play_headset capture mode params volume play_
 master_sweep master_speaker master_headset master_earpiece
 voice_earpiece voice_speaker voice_headset mic_gain
 route_change two_streams capture_playback faults standby_write call_route call_ccci
-call_reject two_calls api a11_patch call_over_music"
+call_reject two_calls api a11_patch call_over_music capture_level"
 
 # Per-scenario fault injection for the recorder (see tests/halrec.c).
 faults_for() {
@@ -100,6 +100,10 @@ run_one() {
     sed -i -e '/^No such file/d' -e '/^Cannot load library/d' \
         -e 's/^module tag=.*api_version=\([0-9.]*\) id=\([a-z]*\).*/module api_version=\1 id=\2 (name and author not compared)/' \
         "$b/$side.$sc.steps"
+    # Sample levels are measurements: compared by check_capture_level().
+    grep '^LEVEL ' "$b/$side.$sc.steps" > "$b/$side.$sc.level"
+    grep '^START ' "$b/$side.$sc.steps" > "$b/$side.$sc.start"
+    sed -i -e '/^LEVEL /d' -e '/^START /d' "$b/$side.$sc.steps"
     # The blob's headphone DC-offset read races with its own calibrate step: it
     # writes these two controls in some runs and not in others (blob vs blob2),
     # so they are taken out of the compared trace and reported (ctlh).
@@ -279,7 +283,7 @@ known_diff() {
     capture_playback:ctl)
         echo "4|two streams at once: the same control writes in the same order, but the blob applies the capture controls before its first look-after-write and the replacement before it writes at all" ;;
     capture_playback:pcm)
-        echo "4|two streams at once: same links, same parameters, same byte counts; the first write lands before the capture open on our side (the blob defers it) and the output PCM is stopped and closed on close without a prior standby (SPEC.md difference 3)" ;;
+        echo "2|two streams at once: same links, same parameters, same writes; the output PCM is stopped and closed on close without a prior standby (SPEC.md difference 3)" ;;
     mic_gain:ctl)
         echo "12|the back microphone: the blob accepts the device and writes no path for it, the replacement applies the back microphone sequence of audio_device.xml" ;;
     mic_gain:pcm)
@@ -408,7 +412,14 @@ emit() {
             # As below, but two capture links are read at once, from two
             # threads: keep the first of each read between two other events.
             awk '!/^PCM read/ { split("", seen); print; next } !seen[$0]++' "$b/$side.$sc.$kind" ;;
-        capture | capture_playback | faults | play_bt)
+        capture_playback)
+            # One thread writes, and the blob reads from another: which transfer
+            # comes first is the scheduler's choice.  Compare the link events in
+            # order, then every write, then the reads (their number varies).
+            grep -Ev '^PCM (read|write)' "$b/$side.$sc.$kind"
+            grep '^PCM write' "$b/$side.$sc.$kind"
+            grep '^PCM read' "$b/$side.$sc.$kind" | uniq ;;
+        capture | capture_level | faults | play_bt)
             # The blob's capture provider reads PCM from its own thread, so the
             # number of identical back-to-back reads varies between runs and
             # with machine load; collapse consecutive identical lines for the
@@ -524,6 +535,32 @@ check_standby_write() {
 # Error followed by success: the replacement must tear the path down with the
 # dead PCM (so its client count stays right) and reopen it on the next I/O,
 # for output and input.
+# The recording has to be as loud as the stock HAL's: the emulated microphone
+# carries the same tone for both, and a wrong sample width, a wrong channel or a
+# missing gain shows here and in no other trace.
+LEVEL_TOLERANCE_DB=3
+check_capture_level() {
+    local out
+    out=$(paste -d ' ' "$b/blob.capture_level.level" "$b/repl.capture_level.level" |
+        awk -v tol="$LEVEL_TOLERANCE_DB" '
+            { n++; split($4, x, "="); split($9, y, "="); d = y[2] - x[2]; if (d < 0) d = -d
+              split($5, p, "="); split($10, q, "="); dc = q[2] < 0 ? -q[2] : q[2]
+              bad = ($2 $3 != $7 $8 || d > tol || dc > 50)
+              printf "  %s   level %s %s: stock %s dB (dc %s), replacement %s dB (dc %s)\n", bad ? "FAIL" : "PASS", $2, $3, x[2], p[2], y[2], q[2] }
+            END { if (n != 6) print "  FAIL   level: " n + 0 " measurements instead of 6" }')
+    say "$out"
+    # The ADC settling at the start must not come through: the tone itself peaks
+    # near 1000 of 32767 (-30 dB).
+    local start
+    start=$(paste -d ' ' "$b/blob.capture_level.start" "$b/repl.capture_level.start" |
+        awk '{ n++; split($3, x, "="); split($6, y, "=")
+               printf "  %s   start %s: peak %s (stock %s)\n", (y[2] > 6000 ? "FAIL" : "PASS"), $2, y[2], x[2] }
+             END { if (n != 5) print "  FAIL   start: " n + 0 " measurements instead of 5" }')
+    say "$start"
+    # An awk that dies prints nothing: that is a failure too.
+    grep -q PASS <<< "$out" && grep -q PASS <<< "$start" && ! grep -q FAIL <<< "$out$start"
+}
+
 check_faults() {
     local raw=$b/repl.faults.raw.log rc=0
     local on off
@@ -746,6 +783,7 @@ scenario_one() {
     case $sc in
     a11_patch) check_a11_patch || rc=1 ;;
     faults) check_faults || rc=1 ;;
+    capture_level) check_capture_level || rc=1 ;;
     device) check_device_order || rc=1 ;;
     esac
     return $rc

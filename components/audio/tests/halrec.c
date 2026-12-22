@@ -7,6 +7,7 @@
  * the stock module and the replacement can be compared.
  */
 #define _GNU_SOURCE
+#include <math.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -424,6 +425,7 @@ struct pcm {
     int took_sram;
     const char* err;
     unsigned char last[16];
+    unsigned int frames_in;
 };
 
 #define PCM_OUT 0x00000000
@@ -722,12 +724,30 @@ int pcm_read(struct pcm* p, void* data, unsigned int count) {
             return e == -1 ? -EPIPE : -e;
         }
     }
-    /*
-     * Deterministic content a real capture device could produce: 32-bit
-     * samples that swing over most of the range, so that a HAL that keeps the
-     * high 16 bits and one that keeps the low 16 bits are told apart.
-     */
-    {
+    if (p->cfg.format == 1 && p->cfg.channels == 2) {
+        /*
+         * The microphone link as the kernel fills it: 24-bit samples in 32-bit
+         * words (AFE_WLEN_32_BIT_ALIGN_8BIT_0_24BIT_DATA, mt_soc_pcm_capture.c),
+         * one microphone on the left channel, nothing on the right, and the
+         * DC offset the phone's ADC has: it jumps after 20 ms and settles for
+         * 300 ms.  The signal is a 1 kHz tone at
+         * -50 dB of full scale, one period of it from a table: a slow read
+         * would move the stock HAL's capture thread against its writes.
+         */
+        static int32_t tone[48];
+        static unsigned int phase;
+        if (!tone[0])
+            for (unsigned int k = 0; k < 48; k++)
+                tone[k] = 58000 + (int32_t)(26500.0 * sin(2 * M_PI * k / 48));
+        int32_t* s32 = (int32_t*)data;
+        for (unsigned int f = 0; f < count / 8; f++, phase++) {
+            s32[2 * f] = tone[phase % 48];
+            if (p->frames_in >= 960 && p->frames_in < 15360)
+                s32[2 * f] -= (int32_t)(2000000LL * (15360 - p->frames_in) / 14400);
+            p->frames_in++;
+            s32[2 * f + 1] = 0;
+        }
+    } else {
         unsigned int frame = count / 8; /* two 4-byte channels per frame */
         int32_t* s32 = (int32_t*)data;
         for (unsigned int f = 0; f < frame; f++) {

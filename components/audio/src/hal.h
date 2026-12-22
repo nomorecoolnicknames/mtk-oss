@@ -133,6 +133,7 @@ int volume_gain_max(enum audio_gain_ctl which);
 void volume_apply_master(audio_hal* h, audio_devices_t device, float v);
 void volume_apply_voice(audio_hal* h, audio_devices_t device, float v);
 void volume_apply_capture(audio_hal* h, audio_devices_t in, audio_source_t source);
+int volume_capture_digital_gain(audio_hal* h, audio_devices_t in, audio_source_t source);
 int volume_call_downlink_gain(audio_devices_t device, float v);
 int volume_call_uplink_gain(audio_devices_t out);
 
@@ -204,6 +205,11 @@ struct hal_stream_in {
     unsigned client_rate;
     unsigned client_channels;
     struct resample rs;
+    /* The microphone link: its digital gain (16.16), the two DC filter stages
+     * and the frames read since it started. */
+    int64_t mic_gain;
+    int64_t mic_dc[2];
+    size_t mic_frames;
     /* One period of the link as the kernel wrote it, the same period as 16-bit
      * stereo at the link rate, and the client-format frames the next read
      * still has to hand out. */

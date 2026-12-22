@@ -280,25 +280,38 @@ void volume_apply_voice(audio_hal* h, audio_devices_t device, float v) {
     mic_gain_apply(m, call_mic_use(device));
 }
 
-/* Capture gain: the ADC PGA controls for this use of the microphone, chosen
- * by mode, output device, source and input device as SetCaptureGain() does. */
-void volume_apply_capture(audio_hal* h, audio_devices_t in, audio_source_t source) {
+/* The use of the microphone, by mode, output device, source and input device as
+ * SetCaptureGain() chooses it. */
+static enum audio_mic_gain_use capture_mic_use(const audio_hal* h, audio_devices_t in,
+                                               audio_source_t source) {
     bool headset = in == AUDIO_DEVICE_IN_WIRED_HEADSET;
     audio_devices_t out = hal_open_output_device(h);
-    enum audio_mic_gain_use use;
 
-    if (!h->mixer) return;
     if (h->mode == AUDIO_MODE_IN_CALL)
-        use = call_mic_use(out);
-    else if (h->mode == AUDIO_MODE_IN_COMMUNICATION)
-        use = out == AUDIO_DEVICE_OUT_EARPIECE  ? AUDIO_MIC_GAIN_VOIP
-              : out == AUDIO_DEVICE_OUT_SPEAKER ? AUDIO_MIC_GAIN_VOIP_SPEAKER
-                                                : AUDIO_MIC_GAIN_VOIP_HEADSET;
-    else if (source == AUDIO_SOURCE_VOICE_RECOGNITION)
-        use = headset ? AUDIO_MIC_GAIN_RECOGNITION_HEADSET : AUDIO_MIC_GAIN_RECOGNITION;
-    else if (source == AUDIO_SOURCE_CAMCORDER)
-        use = headset ? AUDIO_MIC_GAIN_CAMCORDER_HEADSET : AUDIO_MIC_GAIN_CAMCORDER;
-    else
-        use = headset ? AUDIO_MIC_GAIN_RECORD_HEADSET : AUDIO_MIC_GAIN_RECORD;
-    mic_gain_apply(h->mixer, use);
+        return call_mic_use(out);
+    if (h->mode == AUDIO_MODE_IN_COMMUNICATION)
+        return out == AUDIO_DEVICE_OUT_EARPIECE  ? AUDIO_MIC_GAIN_VOIP
+               : out == AUDIO_DEVICE_OUT_SPEAKER ? AUDIO_MIC_GAIN_VOIP_SPEAKER
+                                                 : AUDIO_MIC_GAIN_VOIP_HEADSET;
+    if (source == AUDIO_SOURCE_VOICE_RECOGNITION)
+        return headset ? AUDIO_MIC_GAIN_RECOGNITION_HEADSET : AUDIO_MIC_GAIN_RECOGNITION;
+    if (source == AUDIO_SOURCE_CAMCORDER)
+        return headset ? AUDIO_MIC_GAIN_CAMCORDER_HEADSET : AUDIO_MIC_GAIN_CAMCORDER;
+    return headset ? AUDIO_MIC_GAIN_RECORD_HEADSET : AUDIO_MIC_GAIN_RECORD;
+}
+
+/* Capture gain, analog part: the ADC PGA controls. */
+void volume_apply_capture(audio_hal* h, audio_devices_t in, audio_source_t source) {
+    if (h->mixer) mic_gain_apply(h->mixer, capture_mic_use(h, in, source));
+}
+
+/* Capture gain, digital part, in dB.  The stock HAL hands it to its record
+ * processing library, which adds 6 dB of its own (measured, SPEC.md 4.2). */
+#define MIC_PROCESSING_GAIN_DB 6
+
+int volume_capture_digital_gain(audio_hal* h, audio_devices_t in, audio_source_t source) {
+    int pga, digital_db;
+
+    mic_gain_split(capture_mic_use(h, in, source), &pga, &digital_db);
+    return digital_db + MIC_PROCESSING_GAIN_DB;
 }

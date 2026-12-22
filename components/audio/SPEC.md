@@ -361,9 +361,19 @@ and a second stream on `WIRED_HEADSET` adds
 
 The replacement opens the link with exactly those parameters (48 kHz, two
 channels, `PCM_FORMAT_S32_LE`, 960-frame periods, four periods) and converts
-for the client itself: the high half of each 32-bit sample becomes the 16-bit
-sample, two channels are averaged when the client asked for mono, and the rate
-is converted with `src/resample.c` when the client's is not 48 kHz.  Its
+for the client itself. The kernel writes 24-bit samples into the 32-bit words
+(`AFE_WLEN_32_BIT_ALIGN_8BIT_0_24BIT_DATA`, `mt_soc_pcm_capture.c:156-158`), and
+the blob shifts them right by 8 (**[blob addr]** 0xa291c). With one microphone
+only the left channel carries anything (seen on the phone), and the blob gives
+it to every client channel. Its record processing removes the ADC's DC offset
+and applies the digital part of the microphone gain (§6) plus 6 dB, measured
+with a -50 dB tone: -30 dB comes out with a digital part of 14 dB and -28 dB
+with 16 dB. The replacement does these four steps (`mic_to_s16()`), scenario
+`capture_level` compares the levels. The start is ours: the ADC's offset jumps
+when it is switched on and settles for 300 ms (seen on the phone), so the first
+100 ms are silence; the blob discards 25 ms in its record processing. Also, the blob's noise reduction and equaliser
+are not reproduced. FM and Bluetooth links carry 16-bit samples as they are.
+The rate is converted with `src/resample.c` when the client's is not 48 kHz.  Its
 `get_buffer_size()` stays in the client's terms — one 20 ms period of the
 client's rate and channel count, which is 320 bytes for the phone's 8 kHz mono
 stream and 3840 for 48 kHz stereo (`AudioALSAStreamIn: set() done, sampleRate =

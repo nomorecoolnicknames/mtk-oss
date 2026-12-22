@@ -5,6 +5,7 @@
  * SPEC.md sections 4-7 have the contract and the evidence.
  */
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -875,13 +876,55 @@ static int in_set_gain(struct audio_stream_in* s, float gain) {
 }
 
 /*
- * One period of the link, converted to what the client reads: the link's
- * 32-bit frames become 16-bit samples (the high half, so the device's own
- * full-scale is kept), two channels are averaged when the client asked for
- * mono, and the rate is converted when the client's is not the link's.  The
- * stock HAL does the same three steps in software after reading a period
- * (SPEC.md section 4.2); it uses libblisrc for the rate, this uses
- * resample.c.
+ * The microphone link: 24-bit samples in 32-bit words, one microphone on the
+ * left channel.  The stock HAL takes the left channel for every client
+ * channel, removes the ADC's DC offset and applies the digital part of the
+ * microphone gain (SPEC.md section 4.2).  The offset is tracked with two
+ * one-pole filters, 2^-9 per sample each: about 15 Hz at 48 kHz.
+ *
+ * After the ADC is switched on its offset jumps by a quarter of full scale and
+ * then takes 300 ms to settle (measured on the CT07).  The first
+ * MIC_SETTLE_MS are silence, the filters start from the value found at
+ * MIC_PRIME_MS, and the second stage removes what the slope leaves in the first.
+ */
+#define MIC_DC_SHIFT 9
+#define MIC_PRIME_MS 40
+#define MIC_SETTLE_MS 100
+
+static void mic_to_s16(hal_stream_in* i, size_t frames) {
+    unsigned ch = i->cfg.channels;
+    size_t prime = i->cfg.rate * MIC_PRIME_MS / 1000;
+    size_t settle = i->cfg.rate * MIC_SETTLE_MS / 1000;
+    size_t f;
+
+    for (f = 0; f < frames; f++) {
+        int64_t v = (int64_t)i->period_buf[f * ch] << 16;
+
+        if (i->mic_frames <= prime) {
+            i->mic_dc[0] = v;
+            i->mic_dc[1] = 0;
+        }
+        i->mic_dc[0] += (v - i->mic_dc[0]) >> MIC_DC_SHIFT;
+        v -= i->mic_dc[0];
+        i->mic_dc[1] += (v - i->mic_dc[1]) >> MIC_DC_SHIFT;
+        v -= i->mic_dc[1];
+        v = ((v >> 16) * i->mic_gain) >> (16 + 8);
+        if (v > INT16_MAX) v = INT16_MAX;
+        if (v < INT16_MIN) v = INT16_MIN;
+        if (i->mic_frames < settle) {
+            i->mic_frames++;
+            v = 0;
+        }
+        i->s16_buf[2 * f] = i->s16_buf[2 * f + 1] = (int16_t)v;
+    }
+}
+
+/*
+ * One period of the link, converted to what the client reads: 16-bit samples
+ * (see mic_to_s16() for the microphone link; the others carry 16 bits), two
+ * channels averaged when the client asked for mono, and the client's rate.
+ * The stock HAL does the same in software after reading a period (SPEC.md
+ * section 4.2); it uses libblisrc for the rate, this uses resample.c.
  */
 static int in_fill_locked(hal_stream_in* i) {
     unsigned link_ch = i->cfg.channels;
@@ -889,7 +932,6 @@ static int in_fill_locked(hal_stream_in* i) {
     size_t in_bytes = frames * bytes_per_frame(&i->cfg);
     size_t got;
     size_t n, f;
-    int s32 = i->cfg.format == PCM_FORMAT_S32_LE;
     int rc;
 
     if (!frames) return -EIO;
@@ -924,11 +966,14 @@ static int in_fill_locked(hal_stream_in* i) {
         return -EIO;
     }
     /* The period as 16-bit stereo; a mono link feeds both slots. */
-    for (f = 0; f < frames; f++) {
-        for (n = 0; n < 2; n++) {
-            int32_t v = i->period_buf[f * link_ch + (n < link_ch ? n : link_ch - 1)];
-            i->s16_buf[2 * f + n] = (int16_t)(s32 ? (v >> 16) : v);
-        }
+    if (i->cfg.format == PCM_FORMAT_S32_LE) {
+        mic_to_s16(i, frames);
+    } else {
+        const int16_t* src = (const int16_t*)i->period_buf;
+
+        for (f = 0; f < frames; f++)
+            for (n = 0; n < 2; n++)
+                i->s16_buf[2 * f + n] = src[f * link_ch + (n < link_ch ? n : link_ch - 1)];
     }
     /* Client-format frames: at the client's rate (resampled when the link runs
      * at another one) and channel count. */
@@ -1197,6 +1242,9 @@ static int in_path_on_locked(hal_stream_in* i) {
     }
     i->pcm = pcm;
     resample_init(&i->rs, i->cfg.rate, i->client_rate);
+    i->mic_frames = 0;
+    i->mic_gain =
+            (int64_t)(65536.0 * pow(10.0, volume_capture_digital_gain(h, i->device, i->source) / 20.0));
     pcm_start(pcm);
     i->running = true;
     return 0;

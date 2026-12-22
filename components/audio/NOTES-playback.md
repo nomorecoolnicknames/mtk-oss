@@ -431,9 +431,10 @@ replacement reproduces.
 The replacement now opens this link with exactly the stock parameters and
 converts, instead of asking the kernel for the client's rate and channel count:
 
-- the 32-bit frames become 16-bit samples by keeping the high half;
-- two channels are averaged for a mono client (`(l >> 1) + (r >> 1)`, the same
-  downmix the playback path uses);
+- the 24-bit samples of the left channel become 16-bit ones for every client
+  channel, without the DC offset and with the digital microphone gain
+  (`SPEC.md` section 4.2);
+- the 16-bit FM and Bluetooth links are averaged for a mono client;
 - the rate is converted with `src/resample.c` when the client's is not 48 kHz;
 - the period is `rate / 50` frames, four periods.
 

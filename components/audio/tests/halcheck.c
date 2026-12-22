@@ -8,6 +8,7 @@
  * usage: halcheck <module.so> <scenario>
  */
 #define _GNU_SOURCE
+#include <math.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -679,6 +680,52 @@ static void mic_case(uint32_t dev, audio_source_t source, const char* what, bool
     say("CLOSE_IN %s", what);
 }
 
+/* What a client gets from the microphone: the level of the tone the emulated
+ * link carries, per channel, once the stream has settled. */
+static void level_case(uint32_t dev, unsigned rate, unsigned chans, audio_source_t source,
+                       const char* what) {
+    static int16_t buf[8192];
+    audio_stream_in_t* in = NULL;
+    double re[2] = {0, 0}, im[2] = {0, 0}, sum[2] = {0, 0};
+    unsigned total = rate, done = 0, n = 0;
+    int peak = 0;
+
+    if (open_stream_in(dev, rate, chans, AUDIO_FORMAT_PCM_16_BIT, 0, source, &in) || !in) return;
+    while (done < total) {
+        ssize_t got = in->read(in, buf, rate / 50 * chans * 2);
+        if (got <= 0) break;
+        for (unsigned f = 0; f < got / 2 / chans; f++, done++) {
+            if (done < total / 2) {
+                int v = abs(buf[f * chans]);
+                if (v > peak) peak = v;
+                continue;
+            }
+            for (unsigned c = 0; c < chans; c++) {
+                double v = buf[f * chans + c];
+                re[c] += v * cos(2 * M_PI * 1000.0 * done / rate);
+                im[c] += v * sin(2 * M_PI * 1000.0 * done / rate);
+                sum[c] += v;
+            }
+            n++;
+        }
+    }
+    for (unsigned c = 0; c < chans && n; c++)
+        say("LEVEL %s ch%u tone=%.1f dc=%.0f", what, c,
+            20 * log10((2 * hypot(re[c], im[c]) / n + 0.01) / 32768), sum[c] / n);
+    say("START %s peak=%d", what, peak);
+    say("standby -> %d", in->common.standby(&in->common));
+    g_dev->close_input_stream(g_dev, in);
+    say("CLOSE_IN %s", what);
+}
+
+static void sc_capture_level(void) {
+    level_case(AUDIO_DEVICE_IN_BUILTIN_MIC, 48000, 2, AUDIO_SOURCE_MIC, "MIC/48000/2");
+    level_case(AUDIO_DEVICE_IN_BUILTIN_MIC, 44100, 1, AUDIO_SOURCE_MIC, "MIC/44100/1");
+    level_case(AUDIO_DEVICE_IN_BUILTIN_MIC, 16000, 1, AUDIO_SOURCE_VOICE_RECOGNITION, "RECOG/16000/1");
+    level_case(AUDIO_DEVICE_IN_BUILTIN_MIC, 48000, 1, AUDIO_SOURCE_CAMCORDER, "CAMCORDER/48000/1");
+    level_case(AUDIO_DEVICE_IN_WIRED_HEADSET, 16000, 1, AUDIO_SOURCE_MIC, "HEADSET/16000/1");
+}
+
 static void sc_mic_gain(void) {
     mic_case(AUDIO_DEVICE_IN_BUILTIN_MIC, AUDIO_SOURCE_DEFAULT, "BUILTIN/DEFAULT", true);
     mic_case(AUDIO_DEVICE_IN_BUILTIN_MIC, AUDIO_SOURCE_MIC, "BUILTIN/MIC", false);
@@ -1108,6 +1155,8 @@ int main(int argc, char** argv) {
         sc_play_speaker();
     else if (!strcmp(sc, "play_headset"))
         sc_play_headset();
+    else if (!strcmp(sc, "capture_level"))
+        sc_capture_level();
     else if (!strcmp(sc, "capture"))
         sc_capture();
     else if (!strcmp(sc, "volume"))
