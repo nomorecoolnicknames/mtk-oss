@@ -3,6 +3,7 @@
  * Gralloc module: private handle layout, allocation geometry, lock/unlock and
  * the extra device. SPEC.md §2-§5 has the ABI and the evidence.
  */
+#include <stdbool.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -34,6 +35,28 @@ enum fmt_class {
     CLS_YUV20B, /* block layouts: vertical stride is aligned to 32 */
 };
 
+/* The codec's other block formats, measured on the stock module (SPEC.md §3.2).
+ * eighths: bytes per 8 pixels, 12 for 8-bit and 15 for 10-bit samples; the
+ * size is that of W x (H + 1) pixels, or W x H and a compression table. */
+static const struct block_format {
+    int format;
+    short stride_align, vstride_align; /* also of the handle's strides */
+    short size_w_align, size_h_align;
+    short eighths;
+    bool table;
+} block_formats[] = {
+        {0x7f000002, 16, 32, 64, 64, 16, false}, {0x32315689, 16, 32, 64, 64, 15, false},
+        {0x7f000004, 16, 32, 16, 32, 15, false}, {0x7f000005, 64, 64, 64, 64, 15, false},
+        {0x10f, 16, 32, 64, 64, 12, true},       {0x7f000006, 16, 32, 16, 32, 15, true},
+        {0x7f000007, 64, 64, 64, 64, 15, true},
+};
+
+static const struct block_format* block_format(int format) {
+    for (size_t i = 0; i < sizeof(block_formats) / sizeof(block_formats[0]); i++)
+        if (block_formats[i].format == format) return &block_formats[i];
+    return NULL;
+}
+
 static enum fmt_class fmt_class(int format) {
     switch (format) {
         case GFX_FMT_RGBA_8888:
@@ -49,6 +72,7 @@ static enum fmt_class fmt_class(int format) {
         case GFX_FMT_YCbCr_422_I:
             return CLS_YUYV;
         case GFX_FMT_I420_DI:
+        case GFX_FMT_YUV_PRIVATE_BLK:
             return CLS_I420DI;
         case GFX_FMT_YUV420_888:
             return CLS_YUV20;
@@ -96,11 +120,26 @@ static int effective_format(int format, unsigned usage) {
 
 static int geometry(int w, int h, int format, unsigned usage, struct geometry* g) {
     enum fmt_class cls = fmt_class(format);
+    const struct block_format* bf = block_format(format);
     int stride;
 
-    if (cls == CLS_UNSUPPORTED) return -EINVAL;
+    if (cls == CLS_UNSUPPORTED && !bf) return -EINVAL;
     g->byte_2nd_stride = 0;
     g->vertical_2nd_stride = 0;
+
+    if (bf) {
+        size_t bw = (size_t)align_up(w, bf->size_w_align);
+        size_t bh = (size_t)align_up(h, bf->size_h_align);
+
+        g->stride = g->byte_stride = align_up(w, bf->stride_align);
+        g->vstride = align_up(h, bf->vstride_align);
+        if (bf->table)
+            g->size = bw * bh * bf->eighths / 8 +
+                      (size_t)align_up((int)(bw * bh / 256), 64) * 3 / 2 + 320;
+        else
+            g->size = bw * (bh + 1) * bf->eighths / 8;
+        return 0;
+    }
 
     /* the 420/422 formats need even dimensions in both directions */
     if ((cls == CLS_YUV15 || cls == CLS_YUYV || cls == CLS_I420DI) && ((w & 1) || (h & 1)))
@@ -633,17 +672,17 @@ static int gpu_lock_ycbcr(gralloc_module_t const* module, buffer_handle_t buffer
         LOGE("%s:%d Locking invalid buffer %p, returning error", __func__, __LINE__, buffer);
         return -EINVAL;
     }
-    if (handle->heap_flags & (HF_UMP | HF_ION)) handle->lock_usage = usage & 0xf0;
+    /* Without CPU bits this is no lock but a question about the layout: the
+     * planes come back as offsets from NULL.  Mesa imports YUV buffers this way;
+     * the stock refuses it (SPEC.md section 10). */
+    bool query = !(usage & 0xff);
+    if (!query && (handle->heap_flags & (HF_UMP | HF_ION))) handle->lock_usage = usage & 0xf0;
     if (!ycbcr) {
         LOGE("%s:%d invalid ycbcr %p, returning error", __func__, __LINE__, (void*)ycbcr);
         return -EINVAL;
     }
-    if (!(usage & 0xff)) {
-        LOGE("%s:%d invalid usage 0x%x, returning error", __func__, __LINE__, (unsigned)usage);
-        return -EINVAL;
-    }
     memset(ycbcr, 0, sizeof(*ycbcr));
-    ycbcr->y = usage < 0 ? NULL : (void*)(uintptr_t)handle->base;
+    ycbcr->y = query || usage < 0 ? NULL : (void*)(uintptr_t)handle->base;
     ystride = handle->stride;
     ysize = handle->height * ystride;
     ycbcr->ystride = (size_t)ystride;

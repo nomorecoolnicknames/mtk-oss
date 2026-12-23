@@ -518,8 +518,6 @@ static int scenario_errors(const char* gar) {
         r = alloc_one(64, 64, 0x11, 0x33, &b, &stride);
         printf("  nv21 alloc ret=%d\n", r);
         if (!r) {
-            printf("  usage=0 -> %d\n",
-                   g_mod->lock_ycbcr(g_mod, (buffer_handle_t)b, 0, 0, 0, 64, 64, &y));
             printf("  ycbcr=NULL -> %d\n",
                    g_mod->lock_ycbcr(g_mod, (buffer_handle_t)b, 0x33, 0, 0, 64, 64, 0));
             printf("  usage=0x33 -> %d\n",
@@ -622,6 +620,43 @@ static int scenario_free(const char* gar, const char* self) {
     return 0;
 }
 
+static int scenario_layout(const char* path) {
+    int stride;
+
+    if (load_module(path)) return 1;
+
+    /* The layout query (SPEC.md section 10): the stock answers -22, the
+     * replacement the offsets a CPU lock gives, and leaves the lock state alone. */
+    {
+        static const int fmts[] = {0x11, 0x32315659, 0x32315669};
+        for (unsigned k = 0; k < sizeof(fmts) / sizeof(fmts[0]); k++) {
+            struct android_ycbcr q, y;
+            gfx_private_handle_t* b = 0;
+            int rq, rl, before, after;
+            if (alloc_one(640, 480, fmts[k], 0x33, &b, &stride)) continue;
+            memset(&q, 0xff, sizeof(q));
+            memset(&y, 0, sizeof(y));
+            rl = g_mod->lock_ycbcr(g_mod, (buffer_handle_t)b, 0x33, 0, 0, 640, 480, &y);
+            before = hword(b, H_OFF_LOCK_USAGE);
+            rq = g_mod->lock_ycbcr(g_mod, (buffer_handle_t)b, 0, 0, 0, 0, 0, &q);
+            after = hword(b, H_OFF_LOCK_USAGE);
+            printf("LAYOUT fmt=0x%x query=%d", fmts[k], rq);
+            if (!rq)
+                printf(" y=%zu cb=%zu cr=%zu stride=%zu/%zu same=%d kept=%d", (size_t)q.y,
+                       (size_t)q.cb, (size_t)q.cr, q.ystride, q.cstride,
+                       !rl && (char*)y.cb - (char*)y.y == (ptrdiff_t)(size_t)q.cb &&
+                               (char*)y.cr - (char*)y.y == (ptrdiff_t)(size_t)q.cr &&
+                               y.ystride == q.ystride && y.cstride == q.cstride &&
+                               y.chroma_step == q.chroma_step,
+                       before == after);
+            printf("\n");
+            g_mod->unlock(g_mod, (buffer_handle_t)b);
+            g_dev->free(g_dev, (buffer_handle_t)b);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     emu_owns = (emu_owns_word_t)dlsym(RTLD_DEFAULT, "emu_owns_word");
@@ -639,6 +674,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[1], "xproc")) return scenario_xproc(argv[2], argv[0]);
     if (!strcmp(argv[1], "cache")) return scenario_cache(argv[2]);
     if (!strcmp(argv[1], "errors")) return scenario_errors(argv[2]);
+    if (!strcmp(argv[1], "layout")) return scenario_layout(argv[2]);
     if (!strcmp(argv[1], "free")) return scenario_free(argv[2], argv[0]);
     printf("unknown scenario %s\n", argv[1]);
     return 1;

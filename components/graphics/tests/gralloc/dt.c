@@ -102,7 +102,10 @@ static const int kHeights[] = {1, 2, 3, 7, 8, 15, 16, 17, 32, 33, 239, 320, 480}
 
 static const int kFormats[] = {F_RGBA8888,    F_RGBX8888,     F_RGB565, F_BGRA8888, F_YV12,
                                F_YUV420_888,  F_NV21,         F_YUYV,   F_NV12,     F_NV12_BLK,
-                               F_YUV_PRIVATE, F_IMPL_DEFINED, F_422_I,  F_I420_DI};
+                               F_YUV_PRIVATE, F_IMPL_DEFINED, F_422_I,  F_I420_DI,
+                               /* the other MTK formats the stock libraries name */
+                               0x32315669,    0x32315689,     0x10f,    0x7f000002, 0x7f000003,
+                               0x7f000004,    0x7f000005,     0x7f000006, 0x7f000007};
 
 #define U0 0
 #define U_SW (GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN)

@@ -216,6 +216,20 @@ for scen in xproc cache errors free; do
     done
 done
 
+# The layout query: refused by the stock, answered like a CPU lock by ours.
+qrun -E LD_PRELOAD="$OUT/libemu.so" -E EMU_GRALLOC="$GRALLOC_STOCK" \
+    ./td layout "$GRALLOC_STOCK" >"$G/layout-stock.out" 2>"$G/layout-stock.emu"
+qrun -E LD_PRELOAD="$OUT/libemu.so" -E EMU_GRALLOC="./gralloc_new.so" \
+    ./td layout ./gralloc_new.so >"$G/layout-ours.out" 2>"$G/layout-ours.emu"
+n_stock=$(grep -c '^LAYOUT fmt=0x[0-9a-f]* query=-22$' "$G/layout-stock.out")
+n_ours=$(grep -c '^LAYOUT fmt=0x[0-9a-f]* query=0 y=0 .* same=1 kept=1$' "$G/layout-ours.out")
+if [ "$n_stock" = 3 ] && [ "$n_ours" = 3 ]; then
+    pass "gralloc layout query: stock refuses, replacement returns the offsets (documented)"
+else
+    fail "gralloc layout query: stock refused $n_stock of 3, replacement answered $n_ours of 3"
+    grep '^LAYOUT' "$G/layout-stock.out" "$G/layout-ours.out"
+fi
+
 # ---- 3. libged / libgpu_aux ----------------------------------------------
 echo "== ged and gpu_aux"
 D=$OUT/gedlib

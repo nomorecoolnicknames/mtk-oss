@@ -160,7 +160,7 @@ Formats: `0x1` RGBA_8888, `0x2` RGBX_8888, `0x4` RGB_565, `0x5` BGRA_8888,
 YCbCr_420_888, `0x10c` YUYV, `0x10d` MTK I420_DI, `0x32315659` YV12,
 `0x32315669` private block YUV, `0x32315679` YUV_PRIVATE, `0x7f000001`
 NV12_BLK. `0x110` NV12 is refused with `-EINVAL`; odd width or height is
-refused for NV21, YV12, YUYV and I420_DI; zero width or height returns `-1`;
+refused for NV21, YV12, YUYV, I420_DI and 0x32315669; zero width or height returns `-1`;
 `usage & 0x01000000` (SECURE) returns `-1` without a TEE.
 
 Formats `0x22` and `0x23` are rewritten from usage before geometry:
@@ -188,9 +188,21 @@ Both words 24 and 32 carry the rewritten format. `GFX_USAGE_*` constants in
 | RGB16 | 4 | A(w,32) | stride*2 | h | byte_stride*h |
 | YUV420 1.5 | 0x11, YV12 | A(w,16) | stride | h | A(w,32)*(A(h,32)+1)*3/2 |
 | YUYV | 0x10c, 0x14 | A(w,32) | stride | max(16,A(h,16)) | (2*stride+2)*(vstride+1) |
-| I420_DI | 0x10d | w | w | h | (3*A(w,64)/2)*(A(h,64)+1) |
+| I420_DI, block 1.5 | 0x10d, 0x32315669 | w | w | h | (3*A(w,64)/2)*(A(h,64)+1) |
 | YUV420 flexible | 0x23 | A(w,16) | stride | h | 2*A(w,64)*(A(h,64)+1) |
 | YUV420 block | NV12_BLK, YUV_PRIVATE | A(w,16) | stride | A(h,32) | 2*A(w,64)*(A(h,64)+1) |
+| codec blocks | 0x7f000002 | A(w,16) | stride | A(h,32) | 2*W*(H+1) |
+| codec blocks, 10 bit | 0x32315689 | A(w,16) | stride | A(h,32) | W*(H+1)*15/8 |
+| codec blocks, 10 bit | 0x7f000005 | A(w,64) | stride | A(h,64) | W*(H+1)*15/8 |
+| codec blocks, 10 bit | 0x7f000004 | A(w,16) | stride | A(h,32) | w16*(h32+1)*15/8 |
+| compressed blocks | 0x10f | A(w,16) | stride | A(h,32) | W*H*3/2 + T(W*H) |
+| compressed, 10 bit | 0x7f000007 | A(w,64) | stride | A(h,64) | W*H*15/8 + T(W*H) |
+| compressed, 10 bit | 0x7f000006 | A(w,16) | stride | A(h,32) | w16*h32*15/8 + T(w16*h32) |
+
+W = A(w,64), H = A(h,64), w16 = A(w,16), h32 = A(h,32) and
+T(n) = A(n/256,64)*3/2 + 320, the compression table. `0x7f000003` is refused.
+The sizes were fitted to the stock module's answers for every size of the
+sweep; the replacement matches all of them.
 
 For YUYV/422 with `CAMERA_ORIENTATION`, the size becomes
 `max(2*(A(w,32)+1)*(A(h,16)+1), 2*(A(h,32)+1)*(A(w,16)+1))`, word 144 becomes
@@ -543,6 +555,11 @@ Each difference is intentional; the differential tests assert or document it.
     `tests/run.sh` checks each side against its platform header value
     (`ION_DMA_CACHE_FLUSH_ALL` / `ION_DMA_CACHE_FLUSH_ALL_STOCK`) and
     normalizes only those lines.
+11. **`lock_ycbcr` without CPU usage bits returns the layout.** The stock
+   returns `-EINVAL`. The replacement answers with the planes as offsets from
+   NULL and does not touch the lock usage. Reason: Mesa imports every YUV
+   buffer with this call, so with the stock behaviour no camera preview reaches
+   the screen. (`tests/run.sh` gralloc `layout` asserts both answers.)
 
 ## 11. Known differences and open questions
 
